@@ -111,10 +111,10 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
   }
   const copy = copyMode ? { name, root: copyMode.manifest.root } : await sessionCopyOf(name, data);
   const refusal = (holder?: Holder) => (copyMode ? copyInUse : mergesIntoLoop)(name, holder);
-  return underLoop(copy, data, (holder) => io.err(visible(refusal(holder))), () => reviewNamed(name, writer, discard, data, io));
+  return underLoop(copy, data, (holder) => io.err(visible(refusal(holder))), (loop) => reviewNamed(name, writer, discard, loop, data, io));
 }
 
-async function reviewNamed(name: string, writer: boolean, discard: boolean, data: string, io: ReviewIo): Promise<number> {
+async function reviewNamed(name: string, writer: boolean, discard: boolean, loop: boolean, data: string, io: ReviewIo): Promise<number> {
   if (!io.open || !io.ask) {
     io.err(visible(noTerminal(name)));
     return 1;
@@ -122,11 +122,12 @@ async function reviewNamed(name: string, writer: boolean, discard: boolean, data
   if (writer) return reviewWriter(name, discard, data, io);
   return withLock(copyLock(path.join(data, "copies", name)), async () => {
     // Read again once the lock is held: the review waited for may have removed it.
-    const copy = await copyNamed(name, data);
-    if (!copy) {
+    const found = await copyNamed(name, data);
+    if (!found) {
       io.err(visible(unknown(name)));
       return 1;
     }
+    const copy: ReviewCopy = loop ? { ...found, loop } : found;
     const box = await boxCheck(copy.manifest, io.run);
     if (box === "busy") io.err(busy(name));
     else if (box === "stuck" && discard) {
@@ -153,10 +154,11 @@ function takeLoop({ name, root }: SessionCopy, data: string) {
 }
 
 // `fn` run under that lock, when there is one to take, the note saying a review has it: emptied while the lock is still
-// held, however `fn` ends. While another process holds the lock, `busy` is told who, and nothing is done.
-async function underLoop(copy: SessionCopy | undefined, data: string, busy: (holder?: Holder) => void, fn: () => Promise<number>): Promise<number> {
+// held, however `fn` ends. While another process holds the lock, `busy` is told who, and nothing is done. `fn` is told
+// whether the copy is a loop's.
+async function underLoop(copy: SessionCopy | undefined, data: string, busy: (holder?: Holder) => void, fn: (loop: boolean) => Promise<number>): Promise<number> {
   const loop = copy && takeLoop(copy, data);
-  if (!loop) return fn();
+  if (!loop) return fn(false);
   const { folder, lock } = loop;
   if (lock === "busy") {
     busy(readHolder(folder));
@@ -164,12 +166,17 @@ async function underLoop(copy: SessionCopy | undefined, data: string, busy: (hol
   }
   try {
     writeHolder(folder, "a review");
-    return await fn();
+    return await fn(true);
   } finally {
     writeHolder(folder);
     lock.release();
   }
 }
+
+// `fn` run inside the merge lock of the copy's work/, as every count and removal of a loop's copy is (release 13a plan,
+// R4), W78 said while another process holds it. The caller holds the copy's own lock.
+const inWorkLock = <T>(copy: ReviewCopy, data: string, io: ReviewIo, fn: () => Promise<T>) =>
+  inMergeLock(path.join(copy.folder, "work"), fn, { data, say: (line) => io.out(visible(line)) });
 
 // Each copy with its project folder, when it was made, and how many changes the review would list (apply.ts, toReview),
 // oldest first. Each row is said once counted, as a copy holding a large project takes a second or two (measured at Task
@@ -224,8 +231,7 @@ async function countOf(c: ReviewCopy, data: string, io: ReviewIo): Promise<strin
     const count = async () => counted((await toReview(manifest, c.folder, c.session)).changes.length);
     try {
       if (!lock) return await count();
-      const work = path.join(c.folder, "work");
-      return await withLock(copyLock(c.folder), () => inMergeLock(work, count, { data, say: (line) => io.out(visible(line)) }));
+      return await withLock(copyLock(c.folder), () => inWorkLock(c, data, io, count));
     } catch (err) {
       return uncounted(errorText(err));
     }
@@ -352,16 +358,20 @@ async function earlierApply(copy: ReviewCopy, data: string, io: ReviewIo): Promi
 }
 
 // Review's own question and lines (Task 20), asked and said here, after what an earlier apply did. Once begun, the
-// removal goes on through Ctrl-C, as the review's own does (uninterrupted).
+// removal goes on through Ctrl-C, as the review's own does (uninterrupted). A loop's copy is removed inside its work/'s
+// merge lock, and Ctrl-C ends the command while that is waited for.
 async function discardCopy(copy: ReviewCopy, data: string, io: ReviewIo): Promise<number> {
   await earlierApply(copy, data, io);
   if (!(await io.ask!(discardAsked("y/n")))) {
     io.out(kept(copy.session));
     return 0;
   }
-  io.out(removing(fileCount(copy.manifest)));
+  const remove = () => {
+    io.out(removing(fileCount(copy.manifest)));
+    return uninterrupted(() => (io.remove ?? removeCopy)(copy.folder));
+  };
   try {
-    await uninterrupted(() => (io.remove ?? removeCopy)(copy.folder));
+    await (copy.loop ? inWorkLock(copy, data, io, remove) : remove());
   } catch (err) {
     io.err(visible(notRemoved(errorText(err), copy.folder)));
     return 1;

@@ -28,8 +28,9 @@ import { FOLLOWING, scrollBy, scrollTo, wrap } from "./view.js";
 // the detail view's back keys or Ctrl-C, ending as later with nothing to say.
 
 // A copy waiting for review: its session, its folder (`copies/<session>/` in the data folder, with base/, work/,
-// manifest.json, and applied.jsonl once an apply has begun) and its manifest.
-export interface ReviewCopy { session: string; folder: string; manifest: Manifest }
+// manifest.json, and applied.jsonl once an apply has begun) and its manifest. `loop`: a loop's copy, whose lock the caller
+// holds (copies.ts, underLoop); it is counted and removed inside its work/'s merge lock (release 13a plan, R4).
+export interface ReviewCopy { session: string; folder: string; manifest: Manifest; loop?: true }
 // What came of one change: Task 19's outcome, or a failure applyChange rejected with, such as a full disk.
 export type Done = Outcome | { path: string; result: "failed"; why: string };
 // How the review ended, for the caller: how the user left it, what came of each change applied or skipped, whether the
@@ -155,7 +156,8 @@ export function Review({
     diff: Detail | null;
     discard: boolean; // the question before discarding is asked
     answer: ((to: "merge" | "skip" | "stop") => void) | null; // a conflict's question, waiting for m, s or Ctrl-C
-    doing?: string; // the row under the list while busy
+    doing?: string; // the row under the list while busy, or what the reading waits for
+    wait?: AbortController; // ends the wait for a loop's copy's merge lock
     end?: ReviewEnd; // once done, waiting for a key
     ended: boolean;
   } | null>(null);
@@ -165,13 +167,38 @@ export function Review({
   const again = () => redraw((n) => n + 1);
   const ctx = { root: manifest.root, base: path.join(folder, "base"), work: path.join(folder, "work"), manifest, session };
 
+  // `fn` run inside the merge lock of a loop's copy's work/, waited for in the reading line's or the busy row's place;
+  // for any other copy, just run. Never held while the user reads or answers. The data folder is the one the copy is in.
+  const data = path.dirname(path.dirname(folder));
+  const inWorkLock = <T,>(fn: () => Promise<T>): Promise<T> => {
+    if (!copy.loop) return fn();
+    const wait = (s.wait = new AbortController());
+    return inMergeLock(
+      ctx.work,
+      () => {
+        s.wait = undefined;
+        s.doing = undefined;
+        again();
+        return fn();
+      },
+      {
+        data,
+        say: (line) => {
+          s.doing = line;
+          again();
+        },
+        signal: wait.signal,
+      },
+    );
+  };
+
   // The changes, less what an earlier apply of this copy applied (a copy reopened by `tachi review` after a crash lists
   // them again), with what was left out and the ignored count as notes above them (choice 109). Read once, at the first
   // drawing, unless given (`read`); a discard begun meanwhile goes on, the list never shown.
   useEffect(() => {
     void (async () => {
       try {
-        const found = read ?? (readOnly ? await shownOnly(manifest, folder) : await toReview(manifest, folder, session));
+        const found = read ?? (readOnly ? await shownOnly(manifest, folder) : await inWorkLock(() => toReview(manifest, folder, session)));
         if (s.stage !== "reading") return;
         const { ignored } = found;
         // The box's own repository at the top, which Tachikoma made at launch (choice 24), is not listed: it would be in
@@ -190,7 +217,7 @@ export function Review({
         s.at = Math.max(0, s.items.findIndex(isChange));
         s.stage = "list";
       } catch (err) {
-        if (s.stage !== "reading") return;
+        if (s.stage !== "reading" || s.ended) return;
         s.why = errorText(err);
         s.stage = "unread";
       }
@@ -200,6 +227,7 @@ export function Review({
 
   const end = (e: ReviewEnd) => {
     s.ended = true;
+    s.wait?.abort();
     const outcomes = e.outcomes.map(
       (o): Done => ({
         ...o,
@@ -219,20 +247,24 @@ export function Review({
   };
   // The copy removed, or why not, in a line. Nothing is left that could be applied half removed (removeCopy). It usually
   // holds node_modules, and can take a while, so a line says so first, counting the manifest's files, not the disk's.
+  // Ctrl-C while a loop's copy's merge lock is waited for keeps the copy.
   const removed = async (): Promise<string | null> => {
-    s.doing = removing(fileCount(manifest));
-    again();
     try {
-      await remove(folder);
+      await inWorkLock(() => {
+        s.doing = removing(fileCount(manifest));
+        again();
+        return remove(folder);
+      });
       return null;
     } catch (err) {
-      return notRemoved(errorText(err), folder);
+      return (err as Error).name === "AbortError" ? kept(session) : notRemoved(errorText(err), folder);
     }
   };
   const later = () => end({ how: "later", outcomes: [], removed: false, lines: [kept(session)] });
   const discard = async () => {
     s.discard = false;
     s.stage = "busy";
+    s.wait?.abort(); // the reading's: the list is no longer wanted
     again();
     const why = await removed();
     if (why === null) end({ how: "discarded", outcomes: [], removed: true, lines: [DISCARDED] });
@@ -244,7 +276,6 @@ export function Review({
   // no merge writes there meanwhile, and let go after it, so a conflict's question is never asked holding it (release 12b
   // plan, step 14; A6). The callers hold the copy's own lock first, never the other way round (A24). While another process
   // holds it, the busy row says W78.
-  const data = path.dirname(path.dirname(folder));
   const applyOne = (c: Change, merge: boolean): Promise<Done> =>
     inMergeLock(
       manifest.root,
@@ -374,6 +405,7 @@ export function Review({
       if (a === "confirm:no" || a === "app:interrupt") s.discard = false;
     } else if (s.stage === "busy") {
       const answer = s.answer;
+      if (a === "app:interrupt") s.wait?.abort();
       if (!answer || (a !== "review:merge" && a !== "review:skip" && a !== "app:interrupt")) return;
       s.answer = null;
       answer(a === "review:merge" ? "merge" : a === "review:skip" ? "skip" : "stop");
@@ -441,7 +473,7 @@ export function Review({
   const listed = s.items.filter(isChange).length;
   const headline =
     s.stage === "reading"
-      ? READING
+      ? (s.doing ?? READING)
       : s.stage === "unread"
         ? unread(s.why!)
         : s.end?.how === "applied"

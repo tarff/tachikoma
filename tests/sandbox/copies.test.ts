@@ -8,12 +8,14 @@ import { dropOnExit } from "../../src/clilib.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder } from "../../src/core/loopLock.js";
 import { recordFile } from "../../src/core/loopRecord.js";
 import type { Holder } from "../../src/core/loopText.js";
+import { visible } from "../../src/core/permissions.js";
 import { mergeUnderWay } from "../../src/core/writerText.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keep, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
-import type { Manifest } from "../../src/sandbox/snapshot.js";
+import { type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, tempDir } from "../helpers.js";
 
@@ -926,6 +928,25 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
       expect([await tried(w, changed), await tried(w, gone)]).toEqual(["took", "took"]);
     });
 
+    it("is counted from the manifest read under the lock", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      calls.stat = (file) => {
+        if (file === recordFile(recordFolder(loopsDir(loop.root, w.data), "lp1")))
+          writeFileSync(path.join(loop.folder, "manifest.json"), JSON.stringify({ ...loop.manifest, entries: {} }));
+      };
+      const r = io(w.data);
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out).toEqual([HEAD, row(loop, "1 change")]); // a.txt, which that manifest does not hold, is new
+    });
+
+    it("leaves no note", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      expect(await reviewCommand([], io(w.data).io)).toBe(0);
+      expect(readdirSync(place(w, loop))).toEqual(["use.lock"]);
+    });
+
     it("lets the loop go when its changes cannot be read, or its box runs or cannot be removed", async () => {
       const w = world();
       const unread = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: OLD }));
@@ -1023,6 +1044,71 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
       expect(r.err).toEqual(["lp1 is the copy of a loop that is in use by another Tachikoma process; try again when it has ended."]);
     });
 
+    // The characters a name can hold on every system: one that turns the text after it around, and a terminal's own.
+    it("has its name made safe for the screen in the refusal, as in every other line", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp\u202e\u009b1", { "a.txt": "made-up a\n" }));
+      await holding(w, loop);
+      const r = io(w.data);
+      expect(await reviewCommand([loop.manifest.session], r.io)).toBe(1);
+      expect(r.err).toEqual([visible(`${loop.manifest.session} is the copy of a loop that is in use by another Tachikoma process; try again when it has ended.`)]);
+      expect(r.err[0]).not.toMatch(/[\u202e\u009b]/);
+    });
+
+    it("is discarded inside its work folder's merge lock, waited for after the question, where Ctrl-C still ends the command", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const go = path.join(w.dir, "merged");
+      await merging(w, loop, go);
+      const lock = mergeLockFile(path.join(loop.folder, "work"), w.data);
+      const listener = () => {};
+      process.on("SIGINT", listener);
+      onTestFinished(() => void process.off("SIGINT", listener));
+      const listening = () => process.listeners("SIGINT").includes(listener);
+      const r = io(w.data, { answer: true });
+      let during: unknown;
+      r.io.remove = async (folder) => {
+        during = [text(lock), listening()];
+        await removeCopy(folder);
+      };
+      const waiting = until(r, () => r.out.length === 1);
+      const done = reviewCommand(["lp1", "--discard"], r.io);
+      await waiting;
+      const waits = mergeUnderWay(path.join(loop.folder, "work"));
+      expect([r.out, r.asked]).toEqual([[waits], [ASKED]]);
+      expect([existsSync(path.join(loop.folder, "manifest.json")), text(itsLock(loop)), listening()]).toEqual([true, String(process.pid), true]);
+      expect(await tried(w, loop)).toBe("busy");
+      writeFileSync(go, "");
+      expect(await done).toBe(0);
+      expect(during).toEqual([String(process.pid), false]);
+      expect(r.out).toEqual([waits, "Removing the copy (1 file)...", "The copy was discarded."]);
+      expect([existsSync(loop.folder), existsSync(lock)]).toEqual([false, false]);
+      await letGo(w, loop);
+    });
+
+    it("is marked a loop's for its review; another copy is not, and is discarded without waiting for the merge lock", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const plain = w.copy("s1", { "a.txt": "made-up a\n" });
+      const given: unknown[] = [];
+      for (const name of ["lp1", "s1"]) {
+        const r = io(w.data, { terminal: true });
+        r.io.open = async (copy) => (given.push(copy), { how: "later", outcomes: [], removed: false, lines: [] });
+        expect(await reviewCommand([name], r.io)).toBe(0);
+      }
+      expect(given).toStrictEqual([loop, plain].map((c, i) => ({
+        session: c.manifest.session,
+        folder: c.folder,
+        manifest: { ...c.manifest, entries: { ...c.manifest.entries } },
+        ...(i === 0 ? { loop: true } : {}),
+      })));
+      await merging(w, plain, path.join(w.dir, "never"));
+      const r = io(w.data, { answer: true });
+      expect(await reviewCommand(["s1", "--discard"], r.io)).toBe(0);
+      expect(r.out).toEqual(["Removing the copy (1 file)...", "The copy was discarded."]);
+      expect(existsSync(plain.folder)).toBe(false);
+    });
+
     it("holds the loop's lock from before its own lock to the command's end, its note saying a review", async () => {
       const w = world();
       const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
@@ -1091,6 +1177,12 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
       ["a discard answered no", { args: ["--discard"], opts: { answer: false }, code: 0, err: [] }],
       ["a discard", { args: ["--discard"], opts: { answer: true }, code: 0, err: [] }],
       ["a discard that fails", { args: ["--discard"], opts: { answer: true }, arrange: (r) => void (r.io.remove = fails("EBUSY")), code: 1 }],
+      ["a merge lock that cannot be taken", {
+        args: ["--discard"],
+        opts: { answer: true },
+        arrange: (_, c) => writeFileSync(path.join(path.dirname(path.dirname(c.folder)), "merge-locks"), "a file where the folder goes"),
+        code: 1,
+      }],
       ["the copy gone once its own lock is held", {
         opts: { terminal: true },
         arrange: (r, c) => {
@@ -1229,6 +1321,20 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
       if (way.err) expect(r.err).toEqual(way.err);
       await letGo(w, loop);
     });
+  });
+
+  it("is not one for a loop record of its name in another project, whose lock is neither tried nor waited for", async () => {
+    const w = world();
+    const c = w.copy("s1", { "a.txt": "made-up a\n" });
+    const elsewhere = { ...c, root: path.join(w.dir, "another project") };
+    await holding(w, looped(w, elsewhere));
+    const l = io(w.data);
+    expect(await reviewCommand([], l.io)).toBe(0);
+    expect(l.out).toEqual([HEAD, row(c, "0 changes")]);
+    const r = io(w.data, { terminal: true });
+    expect(await reviewCommand(["s1"], r.io)).toBe(0);
+    expect(r.opened).toEqual(["s1"]);
+    expect(existsSync(loopsDir(c.root, w.data))).toBe(false);
   });
 
   it("is not one without a loop record: nothing of a loop's is made for it, whatever is asked of it", async () => {

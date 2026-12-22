@@ -126,13 +126,13 @@ function needGit(t: TestContext, w: World) {
 }
 
 // The review of the world's copy, drawn in `height` rows, and how it ended once it has.
-type Opts = { height?: number; bindings?: Bindings; step?: ApplyOptions["step"]; remove?: (folder: string) => Promise<void>; protection?: Protection; theme?: Theme; readOnly?: boolean };
+type Opts = { height?: number; bindings?: Bindings; step?: ApplyOptions["step"]; remove?: (folder: string) => Promise<void>; protection?: Protection; theme?: Theme; readOnly?: boolean; loop?: true };
 function open(w: World, opts: Opts = {}) {
   w.save();
   const ended: ReviewEnd[] = [];
   const review = (
     <Review
-      copy={{ session: "s1", folder: w.folder, manifest: w.manifest }}
+      copy={{ session: "s1", folder: w.folder, manifest: w.manifest, ...(opts.loop ? { loop: true } : {}) }}
       bindings={opts.bindings ?? new Bindings(tableOf(DEFAULTS))}
       height={opts.height ?? 20}
       onEnd={(end) => ended.push(end)}
@@ -884,5 +884,150 @@ describe("Review read-only, for a merge question", SLOW, () => {
     const { app } = open(w, { readOnly: true });
     await until(app, "could not be read");
     expect(rowsOf(app).at(-1)).toBe("q Esc back");
+  });
+});
+
+// Release 13a plan, step 15's review (R4): a loop's copy is counted and removed inside its own work folder's merge lock,
+// which is let go between them, while the user reads and answers. The other holder is a second process.
+describe("Review of a loop's copy", SLOW, () => {
+  const file = (w: World) => mergeLockFile(w.work, w.data);
+  const WAITS = (w: World) => `A merge into ${w.work} is under way; waiting for it to end...`;
+  const KEPT = "The copy is kept; tachi review s1 opens it again.";
+  // A second process that holds the lock, its pid in the lock's file as lock.ts leaves it, until it is told to let go.
+  const holder = async (w: World) => {
+    mkdirSync(path.dirname(file(w)), { recursive: true });
+    const script = "const fs = require('node:fs'); fs.writeFileSync(process.argv[1], String(process.pid)); console.log('held');" +
+      "process.stdin.once('data', () => { fs.unlinkSync(process.argv[1]); process.exit(0); });";
+    const child = spawn(process.execPath, ["-e", script, file(w)], { stdio: ["pipe", "pipe", "inherit"] });
+    onTestFinished(() => void child.kill());
+    await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+    const gone = new Promise((resolve) => child.on("exit", resolve));
+    return { letGo: async () => (child.stdin.write("go\n"), void (await gone)) };
+  };
+  const changed = () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "a box\n");
+    return w;
+  };
+  // How often the copy's work/ is read from here on: reading its changes asks the manifest about letter case (changes.ts).
+  const reads = (w: World) => {
+    const seen = { times: 0 };
+    Object.defineProperty(w.manifest, "ignoresCase", { get: () => void seen.times++ });
+    return seen;
+  };
+  // Whether the copy's removal ran inside the lock, and then what the real one does.
+  const removing = (w: World, held: boolean[]) => async (folder: string) => {
+    held.push(existsSync(file(w)) && readFileSync(file(w), "utf8") === String(process.pid));
+    await removeTree(folder);
+  };
+
+  it("waits to read the changes, saying so in the reading line's place, then lists them with the lock let go", async () => {
+    const w = changed();
+    const other = await holder(w);
+    const { app } = open(w, { loop: true });
+    await untilSaid(app, WAITS(w));
+    expect(app.lastFrame()).not.toContain("Reading the copy's changes...");
+    expect(rowsOf(app).at(-1)).toBe("l later · d discard");
+    await other.letGo();
+    await until(app, `${TOP}1 file. ${KEYS}`);
+    expect(squash(app.lastFrame()!)).not.toContain(squash("is under way"));
+    expect(existsSync(file(w))).toBe(false);
+  });
+
+  it("is left at once for later by Ctrl-C or l while it waits to read", async () => {
+    for (const key of [CTRL_C, "l"]) {
+      const w = changed();
+      const other = await holder(w);
+      const { app, ended } = open(w, { loop: true });
+      await untilSaid(app, WAITS(w));
+      const frame = app.lastFrame();
+      const seen = reads(w);
+      await press(app, key);
+      expect(ended).toEqual([{ how: "later", outcomes: [], removed: false, lines: [KEPT] }]);
+      // The wait given up reads nothing and draws nothing more, also once the lock is free: this one queues behind it.
+      await other.letGo();
+      await inMergeLock(w.work, async () => {}, { data: w.data });
+      await tick();
+      expect([app.lastFrame(), seen.times]).toEqual([frame, 0]);
+    }
+  });
+
+  it("waits to remove the copy after a discard's yes, then removes it inside the lock", async () => {
+    const w = changed();
+    const held: boolean[] = [];
+    const { app, ended } = open(w, { loop: true, remove: removing(w, held) });
+    await until(app, TOP);
+    const other = await holder(w);
+    await press(app, "d");
+    await press(app, "y");
+    await untilSaid(app, WAITS(w));
+    expect([held, ended]).toEqual([[], []]);
+    await other.letGo();
+    for (let i = 0; i < 100 && !ended.length; i++) await tick();
+    expect(held).toEqual([true]);
+    expect(ended).toEqual([{ how: "discarded", outcomes: [], removed: true, lines: ["The copy was discarded."] }]);
+  });
+
+  it("is discarded while it still waits to read, once the lock is let go", async () => {
+    const w = changed();
+    const other = await holder(w);
+    const held: boolean[] = [];
+    const { app, ended } = open(w, { loop: true, remove: removing(w, held) });
+    await untilSaid(app, WAITS(w));
+    const seen = reads(w);
+    await press(app, "d");
+    await press(app, "y");
+    await untilSaid(app, WAITS(w));
+    expect(held).toEqual([]);
+    await other.letGo();
+    for (let i = 0; i < 100 && !ended.length; i++) await tick();
+    expect([held, ended.map((e) => e.lines)]).toEqual([[true], [["The copy was discarded."]]]);
+    expect(seen.times).toBe(0); // its changes are no longer wanted
+  });
+
+  it("is kept by Ctrl-C while a discard waits, nothing removed", async () => {
+    const w = changed();
+    const held: boolean[] = [];
+    const { app, ended } = open(w, { loop: true, remove: removing(w, held) });
+    await until(app, TOP);
+    await holder(w);
+    await press(app, "d");
+    await press(app, "y");
+    await untilSaid(app, WAITS(w));
+    await press(app, CTRL_C);
+    await untilSaid(app, KEPT);
+    await press(app, "x");
+    expect(ended).toEqual([{ how: "discarded", outcomes: [], removed: false, lines: [KEPT] }]);
+    expect([held, existsSync(path.join(w.folder, "manifest.json"))]).toEqual([[], true]);
+  });
+
+  it.each([["the lock let go", true], ["Ctrl-C", false]])("waits to remove the copy once all is applied, until %s", async (_what, goes) => {
+    const w = changed();
+    const held: boolean[] = [];
+    const { app, ended } = open(w, { loop: true, remove: removing(w, held) });
+    await until(app, TOP);
+    const other = await holder(w);
+    await press(app, "a");
+    await untilSaid(app, WAITS(w));
+    expect([w.read("a.txt"), held]).toEqual(["a box\n", []]);
+    if (goes) await other.letGo();
+    else await press(app, CTRL_C);
+    await until(app, "Up/Down scroll");
+    await press(app, "x");
+    const lines = ["1 applied, 0 skipped", goes ? "The copy was removed." : KEPT];
+    expect(ended).toEqual([{ how: "applied", outcomes: [{ path: "a.txt", result: "applied" }], removed: goes, lines }]);
+    expect([held, existsSync(w.folder)]).toEqual(goes ? [[true], false] : [[], true]);
+  });
+
+  it("is told apart: another copy is read and discarded without waiting", async () => {
+    const w = changed();
+    await holder(w);
+    const { app, ended } = open(w);
+    await until(app, TOP);
+    await press(app, "d");
+    await press(app, "y");
+    for (let i = 0; i < 100 && !ended.length; i++) await tick();
+    expect(ended).toEqual([{ how: "discarded", outcomes: [], removed: true, lines: ["The copy was discarded."] }]);
+    expect(existsSync(w.folder)).toBe(false);
   });
 });
