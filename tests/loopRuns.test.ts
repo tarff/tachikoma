@@ -1,23 +1,25 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { exitSignals } from "../src/clilib.js";
+import type { BudgetSnapshot } from "../src/core/budget.js";
+import { limitLine } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
 import { lockFolder, loopsDir, readHolder, recordFolder, take } from "../src/core/loopLock.js";
 import { readLoop, recordFile } from "../src/core/loopRecord.js";
 import {
-  checkFailedPrompt, checkLine, costAlone, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut,
-  STARTS_NEW, STILL_FAILS, stuckLine,
+  checkFailedPrompt, checkLine, conversationNotSaved, costAlone, FREE_REQUEST, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT,
+  recordNotWritten, roundsRanOut, STARTS_NEW, STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
-import { harness, LEAD, type Reply, type Request } from "./loopHarness.js";
+import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
 const CTRL_C = 128 + constants.signals.SIGINT;
@@ -99,6 +101,13 @@ const errorIn = (text: string | undefined, line: (error: string) => string) => {
   expect(text).toBe(line(error));
   return error;
 };
+// How often stderr has this sentence, or, for a line that holds an error, the words before the error.
+const said = (r: Run, line: string | ((error: string) => string)) =>
+  r.stderr().split(typeof line === "string" ? line : line("|").split("|")[0]!).length - 1;
+const requestsRanOut = (n: number) => limitLine("requests", { requests: { used: n, max: n } } as BudgetSnapshot, "working", true);
+const checksRun = (h: Harness) => (existsSync(path.join(h.top, "check-runs")) ? readFileSync(path.join(h.top, "check-runs"), "utf8").length : 0);
+// The model reads a file, so its turn goes on to another request.
+const READS: Reply = { tools: [{ name: "read_file", args: { path: "notes.txt" } }] };
 // The words of a request's last message.
 const lastText = (request: Request) => {
   const { content } = request.messages.at(-1)!;
@@ -490,5 +499,115 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect([await r.closed, r.stdout()]).toEqual([1, ""]);
     expect(errorIn(lines(r.stderr()).at(-1), recordNotWritten)).toContain(file);
     expect([h.sent.length, records(h)]).toEqual([0, []]);
+  });
+
+  // The ledger's own stop is not Ctrl-C, so the exit code is a limit's (answers.md item 59).
+  it("until: a request that costs nothing", async () => {
+    const h = await harness(() => ({ ...READS, cost: 0 }));
+    const r = h.tachi(["--lead", "openrouter:lead", "--no-memory", "--sandbox", "off", "-p", "fix it", "--until", hostCheck(h, 0), "--max-cost", "1"]);
+    expect([await r.closed, r.stdout()]).toEqual([3, ""]);
+    const { id, state } = left(h);
+    expect([said(r, FREE_REQUEST), lines(r.stderr()).at(-1)]).toEqual([1, notFinished(id)]);
+    expect([h.sent.length, checksRun(h), state.ended]).toEqual([1, 0, "free"]);
+  });
+
+  // The command never ends by itself: a stop that does not reach it leaves the launch running, seen here by the wait's
+  // own limit.
+  it("until: a loop stopped by its ledger ends its background command", async () => {
+    const running = () => h.calls().some((c) => c[0] === "exec" && c.at(-1) === "sleep 600");
+    const h: Harness = await harness(async (n) => {
+      if (n === 1) return { tools: [{ name: "shell", args: { command: "sleep 600", background: true } }], cost: 0.01 };
+      await h.until(() => expect(running()).toBe(true));
+      return { text: "started", cost: 0 };
+    });
+    const release = path.join(h.top, "release"); // there from the start, so the kill in the box is not held
+    writeFileSync(release, "");
+    const args = ["--lead", "openrouter:lead", "--no-memory", "-p", "fix it", "--until", "CHECK it", "--max-cost", "1"];
+    const r = h.tachi(args, { env: { TACHI_TEST_STANDIN_DOCKER: "held-kill", TACHI_TEST_STANDIN_RELEASE: release } });
+    await h.until(() => expect(running()).toBe(true));
+    await h.until(() => expect(r.child.exitCode, "the exit code of a launch still running").not.toBeNull());
+    expect([await r.closed, said(r, FREE_REQUEST), left(h).state.ended, h.sent.length]).toEqual([3, 1, "free", 2]);
+    expect(h.calls()).toContainEqual(["released"]); // the command's kill ran
+  });
+
+  it("until: the conversation stops being saved", async () => {
+    let answer!: (reply: Reply) => void;
+    const first = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness((n) => (n === 1 ? first : { text: "done" }));
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "3"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id } = left(h);
+    const file = path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`);
+    rmSync(file);
+    mkdirSync(file);
+    answer(READS);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    const [saving, stopped, ...rest] = lines(r.stderr());
+    expect(saving).toContain(`Saving this session stopped: ${file}`); // today's line
+    expect(errorIn(stopped, conversationNotSaved)).toContain("EISDIR");
+    expect([rest, said(r, conversationNotSaved)]).toEqual([[notFinished(id)], 1]);
+    expect([h.sent.length, checksRun(h), left(h).state.ended]).toEqual([1, 0, "notSaved"]);
+  });
+
+  it("until: the record stops being written", async () => {
+    let answer!: (reply: Reply) => void;
+    const first = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness((n) => (n === 1 ? first : { text: "done" }));
+    const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id } = left(h);
+    const file = recordFile(recordFolder(loops(h), id));
+    chmodSync(file, 0o444);
+    onTestFinished(() => void (existsSync(file) && chmodSync(file, 0o666)));
+    answer(READS);
+    expect(await r.closed).toBe(1);
+    const [stopped, ...rest] = lines(r.stderr());
+    expect(errorIn(stopped, recordNotWritten)).toContain(file);
+    expect([rest, said(r, recordNotWritten)]).toEqual([[notFinished(id)], 1]);
+    expect(JSON.parse(lines(r.stdout()).at(-1)!)).toEqual({ event: "loop", data: { ended: "record", resume: id } });
+    expect([h.sent.length, checksRun(h)]).toEqual([1, 0]);
+  });
+
+  it("until: the request limit runs out with a failing check", async () => {
+    const h = await harness();
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1), "--max-rounds", "3", "--max-requests", "1"]);
+    expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
+    const { id, state } = left(h);
+    expect(lines(r.stderr()).slice(0, 2)).toEqual([failed(1, 3, 1), requestsRanOut(1)]);
+    expect([said(r, requestsRanOut(1)), lines(r.stderr()).at(-1)]).toEqual([1, notFinished(id, "requests")]);
+    const rows = lines(readFileSync(recordFile(recordFolder(loops(h), id)), "utf8")).map((line) => JSON.parse(line) as { row: string; n?: number });
+    expect(rows.filter((row) => row.row === "round").map((row) => row.n)).toEqual([1]);
+    expect([h.sent.length, checksRun(h), state.ended]).toEqual([1, 1, "requests"]);
+  });
+
+  // Of two subagents, one has the last request, which fails, and the other is refused, so the limit is announced; the model's
+  // report ends the turn with no request of its own to refuse, and the round's result is the failed request.
+  it("until: a limit already announced wins over a failed request", async () => {
+    const helper = (task: string) => ({ name: "delegate", args: { description: task, task } });
+    const h = await harness((n) =>
+      n === 1 ? { tools: [helper("look here"), helper("look there"), { name: "report_stuck", args: { reason: "no way in" } }] } : { status: 400 });
+    const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3", "--max-requests", "2"]);
+    expect(await r.closed).toBe(3);
+    const { id, state } = left(h);
+    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: { message?: string } });
+    expect(events.filter((e) => e.event === "error" && e.data.message?.includes("the stand-in refused"))).toHaveLength(1);
+    expect(events.at(-1)).toEqual({ event: "loop", data: { ended: "limit", resume: id } });
+    expect([said(r, requestsRanOut(2)), lines(r.stderr()).at(-1)]).toEqual([1, notFinished(id, "requests")]);
+    expect([h.sent.length, checksRun(h), state.ended]).toEqual([2, 0, "requests"]);
+  });
+
+  // A later round's prompt is Tachikoma's note (answers.md item 57), so the hook for the user's prompts never gets it.
+  it("until: a later round is not the user's words", async () => {
+    const h = await harness();
+    const [script, prompts] = [path.join(h.top, "hook.mjs"), path.join(h.top, "prompts")];
+    writeFileSync(script, `import { appendFileSync, readFileSync } from "node:fs";
+      appendFileSync(${JSON.stringify(prompts)}, JSON.stringify(JSON.parse(readFileSync(0, "utf8")).prompt) + "\\n");`);
+    settings(h, { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] } });
+    const check = hostCheck(h, 3, 0);
+    const r = h.tachi([...OFF, "--until", check, "--max-rounds", "2"]);
+    expect(await r.closed).toBe(0);
+    expect(lines(readFileSync(prompts, "utf8")).map((line) => JSON.parse(line) as string)).toEqual(["fix it"]);
+    expect(h.sent).toHaveLength(2);
+    expect(lastText(h.sent[1]!).replaceAll("\r\n", "\n")).toContain(checkFailedPrompt(visible(check), { code: 3 }, "check 1 has run\n"));
   });
 });
