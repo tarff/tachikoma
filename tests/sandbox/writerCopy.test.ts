@@ -1,17 +1,25 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { copyWhy, diskWhy, writerNotStarted } from "../../src/core/writerText.js";
+import { pathToFileURL } from "node:url";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { lockFolder, loopsDir, makeAndTake, recordFolder } from "../../src/core/loopLock.js";
+import { recordFile } from "../../src/core/loopRecord.js";
+import { copyWhy, diskWhy, mergeUndone, writerNotStarted } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { TreeEntry } from "../../src/exec/workspace.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { alive } from "../../src/sandbox/executor.js";
+import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { addRow, startLog } from "../../src/sandbox/mergeLog.js";
 import { type Manifest, removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
-import { endWriters, heldCopies, keep, keptCopies, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
-import { tempDir, TREE } from "../helpers.js";
+import { endWriters, heldCopies, keep, keptCopies, recoverWriters, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
+import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 
 // Release 12b plan, step 7: a writer's copy folder, taken on the host, in Tachikoma's data folder at
 // writers/<session>/<tN>/.
@@ -924,5 +932,511 @@ describe("endWriters (a session's end)", () => {
     writeFileSync(log, "not a row\n{\"row\":\"done\"}\n");
     expect(await endWriters({ data: w.data, boxes: false, run: async () => "missing" })).toBe(1);
     expect([await ids(w), existsSync(log)]).toEqual([{ kept: ["t2"], held: [] }, true]);
+  });
+});
+
+// Release 13a plan, step 16 (R4): a launch's repair of the writer copies left behind (recoverWriters) touches a loop's copy
+// only under that loop's lock, tried once and before any other lock, and answers the process that owns the lock whether
+// the copy is clear. The loop is lp1: its record, and the copy copy mode made of the project for it, into which its
+// writers' changes go. The other process is a real one: tests/core/loopLock-child.ts holds a loop's lock, and
+// auth/lock.ts, run by a node of its own, a writer's.
+const missing: DockerRun = async () => "missing";
+// The process id of a process that ran and is gone, as the launch asks it (executor.ts, alive), asked as
+// tests/sandbox/mergeRecover.test.ts asks it.
+const gonePid = async () => {
+  const child = spawn(process.execPath, ["-e", ""]);
+  await once(child, "close");
+  const limit = Date.now() + RETRY_LIMIT_MS;
+  while (alive(child.pid!)) {
+    if (Date.now() > limit) throw new Error(`process ${child.pid} has closed but is still alive after ${RETRY_LIMIT_MS} ms`);
+    await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
+  }
+  return child.pid!;
+};
+
+async function loopWorld() {
+  const w = world({ "a.txt": "a\n", "z.txt": "z\n" });
+  const loops = loopsDir(w.root, w.data);
+  mkdirSync(recordFolder(loops, "lp1"), { recursive: true });
+  writeFileSync(recordFile(recordFolder(loops, "lp1")), ""); // whatever it says
+  const { work } = await snapshot(w.root, "lp1", w.data);
+  const copy = path.dirname(work);
+  renameSync(path.join(copy, "manifest.pending.json"), path.join(copy, "manifest.json")); // kept, as at the session's start
+  const gone = await gonePid();
+  // A writer's copy of `from` (the loop's copy by default) in session `session`, its record changed by `record`; its process
+  // is gone unless `record` names another. It holds a change to both files.
+  const copyOf = async (id: string, o: { session?: string; from?: string; parent?: string; copy?: string; record?: Record<string, unknown> } = {}) => {
+    const writer = { session: o.session ?? "lp1", id, description: `does ${id}`, copy: o.copy ?? "lp1", ...(o.parent ? { parent: o.parent } : {}) };
+    const got = await made(o.from ?? work, writer, w.data, roomy);
+    writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: gone, ...o.record }));
+    for (const rel of ["a.txt", "z.txt"]) writeFileSync(path.join(got.work, rel), `${rel}, changed by ${id}\n`);
+    return got;
+  };
+  // The writer's merge into `into`, cut for good once z.txt, its last file, was moved into place, as a crash cuts it.
+  // `at`: where its backups go.
+  const halfMerged = async (c: { folder: string; work: string; manifest: Manifest }, at: string, into = work): Promise<string> => {
+    const plan = await checkMerge(c, { host: into }, { protectedOf: () => undefined });
+    const backups = { root: w.dir, rel: `backups/${at}` };
+    let reach!: () => void;
+    const reached = new Promise<void>((resolve) => (reach = resolve));
+    const step = (stage: string, rel: string) => (stage === "moved" && rel === "z.txt" ? (reach(), new Promise<void>(() => {})) : undefined);
+    const ended = writeMerge(c, { host: into }, into, plan, { backups, step }).then((got) => {
+      throw new Error(`the merge ended: ${JSON.stringify(got)}`);
+    });
+    await Promise.race([reached, ended]);
+    expect(readFileSync(path.join(into, "z.txt"), "utf8")).toBe(readFileSync(path.join(c.work, "z.txt"), "utf8"));
+    return path.join(w.dir, "backups", at, "1");
+  };
+  // A writer's copy whose merge into the loop's copy was cut short: the state most tests begin with.
+  const cutShort = async (id = "t1", o: Parameters<typeof copyOf>[1] = {}) => {
+    const c = await copyOf(id, o);
+    return { ...c, backups: await halfMerged(c, id) };
+  };
+  const texts = (folder = work) => ["a.txt", "z.txt"].map((rel) => readFileSync(path.join(folder, rel), "utf8"));
+  return { ...w, loops, work, copy, gone, lock: lockFolder(loops, "lp1"), copyOf, halfMerged, cutShort, texts };
+}
+type LoopWorld = Awaited<ReturnType<typeof loopWorld>>;
+const AS_WAS = ["a\n", "z\n"];
+const HALF = (id: string) => [`a.txt, changed by ${id}\n`, `z.txt, changed by ${id}\n`];
+
+// Every entry of a folder, each file with its bytes and the time it was last written.
+const everything = (folder: string) =>
+  Object.fromEntries(
+    readdirSync(folder, { recursive: true, withFileTypes: true }).map((e) => {
+      const p = path.join(e.parentPath, e.name);
+      return [path.relative(folder, p), e.isFile() ? [readFileSync(p).toString("base64"), lstatSync(p).mtimeMs] : "folder"];
+    }),
+  );
+
+// A second process, ended at the test's end at the latest; its answer is what the first line `line` matches says.
+async function second(args: string[], line: RegExp) {
+  const child = spawn(process.execPath, ["--import", "tsx", ...args], { stdio: ["pipe", "pipe", "inherit"] });
+  const closed = new Promise<void>((resolve) => child.on("close", () => resolve()));
+  const end = async () => {
+    child.kill("SIGKILL");
+    await closed;
+  };
+  onTestFinished(end);
+  let out = "";
+  const answer = await new Promise<string>((resolve, reject) => {
+    child.stdout.on("data", (d) => {
+      const said = line.exec((out += d));
+      if (said) resolve(said[1]!);
+    });
+    void closed.then(() => reject(new Error(`the helper ended after saying "${out}"`)));
+  });
+  return { answer, pid: child.pid!, end };
+}
+// One that tries a loop's lock once, and holds one it took until it is ended.
+const other = (w: LoopWorld, mode: "take" | "make", lock = w.lock) => {
+  writeFileSync(path.join(w.dir, "go"), "");
+  return second([path.resolve("tests/core/loopLock-child.ts"), mode, lock, path.join(w.dir, "go")], /^ready\r?\n(\w+)\r?\n/);
+};
+const holding = async (w: LoopWorld, lock = w.lock) => {
+  const h = await other(w, "make", lock);
+  expect(h.answer).toBe("took");
+  return h;
+};
+// What a second process's try of the loop's lock is told, the lock let go again.
+const tried = async (w: LoopWorld) => {
+  const { answer, end } = await other(w, "take");
+  await end();
+  return answer;
+};
+// One that holds a writer's lock until the file `go` is there.
+const holdingWriter = async (folder: string, go: string) => {
+  const code = `import { existsSync } from "node:fs";
+    const { withLock } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/auth/lock.ts")).href)});
+    process.stdin.on("close", () => process.exit()).resume();
+    await withLock(${JSON.stringify(writerLock(folder))}, async () => {
+      console.log("took");
+      while (!existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 20));
+    });
+    process.exit();`;
+  expect((await second(["--input-type=module", "-e", code], /^(took)\r?\n/)).answer).toBe("took");
+};
+// Whatever a test told the file calls to do is undone at its end.
+const onCalls = (sync?: typeof spy.state.sync, before?: typeof spy.state.before) => {
+  Object.assign(spy.state, { sync, before });
+  onTestFinished(() => void Object.assign(spy.state, { sync: undefined, before: undefined }));
+};
+// Docker with a box running over `folder`, or, with none, over nothing.
+const boxOverIt = (folder?: string): DockerRun => async (args) => {
+  const label = folder && `label=tachikoma.folder=${path.basename(mergeLockFile(folder, "x"), ".lock")}`;
+  return { code: 0, out: args[0] === "version" ? "linux\n" : label && args.includes(label) ? "b0x\n" : "", err: "" };
+};
+
+describe("a loop's copy:", { timeout: 60_000 }, () => {
+  it("while another process holds the loop's lock, a half-done merge into it is left byte for byte, nothing said; " +
+    "with the lock free it is undone as before, and the lock is free again", async () => {
+    const w = await loopWorld();
+    const t1 = await w.cutShort();
+    const h = await holding(w);
+    const before = everything(w.dir);
+    expect(before[path.relative(w.dir, path.join(t1.folder, "merge-1.jsonl"))]).toBeDefined();
+    const said: string[] = [];
+    const asked: string[] = []; // the locks tried: the loop's is no file, so none at all
+    onCalls((name, args) => {
+      if (name === "linkSync") asked.push(String(args[1]));
+    });
+    for (const run of [missing, boxOverIt()]) expect(await recoverWriters({ data: w.data, run, say: (l: string) => said.push(l) })).toStrictEqual({ lines: [] });
+    expect([everything(w.dir), said, asked]).toEqual([before, [], []]);
+    await h.end();
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [mergeUndone("t1", w.work)] });
+    expect([w.texts(), (await keptCopies("lp1", w.data)).map((k) => k.record.id)]).toEqual([AS_WAS, ["t1"]]);
+    expect(await tried(w)).toBe("took");
+    expect(readdirSync(w.lock).filter((n) => !n.startsWith("use.lock"))).toEqual([]); // no note was ever written
+  });
+
+  // The three ways a folder names the loop's copy (R4), each alone: its record's `to`, its record's `copy`, its newest log.
+  it("is known by where the record merges, by the copy the record names, or by the log's folder alone, and each such " +
+    "tree is left whole while the lock is held", async () => {
+    const elsewhere = { to: path.resolve("..", "made-up", "elsewhere"), project: undefined };
+    for (const way of ["to", "copy", "log"] as const) {
+      const w = await loopWorld();
+      const named = { to: { copy: undefined, project: undefined }, copy: { ...elsewhere }, log: { ...elsewhere, copy: undefined } }[way];
+      const c = await w.copyOf("t1", { session: "s9", record: named });
+      if (way === "log") await w.halfMerged(c, "t1");
+      const h = await holding(w);
+      const before = everything(w.dir);
+      expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+      expect(everything(w.dir), way).toEqual(before);
+      await h.end();
+      expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: way === "log" ? [mergeUndone("t1", w.work)] : [] });
+      expect([w.texts(), (await keptCopies("s9", w.data)).map((k) => k.record.id)], way).toEqual([AS_WAS, ["t1"]]);
+    }
+  });
+
+  it("a log that ended names no copy still to be repaired: the tree of another folder is settled while the lock is held", async () => {
+    const w = await loopWorld();
+    const c = await w.copyOf("t1", { session: "s9", record: { to: path.join(w.dir, "elsewhere"), project: undefined, copy: undefined } });
+    await addRow(await startLog(c.folder, 1, { target: w.work, backups: path.join(w.dir, "backups") }), { row: "done" });
+    await holding(w);
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+    expect(existsSync(c.folder)).toBe(false);
+  });
+
+  it("the process that owns the lock has the merge undone with no try of the lock, and still holds it afterwards", async () => {
+    const w = await loopWorld();
+    await w.cutShort();
+    const lock = makeAndTake(w.lock);
+    if (lock === "busy") throw new Error("the lock was taken");
+    onTestFinished(() => lock.release());
+    expect(await recoverWriters({ data: w.data, run: missing, owns: "lp1" })).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop: { kind: "clear" } });
+    expect([w.texts(), await tried(w)]).toEqual([AS_WAS, "busy"]);
+  });
+
+  it("the loop's lock is taken before a parent's writer lock, held for the whole tree, and let go after it", async () => {
+    const w = await loopWorld();
+    const t1 = await w.cutShort();
+    const t2 = await w.copyOf("t2", { parent: "t1", from: t1.work });
+    const go = path.join(w.dir, "let-go");
+    await holdingWriter(t1.folder, go);
+    const order: string[] = [];
+    let asked!: () => void;
+    const waiting = new Promise<void>((resolve) => (asked = resolve));
+    // Each writer lock as it is tried, and whether the loop's lock is held at that moment.
+    onCalls((name, args) => {
+      if (name !== "linkSync") return;
+      const id = [t1, t2].find((c) => args[1] === writerLock(c.folder))?.record.id;
+      if (!id) return;
+      const lock = makeAndTake(w.lock);
+      if (lock !== "busy") lock.release();
+      order.push(`${id} ${lock === "busy" ? "held" : "free"}`);
+      asked();
+    });
+    const done = recoverWriters({ data: w.data, run: missing });
+    await waiting;
+    expect([order[0], await tried(w), w.texts()]).toEqual(["t1 held", "busy", HALF("t1")]);
+    writeFileSync(go, "");
+    expect(await done).toStrictEqual({ lines: [mergeUndone("t1", w.work)] });
+    expect([...new Set(order)]).toEqual(["t1 held", "t2 held"]);
+    expect([w.texts(), await tried(w)]).toEqual([AS_WAS, "took"]);
+  });
+
+  it("with a box over it the repair is put off, nothing said, and the owner is told it is outstanding", async () => {
+    const w = await loopWorld();
+    const t1 = await w.cutShort();
+    const before = [everything(w.copy), everything(t1.folder)];
+    expect(await recoverWriters({ data: w.data, run: boxOverIt(w.work) })).toStrictEqual({ lines: [] });
+    expect(await recoverWriters({ data: w.data, run: boxOverIt(w.work), owns: "lp1" })).toStrictEqual({ lines: [], loop: { kind: "outstanding" } });
+    expect([everything(w.copy), everything(t1.folder)]).toEqual(before);
+    expect(await tried(w)).toBe("took");
+  });
+
+  it("a merge into an ordinary copy, into the project folder, or into a copy whose name only another project's loop has, " +
+    "is undone with every loop's lock held, and no lock of a loop's is made for it", async () => {
+    const w = await loopWorld();
+    const { work: ordinary } = await snapshot(w.root, "s2", w.data);
+    const { work: same } = await snapshot(w.root, "lp2", w.data);
+    const far = loopsDir(path.join(w.dir, "another"), w.data);
+    mkdirSync(recordFolder(far, "lp2"), { recursive: true });
+    writeFileSync(recordFile(recordFolder(far, "lp2")), "");
+    const all = [["s2", ordinary], ["s3", w.root], ["lp2", same]] as const;
+    for (const [session, into] of all) await w.halfMerged(await w.copyOf("t1", { session, copy: session, from: into }), session, into);
+    await holding(w);
+    await holding(w, lockFolder(far, "lp2"));
+    const { lines } = await recoverWriters({ data: w.data, run: missing });
+    expect(lines.sort()).toEqual(all.map(([, into]) => mergeUndone("t1", into)).sort());
+    expect(all.map(([, into]) => w.texts(into))).toEqual([AS_WAS, AS_WAS, AS_WAS]);
+    expect([readdirSync(path.join(w.loops, "locks")), readdirSync(path.join(far, "locks"))]).toEqual([["lp1"], ["lp2"]]);
+  });
+
+  it("a log that appears once the tree was looked at, naming a loop's copy whose lock is not held, is left for later", async () => {
+    const w = await loopWorld();
+    const c = await w.copyOf("t1", { session: "s9", from: w.root });
+    const own = path.join(c.folder, "merge-1.jsonl");
+    const aside = path.join(w.dir, "aside.jsonl");
+    await w.halfMerged(c, "t1");
+    renameSync(own, aside);
+    // As the writer's own lock is taken, the log is there again.
+    onCalls((name, args) => {
+      if (name === "linkSync" && args[1] === writerLock(c.folder) && existsSync(aside)) renameSync(aside, own);
+    });
+    const before = [everything(w.copy), readFileSync(aside, "utf8")];
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+    expect([everything(w.copy), readFileSync(own, "utf8")]).toEqual(before);
+    expect(await heldCopies("s9", w.data)).toHaveLength(1); // not settled either
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [mergeUndone("t1", w.work)] });
+    expect(w.texts()).toEqual(AS_WAS);
+  });
+
+  it("nothing is touched or said when it cannot be told whether the copy is a loop's, or its lock cannot be tried", async () => {
+    for (const fault of ["record", "lock"] as const) {
+      const w = await loopWorld();
+      const t1 = await w.cutShort();
+      if (fault === "lock") mkdirSync(path.join(w.lock, "use.lock"), { recursive: true });
+      const before = [everything(w.copy), everything(t1.folder)];
+      const file = recordFile(recordFolder(w.loops, "lp1"));
+      if (fault === "record") onCalls((name, args) => {
+        if (name === "statSync" && args[0] === file) throw Object.assign(new Error("made-up refusal"), { code: "EACCES" });
+      });
+      expect(await recoverWriters({ data: w.data, run: missing }), fault).toStrictEqual({ lines: [] });
+      const got = await recoverWriters({ data: w.data, run: missing, owns: "lp2" }); // another loop's owner is not concerned
+      expect(got, fault).toStrictEqual({ lines: [], loop: { kind: "clear" } });
+      expect([everything(w.copy), everything(t1.folder)], fault).toEqual(before);
+    }
+  });
+
+  it("the loop's lock is let go when a writer's lock cannot be taken", async () => {
+    const w = await loopWorld();
+    const t1 = await w.cutShort();
+    mkdirSync(`${writerLock(t1.folder)}.${process.pid}`); // where the lock's own temporary file goes
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+    expect([w.texts(), await tried(w)]).toEqual([HALF("t1"), "took"]);
+  });
+});
+
+describe("a loop's owner:", { timeout: 60_000 }, () => {
+  // The world, and this process holding the loop's lock, as every caller that names itself its owner does.
+  const owned = async () => {
+    const w = await loopWorld();
+    const lock = makeAndTake(w.lock);
+    if (lock === "busy") throw new Error("the lock was taken");
+    onTestFinished(() => lock.release());
+    return { ...w, lines: (o: Parameters<typeof recoverWriters>[0] = {}) => recoverWriters({ data: w.data, run: missing, owns: "lp1", ...o }) };
+  };
+  type Owned = Awaited<ReturnType<typeof owned>>;
+  const CLEAR = { kind: "clear" };
+
+  // The four faults, each put into the writer folders of session `session`, whose copy t1 merges into `into`. `error`: what
+  // the owner is told.
+  const FAULTS: Record<string, (w: LoopWorld, session: string, into: string) => Promise<{ error: string | RegExp }>> = {
+    "an unreadable merge log": async (w, session, into) => {
+      const c = await w.copyOf("t1", { session, copy: session, from: into });
+      await w.halfMerged(c, "t1", into);
+      const log = path.join(c.folder, "merge-1.jsonl");
+      writeFileSync(log, `not a row\n${readFileSync(log, "utf8")}`);
+      return { error: `${log} has a line that is not a merge log row` };
+    },
+    "an unreadable record": async (w, session, into) => {
+      const c = await w.copyOf("t1", { session, copy: session, from: into });
+      await w.halfMerged(c, "t1", into);
+      const record = path.join(c.folder, "record.json");
+      writeFileSync(record, "{");
+      return { error: `${record} is not valid JSON: line 1, column 2` };
+    },
+    "a writer lock that cannot be taken": async (w, session, into) => {
+      const c = await w.copyOf("t1", { session, copy: session, from: into });
+      await w.halfMerged(c, "t1", into);
+      mkdirSync(`${writerLock(c.folder)}.${process.pid}`);
+      return { error: /^E\w+: / };
+    },
+    "a folder of writers that cannot be listed": async (w, session) => {
+      const folder = path.join(w.data, "writers", session);
+      mkdirSync(path.dirname(folder), { recursive: true });
+      writeFileSync(folder, "");
+      return { error: /^ENOTDIR: / };
+    },
+  };
+
+  it("with no writer folder at all the copy is confirmed clear, and Docker is asked nothing", async () => {
+    const w = await owned();
+    const calls: string[][] = [];
+    expect(await w.lines({ run: async (args) => (calls.push(args), "missing") })).toStrictEqual({ lines: [], loop: CLEAR });
+    expect(calls).toEqual([]);
+  });
+
+  it("a half-done merge is undone, with today's line, and the copy is confirmed clear, then and at the next look", async () => {
+    const w = await owned();
+    await w.cutShort();
+    expect(await w.lines()).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop: CLEAR });
+    expect(w.texts()).toEqual(AS_WAS);
+    expect(await w.lines()).toStrictEqual({ lines: [], loop: CLEAR });
+  });
+
+  it("a merge that was done leaves the copy confirmed clear, the writer's folder removed", async () => {
+    const w = await owned();
+    const t1 = await w.cutShort();
+    await addRow(path.join(t1.folder, "merge-1.jsonl"), { row: "done" });
+    expect(await w.lines()).toStrictEqual({ lines: [], loop: CLEAR });
+    expect([w.texts(), existsSync(t1.folder)]).toEqual([HALF("t1"), false]);
+  });
+
+  it("a merge whose undo cannot go through is outstanding, with today's line", async () => {
+    const w = await owned();
+    const t1 = await w.cutShort();
+    const backup = path.join(t1.backups, "z.txt");
+    unlinkSync(backup);
+    const got = await w.lines();
+    expect(got.lines).toHaveLength(1);
+    expect(got.lines[0]).toMatch(/^A merge of t1's changes into .+ was cut short and could not be fully undone\. /);
+    expect(got).toStrictEqual({ lines: got.lines, loop: { kind: "outstanding" } });
+  });
+
+  for (const [fault, put] of Object.entries(FAULTS)) {
+    it(`${fault} for the loop's copy: could not be established, with the error, the copy byte for byte as before`, async () => {
+      const w = await owned();
+      const { error } = await put(w, "lp1", w.work);
+      const before = everything(w.copy);
+      const { lines, loop } = await w.lines();
+      const log = path.join(w.data, "writers", "lp1", "t1", "merge-1.jsonl");
+      // An unreadable log is said today too; nothing else is.
+      expect(lines).toEqual(fault === "an unreadable merge log" ? [`${log} has a line that is not a merge log row`] : []);
+      expect(loop).toEqual({ kind: "unknown", error: typeof error === "string" ? error : expect.stringMatching(error) });
+      expect(everything(w.copy)).toEqual(before);
+    });
+
+    it(`${fault} in another session's folders: confirmed clear, and what is said is what is said with no owner`, async () => {
+      const w = await owned();
+      const { work } = await snapshot(w.root, "s2", w.data);
+      await put(w, "s2", work);
+      const plain = await recoverWriters({ data: w.data, run: missing });
+      expect(await w.lines()).toStrictEqual({ ...plain, loop: CLEAR });
+    });
+
+    it(`${fault} for the loop's copy with no owner named: as before this release`, async () => {
+      const w = await loopWorld();
+      await put(w, "lp1", w.work);
+      const before = everything(w.copy);
+      const log = path.join(w.data, "writers", "lp1", "t1", "merge-1.jsonl");
+      const said = fault === "an unreadable merge log" ? [`${log} has a line that is not a merge log row`] : [];
+      expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: said });
+      expect(everything(w.copy)).toEqual(before);
+    });
+  }
+
+  // A listing the system refuses, where the test above has a file in the folder's place: with no owner it is thrown.
+  const refused = (folder: string) =>
+    onCalls(undefined, (name, args) => {
+      if (name === "readdir" && args[0] === folder) throw Object.assign(new Error("made-up refusal"), { code: "EACCES" });
+    });
+
+  it("a refused listing is thrown with no owner; for the owner that of writers/ or of the loop's folder could not be " +
+    "established, and another session's is passed over, the loop's own merge undone", async () => {
+    const w = await owned();
+    await w.cutShort();
+    await w.copyOf("t1", { session: "s2", copy: "s2", from: w.root });
+    const unknown = { lines: [], loop: { kind: "unknown", error: "made-up refusal" } };
+    for (const at of ["", "lp1", "s2"]) {
+      refused(path.join(w.data, "writers", at));
+      await expect(recoverWriters({ data: w.data, run: missing })).rejects.toThrow("made-up refusal");
+      expect(w.texts()).toEqual(HALF("t1"));
+      expect(await w.lines(), at).toStrictEqual(at === "s2" ? { lines: [mergeUndone("t1", w.work)], loop: CLEAR } : unknown);
+    }
+    expect(w.texts()).toEqual(AS_WAS);
+  });
+
+  it("a record that is not there, or that names no process, could not be established either", async () => {
+    for (const text of [undefined, JSON.stringify({ id: "t1", description: "x", to: "x" })]) {
+      const w = await owned();
+      const c = await w.cutShort();
+      const record = path.join(c.folder, "record.json");
+      if (text === undefined) unlinkSync(record);
+      else writeFileSync(record, text);
+      const error = text === undefined ? expect.stringMatching(/^ENOENT: /) : record;
+      expect(await w.lines()).toEqual({ lines: [], loop: { kind: "unknown", error } });
+      expect(w.texts()).toEqual(HALF("t1"));
+    }
+  });
+
+  it("an unreadable record in another session's folders, beside a half-done merge into the loop's copy, could not be established", async () => {
+    const w = await owned();
+    const c = await w.cutShort("t1", { session: "s2" });
+    const record = path.join(c.folder, "record.json");
+    writeFileSync(record, "{");
+    expect(await w.lines()).toStrictEqual({ lines: [], loop: { kind: "unknown", error: `${record} is not valid JSON: line 1, column 2` } });
+  });
+
+  it("a folder whose record names a process that is alive is repaired all the same, and one of another folder's is left", async () => {
+    const w = await owned();
+    const { pid } = await second(["-e", 'console.log("up"); process.stdin.resume()'], /^(up)\r?\n/);
+    await w.cutShort("t1", { record: { pid } });
+    const far = await w.copyOf("t1", { session: "s2", copy: "s2", from: w.root, record: { pid } });
+    await w.halfMerged(far, "s2", w.root);
+    expect(await w.lines()).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop: CLEAR });
+    expect([w.texts(), (await heldCopies("s2", w.data)).length]).toEqual([AS_WAS, 1]);
+    expect(w.texts(w.root)).toEqual(HALF("t1"));
+  });
+
+  it("a living process's nested tree is repaired whole when any folder of it touches the copy", async () => {
+    const w = await owned();
+    const t1 = await w.copyOf("t1", { record: { pid: process.ppid } });
+    const t2 = await w.copyOf("t2", { parent: "t1", from: t1.work, record: { pid: process.ppid, copy: undefined, project: undefined } });
+    await w.halfMerged(t2, "t2", t1.work);
+    expect(await w.lines()).toStrictEqual({ lines: [mergeUndone("t2", t1.work)], loop: CLEAR });
+    expect((await keptCopies("lp1", w.data)).map((k) => k.record.id).sort()).toEqual(["t1", "t2"]);
+  });
+
+  it("with Docker answering as not running, a half-done merge is undone and the copy is confirmed clear", async () => {
+    const w = await owned();
+    await w.cutShort();
+    const down: DockerRun = async () => ({ code: 1, out: "", err: "error during connect: the docker daemon is not running\n" });
+    expect(await w.lines({ run: down })).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop: CLEAR });
+    expect(w.texts()).toEqual(AS_WAS);
+  });
+
+  it("a sweep of old boxes that throws is thrown with no owner, and for the owner could not be established; nothing is touched", async () => {
+    const w = await owned();
+    await w.cutShort();
+    const run: DockerRun = async () => Promise.reject(new Error("made-up spawn failure"));
+    await expect(recoverWriters({ data: w.data, run })).rejects.toThrow("made-up spawn failure");
+    expect(await w.lines({ run })).toStrictEqual({ lines: [], loop: { kind: "unknown", error: "made-up spawn failure" } });
+    expect(w.texts()).toEqual(HALF("t1"));
+  });
+
+  it("a repair stopped by its signal could not be established", async () => {
+    const w = await owned();
+    await w.cutShort();
+    const got = await w.lines({ signal: AbortSignal.abort(new Error("made-up stop")) });
+    expect(got).toStrictEqual({ lines: [], loop: { kind: "unknown", error: "made-up stop" } });
+    expect(w.texts()).toEqual(HALF("t1"));
+  });
+
+  it("one folder outstanding and one that could not be established: could not be established is what is said", async () => {
+    const w = await owned();
+    await w.cutShort();
+    const record = path.join((await w.copyOf("t2")).folder, "record.json");
+    writeFileSync(record, "{");
+    const got = await w.lines({ run: boxOverIt(w.work) });
+    expect(got).toStrictEqual({ lines: [], loop: { kind: "unknown", error: `${record} is not valid JSON: line 1, column 2` } });
+  });
+
+  it("copies whose records name each other as parents are never reached, so a merge of theirs is outstanding", async () => {
+    const w = await owned();
+    await w.cutShort("t1", { record: { parent: "t2" } });
+    await w.copyOf("t2", { record: { parent: "t1" } });
+    expect(await w.lines()).toStrictEqual({ lines: [], loop: { kind: "outstanding" } });
+    expect(w.texts()).toEqual(HALF("t1"));
   });
 });

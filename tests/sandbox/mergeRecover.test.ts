@@ -16,7 +16,7 @@ import { addRow, type LogRecord, readLog } from "../../src/sandbox/mergeLog.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { ignoresCase } from "../../src/sandbox/mounts.js";
 import { type Manifest, PENDING } from "../../src/sandbox/snapshot.js";
-import { heldCopies, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
+import { heldCopies, keptCopies, recoverWriters as repair, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 12b plan, step 17 (design, section 2, "After a crash"): a writer's merge cut short at a test hook, as a crash
@@ -443,6 +443,12 @@ function writersWorld(tree: Record<string, string>) {
   return { dir, project, data, at, copyOf };
 }
 type WritersWorld = ReturnType<typeof writersWorld>;
+// The lines a launch says; with no loop's owner named there is nothing else in the answer (release 13a plan, step 16).
+const recoverWriters = async (o: Parameters<typeof repair>[0]) => {
+  const { lines, ...rest } = await repair(o);
+  expect(rest).toEqual({});
+  return lines;
+};
 
 // The check, then the write of `copy` into the project, written whole, or, with `cut`, cut for good at its file's step as
 // a crash cuts it (as crash does, above). Backups beside a session's copy in the data folder.

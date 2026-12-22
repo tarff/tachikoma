@@ -13,9 +13,14 @@ import { withLock } from "../auth/lock.js";
 import { privateDir, writePrivate } from "../auth/private.js";
 import { takeBackOnce } from "../core/checkpoints.js";
 import { dataDir } from "../core/datadir.js";
+import { lockFolder, loopsDir, makeAndTake } from "../core/loopLock.js";
+import { findRecord } from "../core/loopRecord.js";
+import { hasLoop, sessionsDir } from "../core/sessions.js";
 import { errorText } from "../core/types.js";
 import { changedSince, copyWhy, diskWhy, mergeNotUndone, mergeUndone } from "../core/writerText.js";
 import type { Workspace } from "../exec/workspace.js";
+import { notValidJson } from "../jsonWords.js";
+import type { OsLock } from "../memory/oslock.js";
 import { changes } from "./changes.js";
 import { docker, type DockerRun } from "./docker.js";
 import { alive, boxOver, sweepBoxes } from "./executor.js";
@@ -159,11 +164,17 @@ async function projectOf(real: string, copy: string, session: string, parent: st
   } catch {
     return {};
   }
-  for (const name of [PENDING, MANIFEST]) {
-    const root = (await readJson<Manifest>(path.join(path.dirname(work), name)).catch(() => undefined))?.root;
-    if (typeof root === "string") return { project: root, copy };
-  }
+  const root = await rootOf(path.dirname(work));
+  if (root !== undefined) return { project: root, copy };
   return {};
+}
+
+// The project a session copy was made of, as its manifest names it; undefined when neither name of it can be read.
+async function rootOf(copy: string): Promise<string | undefined> {
+  for (const name of [PENDING, MANIFEST]) {
+    const root = (await readJson<Manifest>(path.join(copy, name)).catch(() => undefined))?.root;
+    if (typeof root === "string") return root;
+  }
 }
 
 // The bytes of the files the snapshot would copy from `root`: `.git` and `.tachikoma` left out, no link followed (a
@@ -249,18 +260,80 @@ export const removeWriter = removeCopy;
 // not left for later, a copy still under its holding name is settled (settle): one whose newest log cannot be read, or
 // whose undo failed (its log left for the next launch; answers.md items 50 and 51), is kept, never removed, or, with no
 // manifest under its holding name, left as it is (release 12d plan, step 10b). Gives back
-// what to say: W79 (with the files changed since, in the same line), W80, or the reader's own words for a newest log it
-// cannot read. `say` is told W78 while another process holds a lock waited for. A copy a step cannot get through is left
-// as it is, for a later launch.
-export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<string[]> {
+// what to say (`lines`): W79 (with the files changed since, in the same line), W80, or the reader's own words for a newest
+// log it cannot read. `say` is told W78 while another process holds a lock waited for. A copy a step cannot get through is
+// left as it is, for a later launch.
+// Release 13a plan, step 16 (R4): a tree with a folder that touches a loop's copy (copiesOf) is repaired only under that
+// loop's lock, tried once and before the tree's first writer lock, and let go after the tree; while another process
+// holds it, or it cannot be tried, the tree is left whole and nothing is said. A log that names such a copy only once its
+// writer's lock is held is left for later. No note is written in the lock.
+// `owns`: this process holds the lock of the loop of this id, so that one is not tried, and its trees are repaired
+// whatever process their records name: a round's process can outlive the loop's, and none of them may write once its
+// loop's lock is another's. The answer (`loop`) then says whether the loop's copy is clear of half-done merges. It is
+// clear only when every folder that touches the copy was looked at and left nothing to undo; whatever could not be read
+// or done on the way to that is `unknown`, with the first such error, before anything known to be outstanding.
+export async function recoverWriters(
+  o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; owns?: string } = {},
+): Promise<Repaired> {
   const data = o.data ?? dataDir();
   const run = o.run ?? docker;
-  const dead = (await everyCopy(data)).filter((c) => !alive(c.record.pid));
-  if (!dead.length) return [];
-  await sweepBoxes(run);
+  const { owns } = o;
   const said: string[] = [];
+  let error: string | undefined;
+  const failed = (err: unknown) => void (error ??= errorText(err));
+  // The folders that touch the owned copy and are not known to leave nothing to undo.
+  const open = new Set<string>();
+  const answer = (): Repaired => ({
+    lines: said,
+    ...(owns !== undefined && { loop: error !== undefined ? { kind: "unknown", error } : { kind: open.size ? "outstanding" : "clear" } }),
+  });
+  let copies: Recorded[];
+  try {
+    const missed = async (session: string, err: unknown, folder?: string) => {
+      if (session === owns || (folder !== undefined && (await mergingInto(folder, data)) === owns)) failed(err);
+    };
+    const all = await everyCopy(data, owns === undefined ? undefined : missed);
+    const mine = new Set<Recorded>();
+    if (owns !== undefined) for (const c of all) if ((await copiesOf(c, data)).has(owns)) mine.add(c), open.add(c.folder);
+    // The rest of each such folder's tree with it.
+    for (let size = -1; size !== mine.size; ) {
+      size = mine.size;
+      for (const c of all) if ([...mine].some((m) => isParent(m, c) || isParent(c, m))) mine.add(c);
+    }
+    copies = all.filter((c) => mine.has(c) || !alive(c.record.pid));
+    if (!copies.length) return answer();
+    await sweepBoxes(run);
+  } catch (err) {
+    if (owns === undefined) throw err;
+    failed(err);
+    return answer();
+  }
   const lock = { data, ...(o.say && { say: o.say }), ...(o.signal && { signal: o.signal }) };
+  // The loops' locks this process took for the tree at hand, by the loop's id.
+  const held = new Map<string, OsLock>();
+  const around = async (tree: Recorded[], repair: () => Promise<void>) => {
+    try {
+      for (const c of tree) {
+        for (const name of await copiesOf(c, data)) {
+          const folder = name === owns || held.has(name) ? undefined : await loopLock(name, data);
+          if (folder === undefined) continue;
+          const got = makeAndTake(folder);
+          if (got === "busy") return;
+          held.set(name, got);
+        }
+      }
+      await repair();
+    } catch (err) {
+      if (tree.some((c) => open.has(c.folder))) failed(err);
+    } finally {
+      for (const got of held.values()) got.release();
+      held.clear();
+    }
+  };
   const recover = async (c: Recorded) => {
+    for (const name of await copiesOf(c, data)) {
+      if (name !== owns && !held.has(name) && (await loopLock(name, data)) !== undefined) return undefined;
+    }
     const got = await recoverMerge(c.folder, { ...lock, run });
     const { id } = c.record;
     if (got.kind === "undone") said.push(got.changed.length ? `${mergeUndone(id, got.target)} ${changedSince(got.changed)}` : mergeUndone(id, got.target));
@@ -271,10 +344,57 @@ export async function recoverWriters(o: { data?: string; run?: DockerRun; say?: 
     // An undo that failed keeps the copy as an unreadable log does: its log is for the next launch (Codex review P1,
     // answers.md items 50 and 51).
     const unread = got.kind === "unread" || got.kind === "notUndone";
+    if (got.kind === "unread" && open.has(c.folder)) failed(got.error);
+    if (got.kind === "none" || got.kind === "done" || got.kind === "undone") open.delete(c.folder);
     return got.kind === "later" ? undefined : { done: got.kind === "done", unread };
   };
-  await inTrees(dead, recover, (c, got) => settle(c.folder, c.record.id, { ...lock, ...got, run, boxes: true }));
-  return said;
+  await inTrees(copies, recover, (c, got) => settle(c.folder, c.record.id, { ...lock, ...got, run, boxes: true }), {
+    around,
+    failed: (c, err) => {
+      if (open.has(c.folder)) failed(err);
+    },
+  });
+  return answer();
+}
+
+// What recoverWriters gives back: the lines to say, and, to the holder of a loop's lock, whether that loop's copy is clear.
+export interface Repaired { lines: string[]; loop?: { kind: "clear" | "outstanding" } | { kind: "unknown"; error: string } }
+
+// The names of the session copies a writer's folder touches (release 13a plan, R4): the one its record names, the one its
+// changes merge into, and the one a merge begun and not ended was writing to.
+async function copiesOf(c: Recorded, data: string): Promise<Set<string>> {
+  const { copy, to } = c.record;
+  const names = [copy, typeof to === "string" ? copyAt(to, data) : undefined, await mergingInto(c.folder, data)];
+  return new Set(names.filter((name) => typeof name === "string"));
+}
+
+// The name of the session copy that a writer folder's newest log was merging into, when that merge has not ended; none for
+// a log that cannot be read, which names no folder.
+async function mergingInto(folder: string, data: string): Promise<string | undefined> {
+  const log = await newestLog(folder).catch(() => undefined);
+  return log && !log.ended ? copyAt(log.target, data) : undefined;
+}
+
+// The name of the session copy whose work/ this folder is, or is in; undefined for any other folder.
+function copyAt(folder: string, data: string): string | undefined {
+  const real = (p: string) => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const rel = path.relative(real(path.join(data, "copies")), real(folder));
+  const [name, work] = rel.split(path.sep);
+  return !path.isAbsolute(rel) && name !== ".." && work === "work" ? name : undefined;
+}
+
+// The folder of the lock of the loop a session copy belongs to, told as `tachi review` tells it (copies.ts, takeLoop): the
+// loop's record in the project the copy's manifest names, or in any when that cannot be read. None for a copy of no loop.
+async function loopLock(name: string, data: string): Promise<string | undefined> {
+  const root = await rootOf(path.join(data, "copies", name));
+  const loops = root === undefined ? findRecord(name, data) : hasLoop(sessionsDir(root, data), name) ? loopsDir(root, data) : undefined;
+  return loops && lockFolder(loops, name);
 }
 
 // Release 12b plan, step 31: at a session's end, once every writer this process started has ended (Tasks, finishing), its
@@ -318,26 +438,32 @@ export async function takeBackRecords(folder: string): Promise<void> {
 // brothers and sisters by their ids, then, unless `first` gave back nothing, `then` under the same locks, given what
 // `first` gave back. So a child's copy is settled before its parent's, whose record is still there as the child is kept
 // (keep). A step that fails leaves the copy as it is. A copy whose parent is not among `copies` is a tree's top.
+// `around` runs each whole tree, told its copies, and may leave it; `failed` is told of a `first` that failed.
 async function inTrees(
   copies: Recorded[],
   first: (c: Recorded) => Promise<Merged | undefined>,
   then: (c: Recorded, got: Merged) => Promise<void>,
+  o: { around?: (tree: Recorded[], run: () => Promise<void>) => Promise<void>; failed?: (c: Recorded, err: unknown) => void } = {},
 ): Promise<void> {
   const byId = (a: Recorded, b: Recorded) => a.record.id.localeCompare(b.record.id, undefined, { numeric: true });
   const session = (c: Recorded) => path.dirname(c.folder);
-  const parentOf = (c: Recorded) => copies.find((p) => session(p) === session(c) && p.record.id === c.record.parent);
+  const parentOf = (c: Recorded) => copies.find((p) => isParent(p, c));
+  const childrenOf = (c: Recorded) => copies.filter((k) => k !== c && parentOf(k) === c).sort(byId);
+  const whole = (c: Recorded): Recorded[] => [c, ...childrenOf(c).flatMap(whole)];
   const tree = async (c: Recorded, parent?: string): Promise<void> => {
     const locked = <T>(fn: () => Promise<T>) => {
       const own = () => withLock(writerLock(c.folder), fn);
       return parent === undefined ? own() : withLock(writerLock(parent), own);
     };
-    const got = await locked(() => first(c)).catch(() => undefined);
-    for (const child of copies.filter((k) => k !== c && parentOf(k) === c).sort(byId)) await tree(child, c.folder);
+    const got = await locked(() => first(c)).catch((err: unknown) => void o.failed?.(c, err));
+    for (const child of childrenOf(c)) await tree(child, c.folder);
     if (got) await locked(() => then(c, got)).catch(() => {});
   };
   const tops = copies.filter((c) => c.record.parent === undefined || parentOf(c) === undefined);
-  for (const c of tops.sort((a, b) => session(a).localeCompare(session(b)) || byId(a, b))) await tree(c);
+  for (const c of tops.sort((a, b) => session(a).localeCompare(session(b)) || byId(a, b))) await (o.around ? o.around(whole(c), () => tree(c)) : tree(c));
 }
+
+const isParent = (p: Recorded, c: Recorded) => path.dirname(p.folder) === path.dirname(c.folder) && p.record.id === c.record.parent;
 
 // A writer's copy still under its holding name, its writer and its merge over, settled under its lock, which the caller
 // holds (release 12b plan, step 31): removed when its merge was done (`done`) or it holds no changes, else kept and given
@@ -393,18 +519,43 @@ export async function heldChild(folder: string, id: string): Promise<boolean> {
 }
 
 // Every writer folder of every session under writers/ whose record reads and names a process; one whose does not is left
-// alone, as whether its session has ended cannot be told.
-async function everyCopy(data: string): Promise<Recorded[]> {
+// alone, as whether its session has ended cannot be told. `missed`, when given, is told of each of those with why, and of a
+// session's folder that is none or cannot be listed, and the rest are read; without it a listing that fails is thrown.
+async function everyCopy(data: string, missed?: (session: string, err: unknown, folder?: string) => Promise<void>): Promise<Recorded[]> {
   const sessions = await readdir(path.join(data, "writers"), { withFileTypes: true }).catch((err: NodeJS.ErrnoException) => {
     if (err.code === "ENOENT") return [];
     throw err;
   });
   const found: Recorded[] = [];
   for (const s of sessions) {
-    if (!s.isDirectory()) continue;
-    for (const folder of await foldersOf(s.name, data)) {
-      const record = await readJson<WriterRecord>(path.join(folder, RECORD)).catch(() => undefined);
+    if (!s.isDirectory()) {
+      const dir = writers(s.name, data);
+      await missed?.(s.name, await readdir(dir).then(() => dir, (err: unknown) => err));
+      continue;
+    }
+    let folders: string[];
+    try {
+      folders = await foldersOf(s.name, data);
+    } catch (err) {
+      if (!missed) throw err;
+      await missed(s.name, err);
+      continue;
+    }
+    for (const folder of folders) {
+      const file = path.join(folder, RECORD);
+      let why: unknown = file;
+      const record = await readFile(file, "utf8").then(
+        (text) => {
+          try {
+            return JSON.parse(text) as WriterRecord;
+          } catch {
+            why = notValidJson(file, text); // the parser's own words would quote the file
+          }
+        },
+        (err: unknown) => void (why = err),
+      );
       if (typeof record?.id === "string" && Number.isInteger(record.pid) && record.pid > 0) found.push({ folder, record });
+      else await missed?.(s.name, why, folder);
     }
   }
   return found;

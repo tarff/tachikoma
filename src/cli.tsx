@@ -598,7 +598,7 @@ const quit = () => process.exit(128 + constants.signals.SIGINT);
 // launch waits for it. W78, while another process holds a lock it waits for, is said at once, grey, as the launch's own
 // lines before the window are. What it did (W79, W80) is said on stderr with -p, and in the window under the start-up
 // box, as the sandbox's lines are. A recovery that fails says nothing, and leaves the copies for a later launch.
-const recovered = await recoverWriters({ data, say: (line) => console.error(gray(line)) }).catch(() => [] as string[]);
+const recovered = await recoverWriters({ data, say: (line) => console.error(gray(line)) }).then((r) => r.lines).catch(() => [] as string[]);
 if (!interactive) for (const line of recovered) console.error(gray(line));
 if (sandbox !== "off") {
   const stop = new AbortController();
