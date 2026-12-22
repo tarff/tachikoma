@@ -1997,6 +1997,11 @@ describe("a loop's saved options", () => {
     expect(models({ judge: "" })).toEqual({ fallback: "x:1", worker: "x:2", judge: null });
   });
 
+  it("writes memory as off with --no-memory, over a file that names a memory program", () => {
+    const file = { lead: "openai:a", memory: { use: "/opt/mempalace" } };
+    expect(saved({ ...until, "no-memory": true }, {}, file).memory).toBe("off");
+  });
+
   it("writes all three parts of the sandbox's limits, null for each one the settings leave out", () => {
     const limits = (sandboxLimits: File["sandboxLimits"]) => saved(until, {}, { lead: "openai:a", sandboxLimits }).sandboxLimits;
     expect(limits({ memory: "4g" })).toStrictEqual({ memory: "4g", cpus: null, pids: null });
