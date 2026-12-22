@@ -52,8 +52,10 @@ function running(pid: number): boolean {
 const busy = (err: unknown) => process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "");
 
 // Takes the lock and returns null, or returns the pid holding it (0 while Windows is removing it, or
-// will not let it be removed yet).
+// will not let it be removed yet, and while this process itself holds it, so a wait for that is said
+// to no one, as one in the queue below is not).
 function tryTake(file: string): number | null {
+  if (held.has(file)) return 0;
   // The pid is written to a file of this process's own first, then linked in as the lock. Linking
   // fails if the lock exists, and the lock is never seen without its pid.
   const mine = `${file}.${process.pid}`;
@@ -151,15 +153,16 @@ function abortable(before: Promise<void>, signal?: AbortSignal): Promise<void> {
   });
 }
 
-// Calls within one process queue here; the lock file is for other processes. Each call's turn ends
+// Calls of withLock within one process queue here; the lock file is for other processes, and for a
+// lock that tryLock or withLockOnce holds in this one (tryTake). Each call's turn ends
 // when it does, so a call cancelled while waiting lets the next one go when its own turn comes.
 const queues = new Map<string, Promise<void>>();
 
 // The lock or nothing, without waiting: a session's open-lock, which its window holds until it leaves the session
 // (release 8a plan, choice 8). The same lock file as withLock's, so one a crashed window left is taken over. Held already
-// in this process is held: tryTake would take its own pid for one left by an earlier process.
+// in this process is held.
 export function tryLock(file: string): (() => void) | null {
-  if (held.has(file) || tryTake(file) !== null) return null;
+  if (tryTake(file) !== null) return null;
   // Once only, so a window's old release can never remove the lock it, or another part of it, took since.
   let done = false;
   return () => {
