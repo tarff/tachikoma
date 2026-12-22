@@ -6290,8 +6290,6 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(s.errors.map((e) => [e.kind, e.attempted, e.message])).toEqual([["hook", "PostToolBatch hook", "PostToolBatch hook failed: listener broke"]]);
   });
 
-  // Release 12a plan, step 25 (A19, "Which messages get it"): the model's limits after a hooked batch's text and the
-  // rest the message takes, saved in its joined line; none on a message after which the turn ends.
   // Release 13a plan, step 9: a hook's stop wins over a report_stuck of the same reply, and with none the turn ends as stuck
   // with no hook's line.
   describe("a report_stuck beside hooks", () => {
@@ -6328,6 +6326,8 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     });
   });
 
+  // Release 12a plan, step 25 (A19, "Which messages get it"): the model's limits after a hooked batch's text and the
+  // rest the message takes, saved in its joined line; none on a message after which the turn ends.
   describe("the model told its limits (release 12a plan, step 25)", () => {
     // The stand-in lead counts no requests, so the part says none used.
     const told: Part = {
