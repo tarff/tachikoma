@@ -702,15 +702,22 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect([copies(h), records(h)]).toEqual([[], []]);
   });
 
-  // The test writes the file in the model's place, as the stand-in Docker keeps none.
-  it("until: a passed loop with changes", async () => {
+  // The test writes the file in the model's place, as the stand-in Docker keeps none. The one press comes in the shutdown,
+  // after the check passed, and changes nothing: the loop stays passed.
+  it("until: a passed loop with changes, and one Ctrl-C after the check passed", async () => {
     const work = (id: string) => path.join(h.data, "copies", id, "work", "new.txt");
     const h: Harness = await harness(() => {
       for (const id of copies(h)) writeFileSync(work(id), "made-up\n");
       return { text: "done" };
     });
     boxCheck(h, 0);
-    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"]);
+    h.box("hold-stop");
+    const { module, send, outlived } = signal(h, "SIGINT");
+    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"], { imports: [module] });
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    send();
+    await h.until(() => expect(outlived()).toBe(true));
+    h.box("stop");
     expect([await r.closed, r.stdout(), copies(h).length]).toEqual([0, "done\n", 1]);
     const id = copies(h)[0]!;
     expect(lines(r.stderr()).slice(3)).toEqual([checkLine(1, 3, "passed"), `Changes kept for review: tachi review ${id}`]);
