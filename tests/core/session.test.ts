@@ -10784,6 +10784,33 @@ describe("Session, the turn and the budget (release 12a plan, step 15)", { timeo
     expect([hits, lead.seen, session.messages, box]).toEqual([["time", "time"], [], [], ["t1 finished: x"]]);
   });
 
+  // Release 13a (answers.md item 95): a subagent's turn is the run's own work, so a limit that refuses it as it begins is
+  // said as one that refuses its request is: once, however many are refused (A9). A prompt of the user's is still said each time.
+  it.each(["time", "cost", "requests", "unknown", "aside"] as const)("says the limit's line once (%s) when subagents are refused as " +
+    "their turns begin, and not again when the lead's own request is", async (reason) => {
+    const none = { setTimer: () => 0, clearTimer: () => {} };
+    const budget =
+      reason === "time" ? new Budget({ limits: { time: 1000 }, counts: "wall", start: 0, now: () => 5000, ...none })
+      : reason === "requests" ? new Budget({ limits: { requests: 1 } })
+      : new Budget({ limits: { cost: 100, ...(reason === "aside" && { time: 1000 }) }, ...none });
+    const hits = hitsOf(budget);
+    if (reason === "cost") budget.settle({ units: 100 });
+    if (reason === "requests") budget.takeRequest();
+    if (reason === "unknown") budget.settle("unknown");
+    if (reason === "aside") budget.startClaude("t9", "key");
+    const provider = new FakeProvider("a", [reply("never")]);
+    const made = async (more: object) => new Session({ lead: provider, tools: [], system: "t", ctx: await tempContext(), bus: new Bus(), budget, ...more });
+    for (const id of ["t1", "t2"]) {
+      const subagent = await made({ subagent: true, id });
+      expect(await subagent.send("look")).toEqual({ limit: reason, unsent: true });
+      expect([id, hits]).toEqual([id, [reason]]);
+    }
+    expect(() => budget.takeRequest()).toThrow(BudgetRefusal);
+    expect(hits).toEqual([reason]);
+    expect(await (await made({})).send("hi")).toEqual({ limit: reason, unsent: true });
+    expect([hits, provider.seen]).toEqual([[reason, reason], []]);
+  });
+
   it("aborts a held request when time runs out and ends the turn with the limit ending naming time, also when that " +
     "request was the last one allowed", async () => {
     const t = ticking();

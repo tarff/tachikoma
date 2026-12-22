@@ -1275,11 +1275,17 @@ export class Session {
     // The budget controller is asked before anything else (release 12a plan, step 15): a turn it would refuse ends with
     // the limit's ending, unsent, and a prompt of the user's is reported as a refusal of something the user asked for, so
     // the limit's line is said each time (A9). A turn of background answers alone reports nothing: its caller checks
-    // first (steps 19 and 20).
+    // first (steps 19 and 20). A subagent's is work of the run's own, so its refusal is said once, as its request's is.
     const budget = this.opts.budget;
     const refused = budget?.turnRefusal();
     if (refused !== undefined) {
-      if (typed.length && !this.opts.subagent) budget!.userRefused(refused);
+      if (this.opts.subagent) {
+        try {
+          budget!.admit("subagent");
+        } catch (err) {
+          if (!(err instanceof BudgetRefusal)) throw err;
+        }
+      } else if (typed.length) budget!.userRefused(refused);
       return { limit: refused, unsent: true };
     }
     this.#running = true;

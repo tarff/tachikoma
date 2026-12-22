@@ -107,6 +107,20 @@ const errorIn = (text: string | undefined, line: (error: string) => string) => {
 const said = (r: Run, line: (error: string) => string) => r.stderr().split(line("|").split("|")[0]!).length - 1;
 const requestsRanOut = (n: number) => limitLine("requests", { requests: { used: n, max: n } } as BudgetSnapshot, "working", true);
 const TOTALS = ["Time: ", "Requests: ", "Cost: "].map((start) => expect.stringMatching(`^${start}`) as string); // said after a limit
+// A SubagentStart hook that lets one subagent go on at once and holds every other back until `go` is called. It ends by itself
+// once the test's folder is gone.
+const holdSubagents = (h: Harness) => {
+  const [script, first, go] = ["hold-subagents.mjs", "first-subagent", "go"].map((name) => path.join(h.top, name)) as [string, string, string];
+  writeFileSync(script, `import { existsSync, writeFileSync } from "node:fs";
+    import { setTimeout as sleep } from "node:timers/promises";
+    const [first, go, top] = ${JSON.stringify([first, go, h.top])};
+    let held = false;
+    try { writeFileSync(first, "", { flag: "wx" }); } catch { held = true; }
+    while (held && !existsSync(go) && existsSync(top)) await sleep(20);`);
+  settings(h, { hooks: { SubagentStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] } });
+  return () => writeFileSync(go, "");
+};
+const helper = (task: string) => ({ name: "delegate", args: { description: task, task } });
 const checksRun = (h: Harness) => (existsSync(path.join(h.top, "check-runs")) ? readFileSync(path.join(h.top, "check-runs"), "utf8").length : 0);
 // The model reads a file, so its turn goes on to another request.
 const READS: Reply = { tools: [{ name: "read_file", args: { path: "notes.txt" } }] };
@@ -585,10 +599,9 @@ describe("a -p loop", { timeout: 60_000 }, () => {
   });
 
   // Of two subagents, one has the last request, which fails, and the other is refused, so the limit is announced; the model's
-  // report ends the turn with no request of its own to refuse, and the round's result is the failed request. It depends on
-  // both subagents' turns beginning before either request is sent: a turn begun later is refused with nothing announced.
+  // report ends the turn with no request of its own to refuse, and the round's result is the failed request. Both
+  // subagents' turns begin before either request is sent, so the one refused is refused as it asks for its request.
   it("until: a limit already announced wins over a failed request", async () => {
-    const helper = (task: string) => ({ name: "delegate", args: { description: task, task } });
     const h = await harness((n) =>
       n === 1 ? { tools: [helper("look here"), helper("look there"), { name: "report_stuck", args: { reason: "no way in" } }] } : { status: 400 });
     const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3", "--max-requests", "2"]);
@@ -599,6 +612,42 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect(events.at(-1)).toEqual({ event: "loop", data: { ended: "limit", resume: id } });
     expect(lines(r.stderr())).toEqual([requestsRanOut(2), stuckLine("no way in"), ...TOTALS, notFinished(id, "requests")]);
     expect([h.sent.length, checksRun(h), state.ended]).toEqual([2, 0, "requests"]);
+  });
+
+  // The second subagent's turn begins only once the last request is used, so it is refused as it begins (answers.md item 95).
+  it("until: a limit that refuses a subagent as its turn begins wins over a failed request", async () => {
+    let go!: () => void;
+    const h = await harness((n) => {
+      if (n === 1) return { tools: [helper("look here"), helper("look there"), { name: "report_stuck", args: { reason: "no way in" } }] };
+      go();
+      return { status: 400 };
+    });
+    go = holdSubagents(h);
+    const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3", "--max-requests", "2"]);
+    expect(await r.closed).toBe(3);
+    const { id, state } = left(h);
+    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string });
+    expect(events.filter((e) => e.event === "limit")).toEqual([{ event: "limit", data: { limit: "requests", used: 2, max: 2 } }]);
+    expect(events.at(-1)).toEqual({ event: "loop", data: { ended: "limit", resume: id } });
+    expect(lines(r.stderr())).toEqual([requestsRanOut(2), stuckLine("no way in"), ...TOTALS, notFinished(id, "requests")]);
+    expect([h.sent.length, checksRun(h), state.ended]).toEqual([2, 0, "requests"]);
+  });
+
+  // The same refusal in a run without --until: the lead's own next request is refused after it, and the line is said once.
+  it("an ordinary run says the limit once when subagents are refused as their turns begin, and then the lead", async () => {
+    let go!: () => void;
+    const h = await harness((n) => {
+      if (n === 1) return { tools: [helper("look here"), helper("look there"), helper("look everywhere")] };
+      go();
+      return { text: "found" };
+    });
+    go = holdSubagents(h);
+    const r = h.tachi([...OFF, "--json", "--max-requests", "2"]);
+    expect(await r.closed).toBe(3);
+    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string });
+    expect(events.filter((e) => e.event === "limit" || e.event === "error")).toEqual([{ event: "limit", data: { limit: "requests", used: 2, max: 2 } }]);
+    expect(lines(r.stderr())).toEqual([requestsRanOut(2), ...TOTALS]);
+    expect(h.sent).toHaveLength(2);
   });
 
   // A later round's prompt is Tachikoma's note (answers.md item 57), so the hook for the user's prompts never gets it.

@@ -1301,6 +1301,30 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     expect(tasks.take()).toEqual([`Background task t1 (find x) failed: t1 was stopped: ${REQUESTS}.`]);
   });
 
+  // Release 13a (answers.md item 95): a SubagentStart hook holds each subagent but the first back, so their turns begin once
+  // the last request is used. `lead`: whether the lead's own request is refused after them, as in an ordinary run.
+  it.each([["and says no more when the lead's own request is refused after them", true], ["though nothing of the lead's is refused", false]] as const)(
+    "says the limit once when several subagents are refused as their turns begin, %s", async (_name, lead) => {
+      const delegate = (n: number) => ({ id: `c${n}`, type: "function", function: { name: "delegate", arguments: JSON.stringify({ description: "look", task: "look" }) } });
+      const sent = stubbed(...(lead ? [chat({ tool_calls: [delegate(1), delegate(2), delegate(3)] }, "tool_calls")] : []), answer("found"));
+      const budget = new Budget({ limits: { requests: lead ? 2 : 1 } });
+      const hits: string[] = [];
+      budget.onHit((reason) => hits.push(reason));
+      const provider = new OpenAIProvider("ollama", "m", budget);
+      const [bus, ctx] = [new Bus(), await tempContext()];
+      let used!: () => void;
+      const usedUp = new Promise<void>((r) => (used = r));
+      budget.onChange(() => void (budget.turnRefusal() && used()));
+      const fire = async (id: string) => (id !== "t1" && (await usedUp), { context: [] });
+      const hooks = { for: ({ id }: { id: string }) => ({ fire: () => fire(id), agentType: "Explore" }) } as unknown as Hooks;
+      const tasks = new Tasks({ bus, max: 8, worker: () => provider, system: "sub", tools: [], ctx, budget, hooks });
+      const session = new Session({ lead: provider, tools: [delegateTool(tasks, { headless: true })], system: "t", ctx, bus, budget });
+      if (lead) expect(await session.send("go")).toEqual({ limit: "requests" });
+      else await Promise.all([1, 2, 3].map(() => tasks.start("look", { background: true }).done));
+      expect([sent.length, hits]).toEqual([lead ? 2 : 1, ["requests"]]);
+      expect(tasks.all.map((t) => (t as SubagentTask).answer)).toEqual(["found", `t2 was stopped: ${REQUESTS}.`, `t3 was stopped: ${REQUESTS}.`]);
+    });
+
   it("gives each subagent's session the controller: a call it asks for on the unknown path is not run", async () => {
     const budget = new Budget({ limits: { cost: 1_000_000 } });
     const answers = [() => (budget.settle("unknown"), callTool("c1", "read_file", { path: "a.txt" })), () => reply("done")];

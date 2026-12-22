@@ -5,7 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, 
 import { z } from "zod";
 import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
-import { BudgetRefusal } from "../../src/core/budget.js";
+import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { judgeNotAsked, subagentStopped } from "../../src/core/budgetText.js";
 import { Checkpoints, type Ending } from "../../src/core/checkpoints.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
@@ -104,6 +104,7 @@ async function world(o: {
   folder?: string;
   hooks?: Hook[];
   transcript?: () => Transcript | undefined;
+  budget?: Budget;
   kit?: false; // no writer's kit, as a launch with the sandbox on has none until step 26
 }) {
   const top = privateTemp("tachi-writers-");
@@ -150,6 +151,7 @@ async function world(o: {
       tools: SUBAGENT_TOOLS,
       ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
       ...(o.kit === false ? {} : { kit }),
+      ...(o.budget ? { budget: o.budget } : {}),
       ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, null) } : {}),
       ...(o.transcript ? { transcript: o.transcript } : {}),
     });
@@ -160,6 +162,27 @@ async function world(o: {
 
 // Waits until the held worker has had `n` requests; a writer's first comes after its copy is made.
 const asked = (worker: Held, n: number) => vi.waitFor(() => expect(worker.asked.length).toBe(n), n === 1 ? { timeout: COPY_WAIT_MS } : undefined);
+
+// Release 13a (answers.md item 95): the last request is used while a writer's copy is being made, so its turn is refused as
+// it begins. The stand-in models ask for no request of the budget's, so nothing else is refused.
+describe("a writer refused by a limit as its turn begins", () => {
+  it.each([["one the lead started", "t1"], ["one a writer started", "t2"]] as const)("says the limit's line, once: %s", async (_name, id) => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const hits: string[] = [];
+    budget.onHit((reason) => hits.push(reason));
+    const input = { description: "part", task: "do a part", write: true };
+    const worker = new FakeProvider("w", turns(callTool("c1", "delegate", input), reply("done")));
+    const w = await world({ worker, budget });
+    w.bus.on("tasks", () => {
+      const t = w.tasks.all.find((x) => x.id === id) as SubagentTask | undefined;
+      if (t?.stage === "copying" && budget.turnRefusal() === undefined) budget.takeRequest();
+    });
+    await w.write().done;
+    const refused = w.tasks.all.find((x) => x.id === id) as SubagentTask;
+    expect([refused.state, refused.answer?.split("\n")[0]]).toEqual(["failed", subagentStopped(id, "requests")]);
+    expect([worker.seen.length, hits]).toEqual([id === "t1" ? 0 : 2, ["requests"]]);
+  });
+});
 
 describe("a writer runs in its copy", () => {
   it("copies the project into writers/<session>/t1/, and its write_file and edit_file change the copy, not the project", async () => {
