@@ -10,6 +10,10 @@ import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
+import type { BlockedFor } from "./core/loopLedger.js";
+import type { LoopEnd } from "./core/loopOwner.js";
+import type { LoopHow } from "./core/loopRecord.js";
+import { parseEvery, parseRounds } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
 import { REWIND_WORDS } from "./core/rewindWords.js";
@@ -95,10 +99,43 @@ export function headlessDeclined(summary: string, owner?: string, warnings: stri
 // Stopped wins: an aborted request reports no error, and the shell reads 128 + n as "stopped by signal n".
 // Then a spending limit that stopped the run before it finished, 3 (release 12a plan, step 19; A7).
 // A declined action fails the run, or a script would take a run that did nothing for success.
-export function headlessExit(run: { aborted: boolean; limited?: boolean; failed: boolean; declined: boolean }): number {
-  if (run.aborted) return 128 + constants.signals.SIGINT;
+// `loop`: how a loop ended (loopResult); only its failed request goes by the rules above.
+export function headlessExit(run: { aborted: boolean; limited?: boolean; failed: boolean; declined: boolean; loop?: LoopResult }): number {
+  const { loop } = run;
+  if (run.aborted || loop === "stopped") return 128 + constants.signals.SIGINT;
+  if (loop !== undefined && loop !== "failed") return LOOP_EXIT[loop];
   if (run.limited) return 3;
-  return run.failed || run.declined ? 1 : 0;
+  return run.failed || run.declined || loop === "failed" ? 1 : 0;
+}
+
+// How a loop's rounds ended (runUntil, core/untilLoop.ts), and its exit code (release 13a design, section 1): a passed
+// check whatever was declined, any limit, stuck, and what could not be written, saved or read.
+export type LoopResult = "passed" | LoopHow;
+const LOOP_EXIT: Record<Exclude<LoopResult, "stopped" | "failed">, number> = {
+  passed: 0,
+  rounds: 3, time: 3, requests: 3, cost: 3, unknown: 3, free: 3, local: 3,
+  stuck: 4,
+  notWritten: 1, notSaved: 1, notRead: 1, noResult: 1, noRequest: 1,
+};
+
+// How a loop ended, once the shutdown has spent its last (release 13a plan, step 13; its R6), and whether it is left to be
+// carried on (W20). `candidate`: the rounds' own result; `stopped`: Ctrl-C, not the ledger's stop; `blocked`: the
+// ledger's reason; `end`: what the owner's finish() gave, left out before it. A passed check has finished the record, so
+// no later failure undoes it, and a Ctrl-C changes the exit code alone.
+export function loopResult(o: {
+  candidate: LoopResult;
+  stopped: boolean;
+  blocked: BlockedFor | undefined;
+  end?: LoopEnd;
+}): { how: LoopResult; unfinished: boolean } {
+  const { candidate, blocked, end } = o;
+  const how = (): LoopResult => {
+    if (o.stopped || candidate === "stopped") return "stopped";
+    if (candidate === "passed") return candidate;
+    if (blocked === "notWritten" || end === "notWritten") return "notWritten";
+    return blocked === "notSaved" || blocked === "free" ? blocked : candidate;
+  };
+  return { how: how(), unfinished: candidate !== "passed" && end !== "finished" && end !== "neverRan" };
 }
 
 // Eight Claude Haiku 5.5 subagents ran at once on the user's account with none refused; eight was the
@@ -188,6 +225,10 @@ export interface Flags {
   "max-requests"?: string;
   "max-cost"?: string;
   "time-counts"?: string;
+  // A loop's (release 13a plan, step 13).
+  until?: string;
+  every?: string;
+  "max-rounds"?: string;
 }
 
 // Where commands run, and whether the box reaches the internet (release 7 design, "Launching"): both off unless asked for.
@@ -203,16 +244,21 @@ export type Network = (typeof NETWORKS)[number];
 // before. The screen is screenMode's, which also asks the terminal; createProvider checks the lead, fallback, worker and
 // judge at use. The sandbox, the network and the judge have no TACHI_ variable (release 7 plan, Task 7).
 // The flags are checked in release 5's order. The lead is leadOf's.
+// A -p loop has defaults of its own (release 13a plan, step 13): copy mode, `never` in it, and a timer loop's time by the
+// clock.
 export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings) {
+  const timer = flags.print !== undefined && flags.every !== undefined;
+  const loop = timer || (flags.print !== undefined && flags.until !== undefined);
+  const loopCopy = loop && (flags.sandbox ?? settings.sandbox ?? "copy") === "copy";
   return {
-    mode: oneOf<Mode>("--mode", flags.mode, MODES, OFFERED) ?? settings.mode ?? "ask", // the safest mode is the default
+    mode: oneOf<Mode>("--mode", flags.mode, MODES, OFFERED) ?? settings.mode ?? (loopCopy ? "never" : "ask"), // the safest mode is the default
     effort: oneOf<Effort>("--effort", flags.effort, EFFORTS) ?? settings.effort,
     fallback: flags.fallback ?? settings.fallback,
     worker: flags.worker ?? (env.TACHI_WORKER || undefined) ?? settings.worker,
     // Release 12c plan, step 2 (Q5 answer 1): the Claude Code workers from --workers, then the file, then none; there is
     // no TACHI_WORKERS variable. Kept for the hand-off, which nothing reads yet.
     workers: flags.workers === undefined ? (settings.workers ?? []) : workerList(flags.workers.split(","), "--workers"),
-    sandbox: oneOf<Sandbox>("--sandbox", flags.sandbox, SANDBOXES) ?? settings.sandbox ?? "off",
+    sandbox: oneOf<Sandbox>("--sandbox", flags.sandbox, SANDBOXES) ?? settings.sandbox ?? (loop ? "copy" : "off"),
     network: oneOf<Network>("--network", flags.network, NETWORKS) ?? settings.network ?? "off",
     judge: flags.judge ?? settings.judge, // unset, the lead's model judges (release 7 design, "The modes")
     maxTasks: flags["max-tasks"] === undefined ? (settings.maxTasks ?? MAX_TASKS) : taskCount(flags["max-tasks"], "--max-tasks"),
@@ -233,7 +279,9 @@ export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings
       ...(flags["max-requests"] === undefined ? {} : { requests: parseRequests(flags["max-requests"], FLAG_NAMES.requests) }),
       ...(flags["max-cost"] === undefined ? {} : { cost: parseCost(flags["max-cost"], FLAG_NAMES.cost) }),
     } as Partial<Record<LimitKind, number>>,
-    timeCounts: parseTimeCounts(flags["time-counts"], "--time-counts") ?? settings.timeLimitCounts ?? "working",
+    timeCounts: parseTimeCounts(flags["time-counts"], "--time-counts") ?? settings.timeLimitCounts ?? (timer ? "wall" : "working"),
+    maxRounds: flags["max-rounds"] === undefined ? undefined : parseRounds(flags["max-rounds"]),
+    every: flags.every === undefined ? undefined : parseEvery(flags.every),
   };
 }
 

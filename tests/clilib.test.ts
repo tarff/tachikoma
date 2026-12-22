@@ -45,6 +45,7 @@ import {
   jsonLine,
   leadOf,
   leadSession,
+  loopResult,
   mcpLines,
   networkNoted,
   newSaved,
@@ -477,6 +478,133 @@ describe("headlessExit", () => {
     expect(headlessExit({ ...run, limited: true })).toBe(3);
     expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true })).toBe(3);
     expect(headlessExit({ aborted: true, limited: true, failed: true, declined: true })).toBe(128 + constants.signals.SIGINT);
+  });
+
+  // Release 13a plan, step 13: a loop's codes, by how it ended (its design's section 1).
+  it("loop: is 0 when the check passed, whatever was declined, failed or limited on the way", () => {
+    expect(headlessExit({ ...run, loop: "passed" })).toBe(0);
+    expect(headlessExit({ ...run, declined: true, loop: "passed" })).toBe(0);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true, loop: "passed" })).toBe(0);
+  });
+
+  it("loop: is 1 when a request failed or a hook stopped the run", () => {
+    expect(headlessExit({ ...run, failed: true, loop: "failed" })).toBe(1);
+    expect(headlessExit({ ...run, loop: "failed" })).toBe(1);
+  });
+
+  it("loop: is 3 when a request failed after a limit was announced", () => {
+    expect(headlessExit({ ...run, limited: true, failed: true, loop: "failed" })).toBe(3);
+  });
+
+  it.each(["rounds", "time", "requests", "cost", "unknown", "free", "local"] as const)("loop: is 3 when a limit ended it (%s)", (loop) => {
+    expect(headlessExit({ ...run, loop })).toBe(3);
+    expect(headlessExit({ ...run, failed: true, declined: true, loop })).toBe(3);
+  });
+
+  it("loop: is 4 when the model was stuck and the check failed again, also with a limit or a decline", () => {
+    expect(headlessExit({ ...run, loop: "stuck" })).toBe(4);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true, loop: "stuck" })).toBe(4);
+  });
+
+  it("loop: is 130 when stopped, whatever else happened", () => {
+    expect(headlessExit({ ...run, loop: "stopped" })).toBe(130);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true, loop: "stopped" })).toBe(130);
+    expect(headlessExit({ ...run, aborted: true, loop: "passed" })).toBe(130);
+  });
+
+  it.each([
+    ["its record could not be written", "notWritten"],
+    ["its conversation could not be saved", "notSaved"],
+    ["its record could not be read", "notRead"],
+    ["a round gave no result", "noResult"],
+    ["a round sent no request", "noRequest"],
+  ] as const)("loop: is 1 when %s, also with a limit", (_, loop) => {
+    expect(headlessExit({ ...run, loop })).toBe(1);
+    expect(headlessExit({ ...run, limited: true, loop })).toBe(1);
+  });
+});
+
+// Release 13a plan, step 13 (its R6): how a loop ended, decided once the shutdown has spent its last.
+describe("a loop's final result", () => {
+  const run = { aborted: false, failed: false, declined: false };
+  const exit = (r: ReturnType<typeof loopResult>) => headlessExit({ ...run, loop: r.how });
+
+  it("is the record's failure, 1, when the ledger was blocked for it during the shutdown", () => {
+    const r = loopResult({ candidate: "rounds", stopped: false, blocked: "notWritten", end: "unfinished" });
+    expect(r).toEqual({ how: "notWritten", unfinished: true });
+    expect(exit(r)).toBe(1);
+  });
+
+  it("is stopped, 130, after Ctrl-C, whatever the ledger was blocked for", () => {
+    for (const blocked of [undefined, "notWritten", "notSaved", "free"] as const) {
+      for (const end of ["unfinished", "notWritten"] as const) {
+        const r = loopResult({ candidate: "rounds", stopped: true, blocked, end });
+        expect(r).toEqual({ how: "stopped", unfinished: true });
+        expect(exit(r)).toBe(130);
+        expect(loopResult({ candidate: "stopped", stopped: false, blocked, end })).toEqual(r);
+      }
+    }
+  });
+
+  it("stays passed, 0, whatever fails later, and leaves nothing to carry on", () => {
+    for (const blocked of [undefined, "notWritten", "notSaved", "free"] as const) {
+      // "notWritten": finish() could not read the record at the last moment (answers.md item 40).
+      for (const end of [undefined, "finished", "notWritten"] as const) {
+        const r = loopResult({ candidate: "passed", stopped: false, blocked, end });
+        expect(r).toEqual({ how: "passed", unfinished: false });
+        expect(exit(r)).toBe(0);
+      }
+    }
+  });
+
+  it("is stopped, 130, when Ctrl-C came after the check passed, with nothing to carry on", () => {
+    for (const end of [undefined, "finished", "notWritten"] as const) {
+      const r = loopResult({ candidate: "passed", stopped: true, blocked: undefined, end });
+      expect(r).toEqual({ how: "stopped", unfinished: false });
+      expect(exit(r)).toBe(130);
+    }
+  });
+
+  it("is the record's failure when the ending row, written last, could not be, over any other result", () => {
+    const o = { candidate: "rounds", stopped: false, blocked: undefined } as const;
+    expect(loopResult(o)).toEqual({ how: "rounds", unfinished: true }); // before finish()
+    expect(loopResult({ ...o, end: "notWritten" })).toEqual({ how: "notWritten", unfinished: true });
+    for (const blocked of ["notSaved", "free"] as const) {
+      expect(loopResult({ ...o, blocked, end: "notWritten" })).toEqual({ how: "notWritten", unfinished: true });
+    }
+  });
+
+  it("is the conversation's failure, 1, when it stopped being saved during the shutdown", () => {
+    const r = loopResult({ candidate: "stuck", stopped: false, blocked: "notSaved", end: "unfinished" });
+    expect(r).toEqual({ how: "notSaved", unfinished: true });
+    expect(exit(r)).toBe(1);
+  });
+
+  it("is the free request's, 3, when one came during the shutdown", () => {
+    const r = loopResult({ candidate: "stuck", stopped: false, blocked: "free", end: "unfinished" });
+    expect(r).toEqual({ how: "free", unfinished: true });
+    expect(exit(r)).toBe(3);
+  });
+
+  it("is the rounds' own result with nothing blocked, each unfinished", () => {
+    for (const [candidate, code] of [["failed", 1], ["rounds", 3], ["requests", 3], ["stuck", 4]] as const) {
+      const r = loopResult({ candidate, stopped: false, blocked: undefined, end: "unfinished" });
+      expect(r).toEqual({ how: candidate, unfinished: true });
+      expect(exit(r)).toBe(code);
+    }
+  });
+
+  // answers.md item 49: the check's last row can be on disk though its write reported an error.
+  it("leaves nothing to carry on when the record reads finished though a write failed", () => {
+    expect(loopResult({ candidate: "notWritten", stopped: false, blocked: "notWritten", end: "finished" })).toEqual({
+      how: "notWritten",
+      unfinished: false,
+    });
+  });
+
+  it("leaves nothing to carry on when the loop never ran", () => {
+    const o = { candidate: "failed", stopped: false, blocked: undefined, end: "neverRan" } as const;
+    expect(loopResult(o)).toEqual({ how: "failed", unfinished: false });
   });
 });
 
@@ -1672,6 +1800,72 @@ describe("resolve", () => {
     expect(resolve({ "time-counts": "working" }, {}, { timeLimitCounts: "wall" }).timeCounts).toBe("working");
     expect(resolve({ "time-counts": "wall" }, {}, { timeLimitCounts: "working" }).timeCounts).toBe("wall");
     expect(() => resolve({ "time-counts": "x" }, {}, { timeLimitCounts: "wall" })).toThrow('--time-counts must be one of: working, wall (got "x")');
+  });
+});
+
+// Release 13a plan, step 13: what a -p loop runs with when neither a flag nor the file says.
+describe("loop defaults", () => {
+  const until = { print: "fix it", until: "npm test" };
+  const every = { print: "look", every: "30m" };
+  const places = (r: ReturnType<typeof resolve>) => ({ mode: r.mode, sandbox: r.sandbox });
+
+  it("runs in never and copy when nothing is named", () => {
+    expect(places(resolve(until, {}, {}))).toEqual({ mode: "never", sandbox: "copy" });
+    expect(places(resolve(every, {}, {}))).toEqual({ mode: "never", sandbox: "copy" });
+  });
+
+  it("runs in ask when the flag or the file names another sandbox than copy", () => {
+    expect(places(resolve({ ...until, sandbox: "live" }, {}, {}))).toEqual({ mode: "ask", sandbox: "live" });
+    expect(places(resolve(until, {}, { sandbox: "off" }))).toEqual({ mode: "ask", sandbox: "off" });
+    expect(places(resolve({ ...until, sandbox: "off" }, {}, { sandbox: "copy" }))).toEqual({ mode: "ask", sandbox: "off" });
+  });
+
+  it("runs in never when the flag or the file names copy", () => {
+    expect(places(resolve({ ...until, sandbox: "copy" }, {}, { sandbox: "off" }))).toEqual({ mode: "never", sandbox: "copy" });
+    expect(places(resolve(until, {}, { sandbox: "copy" }))).toEqual({ mode: "never", sandbox: "copy" });
+  });
+
+  it("keeps a mode the flag or the file names", () => {
+    expect(places(resolve({ ...until, mode: "project" }, {}, {}))).toEqual({ mode: "project", sandbox: "copy" });
+    expect(places(resolve(until, {}, { mode: "ask" }))).toEqual({ mode: "ask", sandbox: "copy" });
+  });
+
+  it("counts a timer loop's time by the clock unless the flag or the file says otherwise", () => {
+    expect(resolve(every, {}, {}).timeCounts).toBe("wall");
+    expect(resolve({ ...every, "time-counts": "working" }, {}, {}).timeCounts).toBe("working");
+    expect(resolve(every, {}, { timeLimitCounts: "working" }).timeCounts).toBe("working");
+    expect(resolve(until, {}, {}).timeCounts).toBe("working");
+  });
+
+  it("gives the rounds limit and the interval, read as the flags write them", () => {
+    expect(resolve({ ...until, "max-rounds": "5" }, {}, {})).toMatchObject({ maxRounds: 5, every: undefined, limits: {} });
+    expect(resolve(every, {}, {})).toMatchObject({ maxRounds: undefined, every: { shortest: 1_800_000 } });
+    expect(resolve({ ...every, every: "10m-2h" }, {}, {}).every).toEqual({ shortest: 600_000, longest: 7_200_000 });
+    expect(() => resolve({ ...until, "max-rounds": "0" }, {}, {})).toThrow('--max-rounds must be a whole number from 1 (got "0")');
+    expect(() => resolve({ ...every, every: "x" }, {}, {})).toThrow(
+      '--every must be a time such as 30m or 1h, or a shortest and a longest wait such as 10m-2h (got "x")',
+    );
+  });
+
+  it("leaves an ordinary -p run and a window launch as they were", () => {
+    for (const flags of [{}, { print: "hi" }, { until: "npm test" }, { every: "30m" }]) {
+      const got = (settings: Parameters<typeof resolve>[2], more = {}) => {
+        const r = resolve({ ...flags, ...more }, {}, settings);
+        return [r.mode, r.sandbox, r.timeCounts];
+      };
+      expect(got({})).toEqual(["ask", "off", "working"]);
+      expect(got({}, { sandbox: "live" })).toEqual(["ask", "live", "working"]);
+      expect(got({ sandbox: "off" })).toEqual(["ask", "off", "working"]);
+      expect(got({ sandbox: "copy" })).toEqual(["ask", "copy", "working"]);
+      expect(got({}, { mode: "project" })).toEqual(["project", "off", "working"]);
+      expect(got({ mode: "ask" })).toEqual(["ask", "off", "working"]);
+      expect(got({ timeLimitCounts: "wall" })).toEqual(["ask", "off", "wall"]);
+    }
+  });
+
+  it("says the first bad flag in the order it always has", () => {
+    expect(() => resolve({ ...until, effort: "x", sandbox: "x" }, {}, {})).toThrow("--effort must be one of");
+    expect(() => resolve({ ...until, mode: "x", sandbox: "x" }, {}, {})).toThrow("--mode must be one of");
   });
 });
 
