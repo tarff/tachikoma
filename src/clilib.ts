@@ -6,19 +6,19 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { withLock } from "./auth/lock.js";
 import { privateDir } from "./auth/private.js";
-import type { Budget, LimitKind } from "./core/budget.js";
+import type { Budget, LimitKind, Reason } from "./core/budget.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
-import type { BlockedFor } from "./core/loopLedger.js";
+import type { BlockedFor, Ledger } from "./core/loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
-import type { LoopEnd } from "./core/loopOwner.js";
+import type { LoopEnd, LoopOwner } from "./core/loopOwner.js";
 import type { LoopHow, LoopOptions } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
-  costAlone, NEEDS_COMMAND, NEEDS_LIMIT, ONLY_WITH_PRINT, parseEvery, parseRounds, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen,
-  STARTS_NEW,
+  costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT, parseEvery, parseRounds,
+  recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -147,6 +147,141 @@ export function loopResult(o: {
     return blocked === "notSaved" || blocked === "free" ? blocked : candidate;
   };
   return { how: how(), unfinished: candidate !== "passed" && end !== "finished" && end !== "neverRan" };
+}
+
+// What stops a -p loop (release 13a plan, step 17b): one signal for the whole run, which the ledger's own stop aborts too,
+// and beside it whether the user pressed Ctrl-C, which the signal's state cannot say. `stopped` tells the loop's owner so;
+// `quit` ends the process at once.
+export interface LoopStop {
+  signal: AbortSignal;
+  // Whether the user stopped the run: a Ctrl-C that came while `counting`.
+  readonly pressed: boolean;
+  // Whether a Ctrl-C still stops the run: until its result is read, and again in the wait for hooks after it.
+  counting: boolean;
+  stop: () => void; // the ledger's
+  press: () => void; // Ctrl-C's
+}
+export function loopStop(o: { stopped: () => void; quit: () => void }): LoopStop {
+  const controller = new AbortController();
+  let presses = 0;
+  let pressed = false;
+  const run: LoopStop = {
+    signal: controller.signal,
+    get pressed() {
+      return pressed;
+    },
+    counting: true,
+    stop: () => controller.abort(),
+    // The owner is told now, whether or not anything listens to the signal, and again at a second press, as the rounds may
+    // have told it the ledger's reason since: the process then ends with the record reading "stopped" (answers.md item 41).
+    press() {
+      presses++;
+      if (run.counting) pressed = true;
+      controller.abort();
+      if (pressed) {
+        try {
+          o.stopped();
+        } catch {
+          // no owner to tell: the run stops all the same
+        }
+      }
+      if (presses > 1) o.quit();
+    },
+  };
+  return run;
+}
+
+// A loop's own lines on stderr, each printed once (release 13a plan, step 17b): not again when it was said before, nor when
+// it was in the message of an error printed already, as a request or a task the ledger refused has its line (answers.md
+// items 30 and 33). A line is escaped here; one escaped already stays as it is.
+export interface LoopLines {
+  say: (line: string) => void;
+  heard: (message: string) => void; // an error's message, unescaped, that was printed on stderr
+  hushed: boolean; // while true, nothing is said
+}
+export function loopLines(print: (line: string) => void): LoopLines {
+  const said = new Set<string>();
+  const errors: string[] = [];
+  const lines: LoopLines = {
+    hushed: false,
+    heard: (message) => void errors.push(visible(message)),
+    say(line) {
+      const shown = visible(line);
+      if (lines.hushed || said.has(shown) || errors.some((e) => e.includes(shown))) return;
+      try {
+        print(shown);
+        said.add(shown);
+      } catch {
+        // stderr is gone
+      }
+    },
+  };
+  return lines;
+}
+
+// W26's word for each ending. No until-done loop ends for want of a request, whose word is still to be chosen (item 18).
+const ENDED: Record<LoopResult, LoopEnded | undefined> = {
+  passed: "passed",
+  rounds: "rounds",
+  time: "limit", requests: "limit", cost: "limit", unknown: "limit", free: "limit", local: "limit",
+  stuck: "stuck", failed: "failed", stopped: "stopped",
+  notSaved: "not saved", notWritten: "record", notRead: "record", noResult: "no result",
+  noRequest: undefined,
+};
+
+// The end of a -p loop, the last thing its launch does (release 13a plan, step 17b; its R6): finishes the owner, says what
+// is left to say with W20 after it, gives the last W26 event, and gives back the exit code, for the caller to set, as
+// finish() sets one of its own. Nothing is waited for, and nothing here throws.
+export function loopEnd(o: {
+  candidate: LoopResult; // the rounds' own (runUntil)
+  pressed: boolean; // the stop's: Ctrl-C, never the ledger's stop
+  ledger: Pick<Ledger, "blocked" | "mayStart">;
+  limit: Reason | undefined; // the limit announced, if one was
+  failed: boolean;
+  declined: boolean;
+  owner: Pick<LoopOwner, "ended" | "finish">;
+  id: string; // the loop's
+  lines: LoopLines; // the owner's `say` goes through it too
+  emit: (data: ReturnType<typeof endEvent>) => void;
+}): number {
+  const { limit, ledger, owner, lines } = o;
+  const { blocked } = ledger;
+  // An announced limit goes before a failed request, as in headlessExit; money set aside is the cost limit's (item 28).
+  const candidate = o.candidate === "failed" && limit !== undefined ? (limit === "aside" ? "cost" : limit) : o.candidate;
+  const known = { candidate, stopped: o.pressed, blocked };
+  const before = loopResult(known).how;
+  // finish() says W21 itself. It is not true after a passed check (item 40), and once the ledger is blocked for the record
+  // its own W21, said below, has the first error.
+  lines.hushed = candidate === "passed" || blocked === "notWritten";
+  let end: LoopEnd;
+  try {
+    if (before !== "passed") owner.ended(before);
+  } catch {
+    // the ending is still written, as far as the owner knows it
+  }
+  try {
+    end = owner.finish();
+  } catch (err) {
+    end = "notWritten";
+    lines.say(recordNotWritten(errorText(err)));
+  }
+  lines.hushed = candidate === "passed";
+  const { how, unfinished } = loopResult({ ...known, end });
+  if (blocked !== undefined && (how === blocked || (blocked === "notWritten" && end === "notWritten"))) {
+    try {
+      ledger.mayStart(); // refuses with the line of what blocked it
+    } catch (err) {
+      lines.say(errorText(err));
+    }
+  }
+  if (unfinished) lines.say(notFinished(o.id, (["rounds", "time", "requests", "cost"] as const).find((kind) => kind === how)));
+  const ended = ENDED[how];
+  try {
+    if (ended !== undefined) o.emit(endEvent(ended, unfinished ? o.id : undefined));
+  } catch {
+    // stdout is gone; the exit code still says it
+  }
+  return headlessExit({ aborted: o.pressed, limited: limit !== undefined, failed: o.failed, declined: o.declined, loop: how });
 }
 
 // Eight Claude Haiku 5.5 subagents ran at once on the user's account with none refused; eight was the

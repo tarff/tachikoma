@@ -12,8 +12,12 @@ import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
 import { readInstructions } from "../src/core/instructions.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, take, writeHolder } from "../src/core/loopLock.js";
+import { type BlockedFor, Ledger } from "../src/core/loopLedger.js";
+import type { LoopEnd } from "../src/core/loopOwner.js";
 import { recordFile } from "../src/core/loopRecord.js";
-import type { Holder } from "../src/core/loopText.js";
+import {
+  conversationNotSaved, FREE_REQUEST, type Holder, notFinished, recordNotWritten, STILL_FAILS, stuckLine,
+} from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
 import { REWIND_WORDS } from "../src/core/rewindWords.js";
@@ -52,8 +56,11 @@ import {
   jsonLine,
   leadOf,
   leadSession,
+  loopEnd,
+  loopLines,
   loopRefusal,
   loopResult,
+  loopStop,
   mcpLines,
   networkNoted,
   newSaved,
@@ -632,6 +639,400 @@ describe("a loop's final result", () => {
   it("leaves nothing to carry on when the loop never ran", () => {
     const o = { candidate: "failed", stopped: false, blocked: undefined, end: "neverRan" } as const;
     expect(loopResult(o)).toEqual({ how: "failed", unfinished: false });
+  });
+});
+
+// Release 13a plan, step 17b: what stops a -p loop, and whether the user did (answers.md items 41, 54, 55, 57 and 59).
+describe("a loop's stop", () => {
+  // The stop, with a real ledger on it that has started, what its owner is told, and how often it asks to exit at once.
+  const stopping = (told: () => void = () => {}) => {
+    const owner: string[] = [];
+    let quits = 0;
+    const stop = loopStop({ stopped: () => (owner.push("stopped"), told()), quit: () => void quits++ });
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: stop.stop, limits: () => ({}) });
+    ledger.ready();
+    return { stop, ledger, owner, quits: () => quits };
+  };
+
+  it("is not a press when the ledger stops the loop, though the signal is aborted", () => {
+    const { stop, ledger, owner } = stopping();
+    expect(stop.signal.aborted).toBe(false);
+    ledger.block("free");
+    expect(stop.signal.aborted).toBe(true);
+    expect(stop.pressed).toBe(false);
+    expect(owner).toEqual([]);
+  });
+
+  it("aborts the signal at a press, counts it, and tells the owner with nothing else listening", () => {
+    const { stop, owner, quits } = stopping();
+    stop.press();
+    expect(stop.signal.aborted).toBe(true);
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+    expect(quits()).toBe(0);
+  });
+
+  it("takes a press after the ledger's stop for a first one, and only the user's second for a quit", () => {
+    const { stop, ledger, owner, quits } = stopping();
+    ledger.block("notSaved", "disk full");
+    stop.press();
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+    expect(quits()).toBe(0);
+    stop.press();
+    expect(quits()).toBe(1);
+  });
+
+  // runUntil tells the owner the ledger's reason as it comes back, which may be after the first press.
+  it("has told the owner it was stopped, last of all, when a second press quits", () => {
+    const owner: string[] = [];
+    const stop = loopStop({ stopped: () => owner.push("stopped"), quit: () => owner.push("quit") });
+    stop.press();
+    owner.push("notSaved");
+    stop.press();
+    expect(owner).toEqual(["stopped", "notSaved", "stopped", "quit"]);
+  });
+
+  it("neither counts a press nor tells the owner once the counting has closed, but still aborts, and quits at a second", () => {
+    const { stop, owner, quits } = stopping();
+    stop.counting = false;
+    stop.press();
+    expect(stop.signal.aborted).toBe(true); // it still cuts the wait for search short, as today's does
+    expect(stop.pressed).toBe(false);
+    expect(quits()).toBe(0);
+    stop.press();
+    expect(quits()).toBe(1);
+    expect(stop.pressed).toBe(false);
+    expect(owner).toEqual([]);
+  });
+
+  it("counts a press again once the hooks' wait opens the counting, and keeps one counted before it closed", () => {
+    const { stop, owner } = stopping();
+    stop.counting = false;
+    stop.counting = true;
+    stop.press();
+    stop.counting = false;
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+  });
+
+  it("works as a signal's handler, called without its object", () => {
+    const { stop, owner } = stopping();
+    const { press } = stop;
+    press();
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+    const late = stopping();
+    late.stop.counting = false;
+    const { press: pressLate } = late.stop;
+    pressLate();
+    expect(late.stop.pressed).toBe(false);
+  });
+
+  it("does not throw when the owner cannot be told, and still quits at a second press", () => {
+    const { stop, quits } = stopping(() => {
+      throw new Error("no owner");
+    });
+    expect(() => stop.press()).not.toThrow();
+    expect(stop.pressed).toBe(true);
+    expect(() => stop.press()).not.toThrow();
+    expect(quits()).toBe(1);
+  });
+});
+
+// Release 13a plan, step 17b (answers.md items 30, 33, 39 and 55).
+describe("saying a loop's line once", () => {
+  const saying = () => {
+    const out: string[] = [];
+    return { out, lines: loopLines((line) => out.push(line)) };
+  };
+
+  it("prints a line said twice once, and two different lines both", () => {
+    const { out, lines } = saying();
+    lines.say(FREE_REQUEST);
+    lines.say(FREE_REQUEST);
+    lines.say(recordNotWritten("disk full"));
+    lines.say(recordNotWritten("no such file"));
+    expect(out).toEqual([FREE_REQUEST, recordNotWritten("disk full"), recordNotWritten("no such file")]);
+  });
+
+  it("does not print a line that was the message of an error already printed, a subagent's with its id included", () => {
+    for (const before of ["", "task-1: "]) {
+      const { out, lines } = saying();
+      lines.heard(`${before}${conversationNotSaved("disk full")}`);
+      lines.say(conversationNotSaved("disk full"));
+      lines.say(conversationNotSaved("no such file"));
+      expect(out).toEqual([conversationNotSaved("no such file")]);
+    }
+  });
+
+  it("escapes a line, one escaped already left as it is, and knows it by its escaped form", () => {
+    const { out, lines } = saying();
+    const line = recordNotWritten("a\nb\u001b[2J");
+    lines.say(line);
+    lines.say(visible(line));
+    expect(out).toEqual([visible(line)]);
+    const other = saying();
+    other.lines.heard(line);
+    other.lines.say(visible(line));
+    expect(other.out).toEqual([]);
+  });
+
+  // A model's reason for being stuck may hold any words.
+  it("prints a line that an earlier line only quotes", () => {
+    const { out, lines } = saying();
+    lines.say(stuckLine(STILL_FAILS));
+    lines.say(STILL_FAILS);
+    expect(out).toEqual([stuckLine(STILL_FAILS), STILL_FAILS]);
+  });
+
+  it("says nothing while hushed", () => {
+    const { out, lines } = saying();
+    lines.hushed = true;
+    lines.say(FREE_REQUEST);
+    lines.hushed = false;
+    lines.say(FREE_REQUEST);
+    expect(out).toEqual([FREE_REQUEST]);
+  });
+
+  it("says a line when called without its object, as the owner's and the rounds' say", () => {
+    const { out, lines } = saying();
+    const { say } = lines;
+    say(FREE_REQUEST);
+    lines.hushed = true;
+    say(STILL_FAILS);
+    expect(out).toEqual([FREE_REQUEST]);
+  });
+
+  it("does not throw when a line cannot be printed", () => {
+    const lines = loopLines(() => {
+      throw new Error("EPIPE");
+    });
+    expect(() => lines.say(FREE_REQUEST)).not.toThrow();
+  });
+});
+
+// Release 13a plan, step 17b (its R6): the last thing a -p loop's launch does. The owner is a stand-in, as a real one keeps
+// its lock until the process ends and sets the process's exit code; the ledger, the stop and the lines are real.
+describe("a loop's end", () => {
+  const ID = "loop-1";
+  type Given = Partial<Omit<Parameters<typeof loopEnd>[0], "owner">> & {
+    pressed?: boolean;
+    blocked?: Exclude<BlockedFor, "notReady">;
+    refused?: boolean; // a request the ledger refused was printed
+    end?: LoopEnd; // what finish() gives, saying W21 with "notWritten" as the real one does
+    error?: string; // finish()'s, where it differs from the ledger's
+    owner?: Partial<Parameters<typeof loopEnd>[0]["owner"]>;
+  };
+  const refusalOf = (ledger: Ledger): string => {
+    try {
+      ledger.mayStart();
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("nothing was refused");
+  };
+  // Ends a loop. `log`: all that was done, in order; the rest is picked from it.
+  const ending = (given: Given) => {
+    const { pressed, blocked, refused, end, error = "disk full", owner, ...rest } = given;
+    const log: string[] = [];
+    const lines = loopLines((line) => log.push(`said ${line}`));
+    const stop = loopStop({ stopped: () => {}, quit: () => {} });
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: stop.stop, limits: () => ({}) });
+    ledger.ready();
+    if (blocked) ledger.block(blocked, "disk full");
+    if (refused) lines.heard(refusalOf(ledger));
+    if (pressed) stop.press();
+    const code = loopEnd({
+      candidate: "rounds",
+      pressed: stop.pressed,
+      ledger,
+      limit: undefined,
+      failed: false,
+      declined: false,
+      id: ID,
+      lines,
+      emit: (data) => log.push(`event ${JSON.stringify(data)}`),
+      ...rest,
+      owner: {
+        ended: (how) => log.push(`ended ${how}`),
+        finish: () => {
+          log.push("finish");
+          if (end === "notWritten") lines.say(recordNotWritten(error));
+          return end ?? (rest.candidate === "passed" ? "finished" : "unfinished");
+        },
+        ...owner,
+      },
+    });
+    const of = (what: string) => log.filter((l) => l.startsWith(`${what} `)).map((l) => l.slice(what.length + 1));
+    return { code, log, said: of("said"), events: of("event").map((e) => JSON.parse(e) as unknown), told: of("ended") };
+  };
+  const W21 = recordNotWritten("disk full");
+  const W72 = conversationNotSaved("disk full");
+  const W20 = notFinished(ID);
+
+  it("is 0 for a passed check, with no W20 and no resume, the owner told nothing, an action declined or not", () => {
+    for (const declined of [false, true]) {
+      expect(ending({ candidate: "passed", declined })).toEqual({
+        code: 0, log: ["finish", 'event {"ended":"passed"}'], said: [], events: [{ ended: "passed" }], told: [],
+      });
+    }
+  });
+
+  it("is 130 when Ctrl-C came after the check passed, with nothing to carry on", () => {
+    const r = ending({ candidate: "passed", pressed: true });
+    expect(r).toMatchObject({ code: 130, said: [], told: ["stopped"] });
+    expect(r.events).toEqual([{ ended: "stopped" }]);
+  });
+
+  it("stays 0 for a passed check whose record cannot be read at the last moment, and does not say it stopped", () => {
+    for (const blocked of [undefined, "notWritten"] as const) {
+      const r = ending({ candidate: "passed", end: "notWritten", ...(blocked && { blocked }) });
+      expect(r).toMatchObject({ code: 0, said: [] });
+      expect(r.events).toEqual([{ ended: "passed" }]);
+    }
+  });
+
+  it.each([
+    ["rounds", "--max-rounds <n>", "rounds"],
+    ["time", "--max-time <time>", "limit"],
+    ["requests", "--max-requests <n>", "limit"],
+    ["cost", "--max-cost <dollars>", "limit"],
+  ] as const)("is 3 when a limit ended it (%s), W20 naming its flag", (candidate, flag, word) => {
+    const r = ending({ candidate });
+    expect(r).toMatchObject({ code: 3, said: [notFinished(ID, candidate)], told: [candidate] });
+    expect(r.said[0]).toContain(`such as ${flag})`);
+    expect(r.events).toEqual([{ ended: word, resume: ID }]);
+  });
+
+  it.each(["unknown", "free", "local"] as const)("is 3 for a loop no limit's raise helps (%s), W20 naming none", (candidate) => {
+    const r = ending({ candidate });
+    expect(r).toMatchObject({ code: 3, said: [W20], told: [candidate] });
+    expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
+  });
+
+  it.each([
+    ["requests", "requests", notFinished(ID, "requests")],
+    ["aside", "cost", notFinished(ID, "cost")],
+    ["unknown", "unknown", W20],
+  ] as const)("is the announced limit's when a request failed after it (%s)", (limit, how, line) => {
+    const r = ending({ candidate: "failed", failed: true, limit });
+    expect(r).toMatchObject({ code: 3, said: [line], told: [how] });
+    expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
+  });
+
+  it("is 1 for a failed request alone, and 4 when stuck, whatever limit was announced meanwhile", () => {
+    const failed = ending({ candidate: "failed", failed: true });
+    expect(failed).toMatchObject({ code: 1, said: [W20], told: ["failed"] });
+    expect(failed.events).toEqual([{ ended: "failed", resume: ID }]);
+    const stuck = ending({ candidate: "stuck", limit: "requests" });
+    expect(stuck).toMatchObject({ code: 4, said: [W20], told: ["stuck"] });
+    expect(stuck.events).toEqual([{ ended: "stuck", resume: ID }]);
+  });
+
+  it("is the record's failure, 1, W21 said once whether or not the refused request said it", () => {
+    for (const end of ["unfinished", "notWritten"] as const) {
+      const quiet = ending({ blocked: "notWritten", refused: true, end });
+      expect(quiet).toMatchObject({ code: 1, said: [W20], told: ["notWritten"] });
+      expect(quiet.events).toEqual([{ ended: "record", resume: ID }]);
+      expect(ending({ blocked: "notWritten", end }).said).toEqual([W21, W20]);
+    }
+  });
+
+  it("says W21 once, with the first error, when finish() meets another", () => {
+    const o = { blocked: "notWritten", end: "notWritten", error: "no such file" } as const;
+    expect(ending(o).said).toEqual([W21, W20]);
+    expect(ending({ ...o, refused: true }).said).toEqual([W20]);
+    expect(ending({ ...o, pressed: true }).said).toEqual([W21, W20]);
+  });
+
+  it("is 130 after Ctrl-C though the record could not be written, W21 still said once", () => {
+    for (const o of [{ blocked: "notWritten", refused: true }, { end: "notWritten" }] as const) {
+      const r = ending({ ...o, pressed: true });
+      expect(r).toMatchObject({ code: 130, told: ["stopped"] });
+      expect(r.said).toEqual("end" in o ? [W21, W20] : [W20]);
+      expect(r.events).toEqual([{ ended: "stopped", resume: ID }]);
+    }
+  });
+
+  // The ledger's own stop has aborted the signal in both (answers.md item 59).
+  it("is 1, not 130, when the conversation stopped being saved, W72 said once", () => {
+    const r = ending({ candidate: "notSaved", blocked: "notSaved" });
+    expect(r).toMatchObject({ code: 1, said: [W72, W20], told: ["notSaved"] });
+    expect(r.events).toEqual([{ ended: "not saved", resume: ID }]);
+    expect(ending({ candidate: "notSaved", blocked: "notSaved", refused: true }).said).toEqual([W20]);
+  });
+
+  it("is 3, not 130, for a free request, W22 said once", () => {
+    const r = ending({ candidate: "free", blocked: "free" });
+    expect(r).toMatchObject({ code: 3, said: [FREE_REQUEST, W20], told: ["free"] });
+    expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
+    expect(ending({ candidate: "free", blocked: "free", refused: true }).said).toEqual([W20]);
+  });
+
+  it("says the line of the result alone, not of what blocked the ledger, when something else decided it", () => {
+    for (const blocked of ["notSaved", "free"] as const) {
+      expect(ending({ blocked, pressed: true })).toMatchObject({ code: 130, said: [W20], told: ["stopped"] });
+      expect(ending({ blocked, end: "notWritten" })).toMatchObject({ code: 1, said: [W21, W20], told: [blocked] });
+    }
+  });
+
+  it("is the record's failure when only the ending row could not be written", () => {
+    const r = ending({ end: "notWritten" });
+    expect(r).toMatchObject({ code: 1, said: [W21, W20], told: ["rounds"] });
+    expect(r.events).toEqual([{ ended: "record", resume: ID }]);
+  });
+
+  it("leaves nothing to carry on when finish() finds the record finished though a write failed", () => {
+    const r = ending({ candidate: "notWritten", blocked: "notWritten", end: "finished" });
+    expect(r).toMatchObject({ code: 1, said: [W21] });
+    expect(r.events).toEqual([{ ended: "record" }]);
+  });
+
+  it("tells the owner, finishes at once, then says the result's line, W20 and the event, all before it is back", () => {
+    const { log } = ending({ candidate: "free", blocked: "free" });
+    expect(log).toEqual(["ended free", "finish", `said ${FREE_REQUEST}`, `said ${W20}`, 'event {"ended":"limit","resume":"loop-1"}']);
+  });
+
+  it("does not throw when the owner or the event does: a finish() that throws is a record not written", () => {
+    const fail = () => {
+      throw new Error("disk full");
+    };
+    expect(ending({ owner: { ended: fail } })).toMatchObject({ code: 3, said: [notFinished(ID, "rounds")] });
+    expect(ending({ owner: { finish: fail } })).toMatchObject({ code: 1, said: [W21, W20], events: [{ ended: "record", resume: ID }] });
+    expect(ending({ candidate: "passed", owner: { finish: fail } })).toMatchObject({ code: 0, said: [] });
+    expect(ending({ emit: fail })).toMatchObject({ code: 3, said: [notFinished(ID, "rounds")] });
+  });
+
+  // Each mix the launch could hand it: the exit code goes with the event's word, and W20 with its `resume`.
+  it("gives an exit code, W20 and a last event that agree, for every ending", () => {
+    const codes: Record<string, number> = {
+      passed: 0, rounds: 3, limit: 3, stuck: 4, failed: 1, stopped: 130, "not saved": 1, record: 1,
+    };
+    const candidates = [
+      "passed", "rounds", "time", "requests", "cost", "unknown", "free", "local", "stuck", "failed", "stopped", "notWritten", "notSaved",
+    ] as const;
+    let n = 0;
+    for (const candidate of candidates) {
+      for (const pressed of [false, true]) {
+        for (const blocked of [undefined, "notWritten", "notSaved", "free"] as const) {
+          for (const end of ["finished", "unfinished", "notWritten"] as const) {
+            for (const limit of [undefined, "requests", "aside"] as const) {
+              const given = { candidate, pressed, end, limit, ...(blocked && { blocked }) };
+              const r = ending(given);
+              const [event, ...more] = r.events as { ended: string; resume?: string }[];
+              const last = r.said.at(-1)?.startsWith(W20) ?? false;
+              expect({ given, code: r.code, more, resume: event!.resume }).toEqual({
+                given, code: codes[event!.ended], more: [], resume: last ? ID : undefined,
+              });
+              expect(new Set(r.said).size).toBe(r.said.length);
+              n++;
+            }
+          }
+        }
+      }
+    }
+    expect(n).toBe(13 * 2 * 4 * 3 * 3);
   });
 });
 
