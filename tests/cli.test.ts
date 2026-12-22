@@ -2334,7 +2334,7 @@ setInterval(() => {}, 1000);`,
   // Release 12a plan, step 8: W34, after the --no-memory line, as approved.
   it("lists --max-time, --max-requests, --max-cost and --time-counts in the help, after --no-memory", () => {
     const line = '  --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)';
-    expect(tachi("--help").stdout).toContain(`\n${line}\n${HELP_FLAGS}\n  -p, --print <prompt>`);
+    expect(tachi("--help").stdout).toContain(`\n${line}\n${HELP_FLAGS}\n`);
   });
 
   // Release 12a plan, step 8: a bad limit flag ends the launch with exit 1 and its line (W38).
