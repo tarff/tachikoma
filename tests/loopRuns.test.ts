@@ -1,15 +1,21 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { exitSignals } from "../src/clilib.js";
+import { SETTINGS, settingsDir } from "../src/core/datadir.js";
 import { loopsDir, recordFolder } from "../src/core/loopLock.js";
 import { readLoop } from "../src/core/loopRecord.js";
-import { checkFailedPrompt, checkLine, NEEDS_LIMIT, notFinished, roundsRanOut, STILL_FAILS, stuckLine } from "../src/core/loopText.js";
+import {
+  checkFailedPrompt, checkLine, costAlone, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT, roundsRanOut, STARTS_NEW, STILL_FAILS, stuckLine,
+} from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
+import { sessionsDir } from "../src/core/sessions.js";
 import { harness, LEAD, type Reply, type Request } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
@@ -46,6 +52,16 @@ function hostCheck(h: Harness, ...codes: number[]): string {
 }
 const boxCheck = (h: Harness, ...codes: number[]) =>
   h.box("check.json", JSON.stringify({ marker: "CHECK", answers: codes.map((code, i) => ({ code, out: `check ${i + 1} has run\n` })) }));
+
+// The pretend user's settings file.
+const settings = (h: Harness, given: object) => {
+  mkdirSync(settingsDir(h.home));
+  writeFileSync(path.join(settingsDir(h.home), SETTINGS), JSON.stringify(given));
+};
+// The files anywhere under this folder that hold these words.
+const holding = (folder: string, words: string) =>
+  readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile() && readFileSync(path.join(e.parentPath, e.name)).includes(words)).map((e) => e.name);
 
 // A module loaded before the program, from its text.
 const imported = (text: string) => `data:text/javascript,${encodeURIComponent(text)}`;
@@ -95,6 +111,97 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi([...LEAD, "--until", "CHECK it", "-p", "fix it"]);
     expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEEDS_LIMIT}\n`]);
     expect([h.sent.length, records(h), copies(h)]).toEqual([0, [], []]);
+  });
+
+  it("until: without -p", async () => {
+    const h = await harness();
+    const r = h.tachi([...LEAD, "--until", "CHECK it", "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${ONLY_WITH_PRINT}\n`]);
+  });
+
+  // The session's last line is torn: opening it would lock it, and mend it with a line of its own.
+  it("until: with -r", async () => {
+    const h = await harness();
+    const folder = sessionsDir(h.proj, h.data);
+    const file = path.join(folder, "held.jsonl");
+    const start = { t: "start", at: "2026-12-22T00:00:00.000Z", v: 1, id: "held", project: "p", lead: "openai:lead", version: "0.8.0", print: true, system: "Saved.", tools: [] };
+    const text = `${JSON.stringify(start)}\n{"t":"message"`;
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(file, text);
+    const r = h.tachi([...OFF, "-r", "held", "--until", hostCheck(h, 0), "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${STARTS_NEW}\n`]);
+    expect([readFileSync(file, "utf8"), readdirSync(folder), h.sent.length]).toEqual([text, ["held.jsonl"], 0]);
+  });
+
+  it("until: a blank check command", async () => {
+    const h = await harness();
+    const r = h.tachi([...OFF, "--until", "  ", "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEEDS_COMMAND}\n`]);
+    expect([h.sent.length, inFolder(loops(h))]).toEqual([0, []]); // no loop's lock either, which a passed loop leaves
+  });
+
+  // Ollama's address is a server of the test's own, so a launch that asked for it would be seen, and no real one is reached.
+  it("until: a cost limit alone with a local model", async () => {
+    const h = await harness();
+    const asked: string[] = [];
+    const ollama = http.createServer((req, res) => {
+      asked.push(req.url!);
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => ollama.listen(0, "127.0.0.1", resolve));
+    onTestFinished(() => void ollama.close());
+    settings(h, { ollamaServer: { address: `http://127.0.0.1:${(ollama.address() as AddressInfo).port}` } });
+    const r = h.tachi(["--lead", "ollama:x", "--no-memory", "--sandbox", "off", "-p", "fix it", "--until", hostCheck(h, 0), "--max-cost", "1"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`]);
+    expect([asked, records(h)]).toEqual([[], []]);
+  });
+
+  // The model asks for a command, which any mode but `never` would have put to the user.
+  it("until: nothing named", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [{ name: "shell", args: { command: "echo hi" } }] } : { text: "done" }));
+    boxCheck(h, 1);
+    const r = h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([
+      `Copying ${h.proj} for the sandbox...`, "Starting the sandbox...", expect.stringContaining(`Sandbox: copy of ${h.proj} (1 file, `),
+      failed(1, 1, 1), roundsRanOut(1), `Changes kept for review: tachi review ${id}`, notFinished(id, "rounds"),
+    ]);
+    expect(h.calls().filter((c) => c[0] === "exec" && c.at(-1) === "echo hi")).toHaveLength(1);
+    expect([copies(h), state.start.options]).toEqual([[id], expect.objectContaining({ sandbox: "copy", mode: "never" })]);
+  });
+
+  // The model asks to write a file, which `ask` puts to the user: with -p nobody is there, so it is declined, and said.
+  it("until: --sandbox off", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [{ name: "write_file", args: { path: "new.txt", content: "new" } }] } : { text: "done" }));
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1), "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([
+      expect.stringContaining("declined, nobody to ask in -p mode"), failed(1, 1, 1), roundsRanOut(1), notFinished(id, "rounds"),
+    ]);
+    expect(readdirSync(h.proj)).toEqual(["notes.txt"]);
+    expect([copies(h), h.calls(), state.start.options]).toEqual([[], [], expect.objectContaining({ sandbox: "off", mode: "ask" })]);
+  });
+
+  // Of the settings, only the options a loop is carried on with are saved, never a key or a server's entry (R9).
+  it("until: the saved options", async () => {
+    const h = await harness();
+    settings(h, {
+      worker: "openai:helper", allowedSites: ["example.com", "example.org:8443"], sandboxLimits: { memory: "2g", cpus: 2 },
+      dangerousCommands: { add: ["made-up destroy"], off: ["installing software"] }, memory: false,
+      mcpServers: { far: { type: "http", url: "http://127.0.0.1:9/mcp", headers: { "X-Key": "header-marker" } } },
+    });
+    boxCheck(h, 1);
+    const r = h.tachi(["--lead", "openai:lead", "-p", "prompt-marker", "--until", "CHECK it", "--max-rounds", "1"], { env: { OPENAI_API_KEY: "key-marker" } });
+    expect(await r.closed).toBe(3);
+    expect(left(h).state.start.options).toMatchObject({
+      worker: "openai:helper", allowedSites: [{ name: "example.com", port: 443 }, { name: "example.org", port: 8443 }],
+      sandboxLimits: { memory: "2g", cpus: 2, pids: null },
+      dangerousCommands: { add: ["made-up destroy"], off: ["installing software"] }, memory: "off", fallback: null,
+    });
+    const found = ["prompt-marker", "key-marker", "header-marker"].map((marker) => holding(loops(h), marker));
+    expect(found).toEqual([["record.jsonl"], [], []]); // the first shows that a marker there is found
   });
 
   it("until: the rounds limit", async () => {
