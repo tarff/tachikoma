@@ -167,6 +167,13 @@ describe("a first launch's owner", () => {
     expect(text(folder)).toBe(before);
   });
 
+  it("does not run when its clock cannot be read, and leaves no record as it exits", async () => {
+    const given = start(newId());
+    const owner = await first(given, "make", "time=throws", "running", "spend=1").ended;
+    expect(owner.lines).toEqual(["wrote start", "made", "threw no clock", "refused The loop has not started yet, so nothing was sent."]);
+    expect(existsSync(recordFolder(LOOPS, given.id))).toBe(false);
+  });
+
   it("says who has the lock when another process holds it, making no record", async () => {
     const given = start(newId());
     held(lockFolder(LOOPS, given.id));
@@ -187,12 +194,22 @@ describe("how a loop's owner ends", () => {
     expect(rows(recordFolder(LOOPS, given.id)).at(-1)).toEqual({ row: "ended", how: "stuck", time: 1500 });
   });
 
-  it("writes it once from the exit handler when the process exits early, as stopped when nothing was said", async () => {
+  it("writes it once from the exit handler when the process exits early", async () => {
     const given = start(newId());
-    const owner = await first(given, "make", "running", "time=40", "exit=130").ended;
+    const owner = await first(given, "make", "running", "time=40", "ended=stopped", "exit=130").ended;
     expect(owner).toEqual({ code: 130, lines: ["wrote start", "made", "wrote running", "wrote ended"], errors: "", messages: [] });
-    expect(rows(recordFolder(LOOPS, given.id)).at(-1)).toEqual({ row: "ended", how: "stopped", time: 40 });
+    expect(readLoop(recordFolder(LOOPS, given.id))).toMatchObject({ state: "unfinished", ended: "stopped", used: { time: 40 } });
   });
+
+  it.each([["exits early", "exit=1"], ["ends by an error nothing catches", "crash"]])(
+    "saves only the time, once, when the process %s with no result given, so the loop reads as cut off",
+    async (_, step) => {
+      const given = start(newId());
+      const owner = await first(given, "make", "running", "time=40", step).ended;
+      expect([owner.code, owner.lines]).toEqual([1, ["wrote start", "made", "wrote running", "wrote time"]]);
+      expect(readLoop(recordFolder(LOOPS, given.id))).toMatchObject({ state: "unfinished", ended: "cutOff", used: { time: 40 } });
+    },
+  );
 
   it("owner: the result may change before the end", async () => {
     const given = start(newId());
@@ -241,6 +258,12 @@ describe("how a loop's owner ends", () => {
       expect(rows(recordFolder(LOOPS, given.id)).at(-1)).toEqual({ row: "ended", how: "time", time: 1000 });
     });
 
+    it("has its time saved once when no result was given either", async () => {
+      const given = start(newId(), { time: 1000 }, TIMER);
+      const owner = await first(given, "make", "running", ...counted("stopped"), "time=1000", "exit=1").ended;
+      expect(owner.lines).toEqual(["wrote start", "made", "wrote running", "wrote time"]);
+    });
+
     it("is not finished with time left", async () => {
       const given = start(newId(), { time: 1000 }, TIMER);
       const owner = await first(given, "make", "running", ...counted("finished"), "ended=stopped", "time=999", "finish").ended;
@@ -262,12 +285,12 @@ describe("how a loop's owner ends", () => {
   });
 
   it("owner: the ending row cannot be written after Ctrl-C", async () => {
-    const owner = await first(start(newId()), "make", "running", "fail=ended", "code=130", "finish").ended;
+    const owner = await first(start(newId()), "make", "running", "fail=ended", "ended=stopped", "code=130", "finish").ended;
     expect([owner.code, owner.errors]).toEqual([130, W21]);
   });
 
-  it.each([[0, 1], [130, 130]])("says so from the exit handler too: exit code %i becomes %i", async (code, now) => {
-    const owner = await first(start(newId()), "make", "running", "fail=ended", `exit=${code}`).ended;
+  it.each([[0, 1, "ended"], [130, 130, "ended"], [0, 1, "time"], [130, 130, "time"]])("says so from the exit handler too: exit code %i becomes %i, the row being %s", async (code, now, last) => {
+    const owner = await first(start(newId()), "make", "running", `fail=${last}`, ...(last === "ended" ? ["ended=stuck"] : []), `exit=${code}`).ended;
     expect([owner.code, owner.errors]).toEqual([now, W21]);
   });
 });
@@ -282,6 +305,15 @@ describe("a resume's owner", () => {
     expect(readHolder(lockFolder(LOOPS, id))).toEqual({ pid: owner.child.pid, what: "a running loop" });
     writeFileSync(go, "");
     expect(await owner.ended).toEqual({ code: 1, lines: ["made", "waiting", "neverRan"], errors: "", messages: [] });
+    expect(text(folder)).toBe(before);
+  });
+
+  it("is refused when its clock cannot be read, and leaves the record byte for byte as it was", async () => {
+    const id = newId();
+    const folder = left(start(id), { row: "running", time: 5 }, { row: "ended", how: "stopped", time: 90_000 });
+    const before = text(folder);
+    const owner = await resume(id, "make", "time=throws", `again=${JSON.stringify(NO_LIMITS)}`, "spend=1", "finish").ended;
+    expect(owner.lines).toEqual(["made", "threw no clock", "refused The loop has not started yet, so nothing was sent.", "neverRan"]);
     expect(text(folder)).toBe(before);
   });
 
@@ -343,6 +375,13 @@ describe("a round's owner", () => {
     expect(readRound(folder)).toMatchObject({ ended: { how: "stuck", reason: "no way on" } });
   });
 
+  it("begins at 0 when its clock cannot be read yet, as a round has used no time before it", async () => {
+    const id = newId();
+    const folder = round(id);
+    expect((await startRound(id, "time=throws", "make", "exit=1").ended).lines).toEqual(["wrote began", "made", "wrote round ended"]);
+    expect(rows(folder)[1]).toMatchObject({ row: "began", time: 0 });
+  });
+
   it("tells its loop's process first when its ending cannot be written, and still ends by itself", async () => {
     const id = newId();
     const folder = round(id);
@@ -400,6 +439,28 @@ describe("tidying a loop found", () => {
     expect(existsSync(folder)).toBe(false);
     expect(existsSync(lockFolder(LOOPS, id))).toBe(true);
     expect([existsSync(other), readdirSync(outside)]).toEqual([true, ["kept"]]);
+  });
+
+  it.each([["whose first row was never put in place", ["record.jsonl.tmp"]], ["emptied by a removal cut short", []]])(
+    "removes a folder with no record, %s",
+    (_, files: string[]) => {
+      const id = newId();
+      const folder = recordFolder(LOOPS, id);
+      mkdirSync(folder, { recursive: true });
+      for (const file of files) writeFileSync(path.join(folder, file), "the prompt");
+      expect(tidyLoop(folder, held(lockFolder(LOOPS, id)))).toBe("removed");
+      expect(existsSync(folder)).toBe(false);
+      expect(existsSync(lockFolder(LOOPS, id))).toBe(true);
+    },
+  );
+
+  it("leaves a link in a record folder's place alone, with what it leads to", () => {
+    const id = newId();
+    const outside = tempDir("tachi-loopowner-out-");
+    mkdirSync(path.join(outside, "rounds"));
+    symlinkSync(outside, recordFolder(LOOPS, id), "junction");
+    expect(tidyLoop(recordFolder(LOOPS, id), held(lockFolder(LOOPS, id)))).toBe("missing");
+    expect([existsSync(recordFolder(LOOPS, id)), readdirSync(outside)]).toEqual([true, ["rounds"]]);
   });
 
   it("gives back what any other record says, unchanged, and missing where there is none", () => {

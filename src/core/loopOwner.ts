@@ -17,22 +17,23 @@ import { errorText } from "./types.js";
 // is done; a kill alone leaves no ending. The lock is never let go here: the system does it as the process ends.
 
 export interface OwnerOptions {
-  time: () => number; // the time used so far, in milliseconds
+  // The time used so far, in milliseconds. running() and runningAgain() let its error out, before their row is written.
+  time: () => number;
   stop: (reason: BlockedFor) => void; // stops the loop, or the round, once its ledger is blocked
   say: (line: string) => void; // a loop's own line, said in the exit handler too; a round has none
   hooks?: RecordHooks;
 }
 
 // How finish() left the record. A loop's: "finished", its record removed (one that could not be is removed by the next
-// process to look, tidyLoop); "unfinished", its ending written; "neverRan", which leaves none for a first launch, and a
+// process to look, tidyLoop); "unfinished", its ending or its time written; "neverRan", which leaves none for a first launch, and a
 // resume's as it was; "notWritten", which the owner has said. W20 is for "unfinished" and "notWritten".
 export type LoopEnd = "finished" | "unfinished" | "neverRan" | "notWritten";
 
 interface Owner<How, End> {
   folder: string; // the record's
   ledger: Ledger;
-  // How it ended, as far as is known: the last one given before the finalizer runs counts, "stopped" when none was, as
-  // the process then ended before its loop or round did.
+  // How it ended, as far as is known: the last one given before the finalizer runs counts. With none given, a loop has
+  // only its time saved and so reads as cut off (the user's choice, answers.md item 41), and a round reads as stopped.
   ended(how: How, reason?: string): void;
   finish(): End;
 }
@@ -90,7 +91,7 @@ export function ownRound(loops: string, id: string, round: string, o: Omit<Owner
   if (state === "missing") return state;
   if (state.closed) return "closed";
   const { handed } = state;
-  const ledger = ledgerOn(folder, () => ({ ...handed.limits, rounds: handed.rounds || null }), o);
+  const ledger = ledgerOn(folder, () => ({ ...handed.limits, rounds: handed.rounds || null }), o, 0);
   addRow(folder, { row: "began", pid: process.pid, time: ledger.time() }, o.hooks);
   ledger.ready();
   let ending: { how: RoundHow; reason: string | null } = { how: "stopped", reason: null };
@@ -127,10 +128,14 @@ export function tellLoop(error: string): Promise<void> {
 }
 
 // A loop found on disk, its lock held by the caller, which gives it to say so: one that never ran, or that is finished,
-// has its record removed; any other is given back as it reads, untouched. Throws when it cannot be read, or not removed.
+// has its record removed; any other is given back as it reads, untouched. A folder with no record in it is removed too: a
+// launch killed while making its record leaves one, which can hold the prompt, as does a removal cut short. "missing"
+// when there is no such folder; a link in its place is none, and is left. Throws when it cannot be read, or not removed.
 export function tidyLoop(folder: string, held: OsLock): LoopState | "removed" | "missing" {
   const state = readLoop(folder);
-  if (state === "missing" || (state.state !== "starting" && state.state !== "finished")) return state;
+  if (state === "missing") {
+    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return state;
+  } else if (state.state !== "starting" && state.state !== "finished") return state;
   removeRecord(folder, held);
   return "removed";
 }
@@ -138,7 +143,7 @@ export function tidyLoop(folder: string, held: OsLock): LoopState | "removed" | 
 // What a first launch's owner and a resume's share. `neverRan`: what the finalizer does when `run` was never reached.
 function ownerOf(folder: string, lock: OsLock, limits: LimitsSet, neverRan: () => void, o: OwnerOptions) {
   let ran = false;
-  let how: LoopHow = "stopped";
+  let how: LoopHow | undefined;
   const ledger = ledgerOn(folder, () => limits, o);
   const finish = once((): LoopEnd => {
     if (!ran) {
@@ -147,11 +152,18 @@ function ownerOf(folder: string, lock: OsLock, limits: LimitsSet, neverRan: () =
     }
     try {
       const time = ledger.time();
-      if (finishedAt(folder, time, o.hooks)) {
+      let state = readLoop(folder);
+      // A timer loop's time can have run out since its last row; it is then saved before the loop is taken as finished
+      // (R2), so its record never says otherwise. With no result given it is saved in place of an ending.
+      if (!isFinished(state) && (how === undefined || timeIsUp(state, time))) {
+        addRow(folder, { row: "time", time }, o.hooks);
+        state = readLoop(folder);
+      }
+      if (isFinished(state)) {
         remove(folder, lock);
         return "finished";
       }
-      addRow(folder, { row: "ended", how, time }, o.hooks);
+      if (how !== undefined) addRow(folder, { row: "ended", how, time }, o.hooks);
       return "unfinished";
     } catch (err) {
       // Ctrl-C keeps its own exit code.
@@ -176,28 +188,23 @@ function ownerOf(folder: string, lock: OsLock, limits: LimitsSet, neverRan: () =
   };
 }
 
-// Whether the loop is finished with this as the time used. A timer loop's time can have run out since its last row; the
-// time is then saved before the loop is taken as finished (R2), so its record never says otherwise.
-function finishedAt(folder: string, time: number, hooks?: RecordHooks): boolean {
-  let state = readLoop(folder);
-  if (state !== "missing" && state.state === "unfinished" && "every" in state.start.repeat && time >= (state.limits.time ?? Infinity)) {
-    addRow(folder, { row: "time", time }, hooks);
-    state = readLoop(folder);
-  }
-  return state !== "missing" && state.state === "finished";
-}
+const isFinished = (state: LoopState | "missing") => state !== "missing" && state.state === "finished";
+// Whether a timer loop's time has run out; an until-done loop is never finished by it.
+const timeIsUp = (state: LoopState | "missing", time: number) =>
+  state !== "missing" && "every" in state.start.repeat && time >= (state.limits.time ?? Infinity);
 
-// A ledger on this record. Its time and its stop never throw, or a charge would not reach the budget: a clock that does
-// gives the last time read, and with a stop that does the ledger still lets nothing more be spent.
-function ledgerOn(folder: string, limits: () => LimitsSet, o: Omit<OwnerOptions, "say">): Ledger {
-  let last = 0;
+// A ledger on this record. Once it is ready its time and its stop never throw, or a charge would not reach the budget: a
+// clock that does gives the last time read, and with a stop that does the ledger still lets nothing more be spent. A
+// clock that throws before any reading throws here, as 0 would wipe the time a resumed loop has used, unless `last`
+// gives the time to start from: 0 for a round, which has used none.
+function ledgerOn(folder: string, limits: () => LimitsSet, o: Omit<OwnerOptions, "say">, last?: number): Ledger {
   return new Ledger({
     add: (row) => addRow(folder, row, o.hooks),
     time: () => {
       try {
         last = o.time();
-      } catch {
-        // the last time read stands
+      } catch (err) {
+        if (last === undefined) throw err; // else the last time read stands
       }
       return last;
     },
