@@ -6,7 +6,7 @@
 // mode's review's apply each run inside the lock of the folder they write. No question is ever asked inside it.
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { withLock } from "../auth/lock.js";
+import { withLock, withLockOnce } from "../auth/lock.js";
 import { dataDir, projectFile } from "../core/datadir.js";
 import { mergeUnderWay } from "../core/writerText.js";
 
@@ -20,13 +20,18 @@ export function mergeLockFile(folder: string, data: string = dataDir()): string 
 
 // `fn` run inside `folder`'s lock, which is let go when it returns or throws. `say` is told W78 once, when another
 // process holds the lock and this one waits; `signal` ends the wait (withLock). `data`: a test's data folder. Async, so a
-// lock folder that cannot be made is a rejection the caller's catch sees, never a throw (step 14's review).
+// lock folder that cannot be made is a rejection the caller's catch sees, never a throw (step 14's review). `once`: a lock
+// that is held is not waited for, LockHeld (auth/lock.ts).
 export async function inMergeLock<T>(
   folder: string,
   fn: () => Promise<T>,
-  o: { data?: string; say?: (line: string) => void; signal?: AbortSignal } = {},
+  o: { data?: string; say?: (line: string) => void; signal?: AbortSignal; once?: boolean } = {},
 ): Promise<T> {
   const file = mergeLockFile(folder, o.data);
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  if (o.once) {
+    o.signal?.throwIfAborted();
+    return withLockOnce(file, fn);
+  }
   return withLock(file, fn, () => o.say?.(mergeUnderWay(folder)), o.signal);
 }

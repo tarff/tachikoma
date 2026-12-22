@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { lockFolder, loopsDir, makeAndTake, recordFolder } from "../../src/core/loopLock.js";
 import { recordFile } from "../../src/core/loopRecord.js";
-import { copyWhy, diskWhy, mergeUndone, writerNotStarted } from "../../src/core/writerText.js";
+import { copyWhy, diskWhy, mergeUnderWay, mergeUndone, writerNotStarted } from "../../src/core/writerText.js";
 import { LocalWorkspace } from "../../src/exec/local.js";
 import type { TreeEntry } from "../../src/exec/workspace.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
@@ -993,7 +993,14 @@ async function loopWorld() {
     return { ...c, backups: await halfMerged(c, id) };
   };
   const texts = (folder = work) => ["a.txt", "z.txt"].map((rel) => readFileSync(path.join(folder, rel), "utf8"));
-  return { ...w, loops, work, copy, gone, lock: lockFolder(loops, "lp1"), copyOf, halfMerged, cutShort, texts };
+  // A second loop of the project, lp2, with its record and its copy; its lock's folder.
+  const anotherLoop = async () => {
+    mkdirSync(recordFolder(loops, "lp2"));
+    writeFileSync(recordFile(recordFolder(loops, "lp2")), "");
+    await snapshot(w.root, "lp2", w.data);
+    return lockFolder(loops, "lp2");
+  };
+  return { ...w, loops, work, copy, gone, lock: lockFolder(loops, "lp1"), copyOf, halfMerged, cutShort, texts, anotherLoop };
 }
 type LoopWorld = Awaited<ReturnType<typeof loopWorld>>;
 const AS_WAS = ["a\n", "z\n"];
@@ -1225,6 +1232,87 @@ describe("a loop's copy:", { timeout: 60_000 }, () => {
     expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
     expect([w.texts(), await tried(w)]).toEqual([HALF("t1"), "took"]);
   });
+
+  // The review of step 16: a folder on a drive that does not answer would stop a launch for good, nothing said.
+  it("the system is asked nothing about where a settled copy came from, nor about the project of the copy it names", async () => {
+    const w = await loopWorld();
+    const far = path.join(w.dir, "far");
+    mkdirSync(far);
+    writeFileSync(path.join(far, "a.txt"), "a\n");
+    await snapshot(far, "s2", w.data);
+    const ended = await w.copyOf("t1", { session: "s9", from: far, record: { copy: undefined, project: undefined } });
+    await addRow(await startLog(ended.folder, 1, { target: far, backups: path.join(w.dir, "backups") }), { row: "undone" });
+    for (const c of [await w.copyOf("t1"), await w.copyOf("t1", { session: "s2", copy: "s2", from: far }), ended]) await keep(c.folder);
+    const asked: string[] = [];
+    const note = (_name: string, args: unknown[]) => void asked.push(...args.slice(0, 2).filter((a) => typeof a === "string"));
+    onCalls(note, note);
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+    onCalls();
+    expect(asked).toContain(path.join(ended.folder, "record.json"));
+    const inside = (folder: string, p: string) => p === folder || p.startsWith(folder + path.sep);
+    expect(asked.filter((p) => [far, w.root, w.work].some((folder) => inside(folder, p)))).toEqual([]);
+  });
+
+  it("is known in another letter case where the system ignores it, and by a log that names it through a link", async () => {
+    for (const way of process.platform === "win32" ? (["to", "log", "link"] as const) : (["link"] as const)) {
+      const w = await loopWorld();
+      const link = path.join(w.dir, "link");
+      symlinkSync(w.copy, link, "junction");
+      // A record holds the real path as it was then: only the folders above the copy can have changed their letters since.
+      const above = { to: w.data.toUpperCase() + w.work.slice(w.data.length), log: w.work.toUpperCase(), link: path.join(link, "work") };
+      const folder = above[way];
+      const to = way === "to" ? folder : path.join(w.dir, "elsewhere");
+      const c = await w.copyOf("t1", { session: "s9", record: { to, copy: undefined, project: undefined } });
+      if (way !== "to") {
+        const log = path.join(c.folder, "merge-1.jsonl");
+        await w.halfMerged(c, "t1");
+        const [head, ...rest] = readFileSync(log, "utf8").split("\n");
+        writeFileSync(log, [JSON.stringify({ ...JSON.parse(head!), target: folder }), ...rest].join("\n"));
+      }
+      const h = await holding(w);
+      const before = everything(w.data);
+      expect(await recoverWriters({ data: w.data, run: missing }), way).toStrictEqual({ lines: [] });
+      expect(everything(w.data), way).toEqual(before);
+      await h.end();
+      expect(await recoverWriters({ data: w.data, run: missing }), way).toStrictEqual({ lines: way === "to" ? [] : [mergeUndone("t1", folder)] });
+      expect([w.texts(), (await keptCopies("s9", w.data)).map((k) => k.record.id)], way).toEqual([AS_WAS, ["t1"]]);
+    }
+  });
+
+  it("of a project that cannot be read is still a loop's: its merge is left while the lock is held", async () => {
+    const w = await loopWorld();
+    await w.cutShort();
+    writeFileSync(path.join(w.copy, "manifest.json"), "{");
+    const h = await holding(w);
+    const before = everything(w.dir);
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+    expect(everything(w.dir)).toEqual(before);
+    await h.end();
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [mergeUndone("t1", w.work)] });
+  });
+
+  it("with no owner named, a merge lock another process holds is waited for, W78 said once, and the merge then undone", async () => {
+    const w = await loopWorld();
+    await w.cutShort();
+    const lock = mergeLockFile(w.work, w.data);
+    mkdirSync(path.dirname(lock), { recursive: true });
+    writeFileSync(lock, String(process.ppid));
+    const said: string[] = [];
+    // Its holder is gone once the wait is said.
+    const say = (line: string) => (said.push(line), writeFileSync(lock, String(w.gone)));
+    expect(await recoverWriters({ data: w.data, run: missing, say })).toStrictEqual({ lines: [mergeUndone("t1", w.work)] });
+    expect([w.texts(), said]).toEqual([AS_WAS, [mergeUnderWay(w.work)]]);
+  });
+
+  it("a tree that touches two loops' copies, the second one's lock held, is left whole, and the first one's is let go", async () => {
+    const w = await loopWorld();
+    const t1 = await w.cutShort();
+    await w.copyOf("t2", { parent: "t1", from: t1.work, record: { copy: "lp2" } });
+    await holding(w, await w.anotherLoop());
+    const before = everything(path.join(w.data, "writers"));
+    expect(await recoverWriters({ data: w.data, run: missing })).toStrictEqual({ lines: [] });
+    expect([everything(path.join(w.data, "writers")), w.texts(), await tried(w)]).toEqual([before, HALF("t1"), "took"]);
+  });
 });
 
 describe("a loop's owner:", { timeout: 60_000 }, () => {
@@ -1438,5 +1526,140 @@ describe("a loop's owner:", { timeout: 60_000 }, () => {
     await w.copyOf("t2", { record: { parent: "t1" } });
     expect(await w.lines()).toStrictEqual({ lines: [], loop: { kind: "outstanding" } });
     expect(w.texts()).toEqual(HALF("t1"));
+  });
+
+  it("a parent whose own folder does not touch the copy is repaired with the child that does, both of a living process", async () => {
+    const w = await owned();
+    const away = { to: path.join(w.dir, "elsewhere"), copy: undefined, project: undefined };
+    await w.copyOf("t1", { session: "s9", record: { ...away, pid: process.ppid } });
+    const t2 = await w.copyOf("t2", { session: "s9", parent: "t1", record: { ...away, pid: process.ppid } });
+    await w.halfMerged(t2, "t2");
+    expect(await w.lines()).toStrictEqual({ lines: [mergeUndone("t2", w.work)], loop: CLEAR });
+    expect([w.texts(), (await keptCopies("s9", w.data)).map((k) => k.record.id).sort()]).toEqual([AS_WAS, ["t1", "t2"]]);
+  });
+
+  it("another loop's lock that cannot be tried, in a tree of the owned loop's: could not be established, the tree left", async () => {
+    const w = await owned();
+    const t1 = await w.cutShort();
+    await w.copyOf("t2", { parent: "t1", from: t1.work, record: { copy: "lp2" } });
+    mkdirSync(path.join(await w.anotherLoop(), "use.lock"), { recursive: true });
+    expect(await w.lines()).toEqual({ lines: [], loop: { kind: "unknown", error: expect.stringMatching(/./) } });
+    expect(w.texts()).toEqual(HALF("t1"));
+  });
+
+  it("a log that names the copy only once the writer's lock is held counts: with a box over the copy it is outstanding", async () => {
+    const w = await owned();
+    const c = await w.copyOf("t1", { session: "s9", from: w.root, record: { copy: undefined, project: undefined } });
+    const own = path.join(c.folder, "merge-1.jsonl");
+    const aside = path.join(w.dir, "aside.jsonl");
+    await w.halfMerged(c, "t1");
+    renameSync(own, aside);
+    onCalls((name, args) => {
+      if (name === "linkSync" && args[1] === writerLock(c.folder) && existsSync(aside)) renameSync(aside, own);
+    });
+    expect(await w.lines({ run: boxOverIt(w.work) })).toStrictEqual({ lines: [], loop: { kind: "outstanding" } });
+    expect(w.texts()).toEqual(HALF("t1"));
+  });
+
+  it("a writer folder that is a link could not be established, among the loop's; among another session's it is passed over", async () => {
+    for (const session of ["lp1", "s2"]) {
+      const w = await owned();
+      const t1 = await w.cutShort("t1", { session: "s9" });
+      const link = path.join(w.data, "writers", session, "t1");
+      mkdirSync(path.dirname(link));
+      symlinkSync(t1.folder, link, "junction");
+      const loop = session === "lp1" ? { kind: "unknown", error: link } : CLEAR;
+      expect(await w.lines(), session).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop });
+      expect(readdirSync(path.dirname(link)), session).toEqual(["t1"]);
+    }
+  });
+
+  // The user's decision on step 16's review (answers.md item 72): what a removal cut short leaves cannot be a merge cut
+  // short, as the record is there before any merge begins and goes only when the whole folder does.
+  it("a folder with no record counts for nothing when it has no merge log or its newest one ended, and is left there; " +
+    "with one that cannot be read, or a record that is damaged or refused, it could not be established", async () => {
+    const log = (row?: "done" | "undone") => async (w: Owned, folder: string) => {
+      const file = await startLog(folder, 1, { target: w.work, backups: path.join(w.dir, "backups") });
+      await addRow(await startLog(folder, 2, { target: w.work, backups: path.join(w.dir, "backups") }), { row: row ?? "done" });
+      if (!row) writeFileSync(path.join(folder, "merge-2.jsonl"), "not a row\n{}\n");
+      return file;
+    };
+    const cases: [string, (w: Owned, folder: string) => unknown, "gone" | "damaged" | "refused", "clear" | "unknown"][] = [
+      ["no log", () => {}, "gone", "clear"],
+      ["done", log("done"), "gone", "clear"],
+      ["undone", log("undone"), "gone", "clear"],
+      ["unreadable log", log(), "gone", "unknown"],
+      ["damaged record", () => {}, "damaged", "unknown"],
+      ["refused record", () => {}, "refused", "unknown"],
+    ];
+    for (const [name, put, how, kind] of cases) {
+      const w = await owned();
+      const { folder } = await w.copyOf("t1");
+      await put(w, folder);
+      const record = path.join(folder, "record.json");
+      if (how === "gone") unlinkSync(record);
+      if (how === "damaged") writeFileSync(record, "{");
+      if (how === "refused") onCalls(undefined, (call, args) => {
+        if (call === "readFile" && args[0] === record) throw Object.assign(new Error("made-up refusal"), { code: "EACCES" });
+      });
+      const before = everything(w.data);
+      expect(await w.lines(), name).toEqual({ lines: [], loop: kind === "clear" ? CLEAR : { kind, error: expect.stringMatching(/./) } });
+      expect(everything(w.data), name).toEqual(before);
+      onCalls();
+    }
+  });
+
+  it("a log that cannot be read, of a record that does not name the copy, could not be established when it is filed " +
+    "under the loop's name, whoever's process it is, and counts for nothing in another session's folders", async () => {
+    for (const [session, alive] of [["lp1", false], ["lp1", true], ["s9", false]] as const) {
+      const w = await owned();
+      const record = { to: path.join(w.dir, "elsewhere"), copy: undefined, project: undefined, ...(alive && { pid: process.ppid }) };
+      const log = path.join((await w.copyOf("t1", { session, record })).folder, "merge-1.jsonl");
+      writeFileSync(log, "not a row\n{}\n");
+      const error = `${log} has a line that is not a merge log row`;
+      const loop = session === "lp1" ? { kind: "unknown", error } : CLEAR;
+      expect(await w.lines(), `${session} ${alive}`).toStrictEqual({ lines: alive ? [] : [error], loop });
+    }
+  });
+
+  // The same decision, b): a crash leaves these locks with the number of its process, which Windows may since have given to
+  // another program: a living process of this test's own stands for it.
+  it("a lock of its own trees that a living process holds is tried once: could not be established, nothing waited for or " +
+    "said, no lock left behind; one left by a process that is gone is taken over", async () => {
+    const locks: Record<string, (w: Owned, t1: { folder: string; work: string }) => string> = {
+      "the writer's": (_w, t1) => writerLock(t1.folder),
+      "the merge's": (w) => mergeLockFile(w.work, w.data),
+      "the settling's": (w, t1) => mergeLockFile(t1.work, w.data),
+    };
+    for (const [name, at] of Object.entries(locks)) {
+      const w = await owned();
+      const t1 = await w.cutShort();
+      const lock = at(w, t1);
+      mkdirSync(path.dirname(lock), { recursive: true });
+      const others = () => readdirSync(w.data, { recursive: true }).filter((p) => /\.lock(\.\d+)?$/.test(String(p)) && !String(p).endsWith("use.lock"));
+      writeFileSync(lock, String(process.ppid));
+      const said: string[] = [];
+      const undone = name === "the settling's";
+      const got = await w.lines({ say: (line) => said.push(line) });
+      expect(got, name).toStrictEqual({ lines: undone ? [mergeUndone("t1", w.work)] : [], loop: { kind: "unknown", error: lock } });
+      expect([w.texts(), said, others()], name).toEqual([undone ? AS_WAS : HALF("t1"), [], [path.relative(w.data, lock)]]);
+      expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
+      writeFileSync(lock, String(w.gone));
+      expect(await w.lines(), name).toStrictEqual({ lines: undone ? [] : [mergeUndone("t1", w.work)], loop: CLEAR });
+      expect([w.texts(), others()], name).toEqual([AS_WAS, []]);
+    }
+  });
+
+  it("a merge lock another process takes just after the try is not waited for either", async () => {
+    const w = await owned();
+    await w.cutShort();
+    const lock = mergeLockFile(w.work, w.data);
+    let tries = 0;
+    onCalls((name, args) => {
+      if (name === "linkSync" && args[1] === lock && ++tries === 2) writeFileSync(lock, String(process.ppid));
+    });
+    const said: string[] = [];
+    expect(await w.lines({ say: (line) => said.push(line) })).toStrictEqual({ lines: [], loop: { kind: "unknown", error: lock } });
+    expect([w.texts(), said, readdirSync(path.dirname(lock))]).toEqual([HALF("t1"), [], [path.basename(lock)]]);
   });
 });

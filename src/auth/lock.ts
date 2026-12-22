@@ -170,6 +170,20 @@ export function tryLock(file: string): (() => void) | null {
   };
 }
 
+// A lock tried once that another process, or another part of this one, holds; its message is the lock's file.
+export class LockHeld extends Error {}
+
+// `fn` run inside the lock, as withLock runs it, but the lock tried once and never waited for: LockHeld when it is held.
+export async function withLockOnce<T>(file: string, fn: () => Promise<T>): Promise<T> {
+  const letGo = tryLock(file);
+  if (!letGo) throw new LockHeld(file);
+  try {
+    return await fn();
+  } finally {
+    letGo();
+  }
+}
+
 export function withLock<T>(file: string, fn: () => Promise<T>, onWait: (pid: number) => void = () => {}, signal?: AbortSignal): Promise<T> {
   const before = queues.get(file) ?? Promise.resolve();
   let finished!: () => void;
