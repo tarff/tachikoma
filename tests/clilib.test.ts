@@ -766,6 +766,15 @@ describe("saying a loop's line once", () => {
     }
   });
 
+  it("does not print a line that was in any of several errors, the last or one before it", () => {
+    const { out, lines } = saying();
+    lines.heard(conversationNotSaved("disk full"));
+    lines.heard(`provider: ${FREE_REQUEST}`);
+    lines.say(conversationNotSaved("disk full"));
+    lines.say(FREE_REQUEST);
+    expect(out).toEqual([]);
+  });
+
   it("escapes a line, one escaped already left as it is, and knows it by its escaped form", () => {
     const { out, lines } = saying();
     const line = recordNotWritten("a\nb\u001b[2J");
@@ -848,8 +857,6 @@ describe("a loop's end", () => {
       pressed: stop.pressed,
       ledger,
       limit: undefined,
-      failed: false,
-      declined: false,
       id: ID,
       lines,
       emit: (data) => log.push(`event ${JSON.stringify(data)}`),
@@ -871,12 +878,10 @@ describe("a loop's end", () => {
   const W72 = conversationNotSaved("disk full");
   const W20 = notFinished(ID);
 
-  it("is 0 for a passed check, with no W20 and no resume, the owner told nothing, an action declined or not", () => {
-    for (const declined of [false, true]) {
-      expect(ending({ candidate: "passed", declined })).toEqual({
-        code: 0, log: ["finish", 'event {"ended":"passed"}'], said: [], events: [{ ended: "passed" }], told: [],
-      });
-    }
+  it("is 0 for a passed check, with no W20 and no resume, the owner told nothing", () => {
+    expect(ending({ candidate: "passed" })).toEqual({
+      code: 0, log: ["finish", 'event {"ended":"passed"}'], said: [], events: [{ ended: "passed" }], told: [],
+    });
   });
 
   it("is 130 when Ctrl-C came after the check passed, with nothing to carry on", () => {
@@ -916,13 +921,13 @@ describe("a loop's end", () => {
     ["aside", "cost", notFinished(ID, "cost")],
     ["unknown", "unknown", W20],
   ] as const)("is the announced limit's when a request failed after it (%s)", (limit, how, line) => {
-    const r = ending({ candidate: "failed", failed: true, limit });
+    const r = ending({ candidate: "failed", limit });
     expect(r).toMatchObject({ code: 3, said: [line], told: [how] });
     expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
   });
 
   it("is 1 for a failed request alone, and 4 when stuck, whatever limit was announced meanwhile", () => {
-    const failed = ending({ candidate: "failed", failed: true });
+    const failed = ending({ candidate: "failed" });
     expect(failed).toMatchObject({ code: 1, said: [W20], told: ["failed"] });
     expect(failed.events).toEqual([{ ended: "failed", resume: ID }]);
     const stuck = ending({ candidate: "stuck", limit: "requests" });
@@ -952,6 +957,21 @@ describe("a loop's end", () => {
       expect(r).toMatchObject({ code: 130, told: ["stopped"] });
       expect(r.said).toEqual("end" in o ? [W21, W20] : [W20]);
       expect(r.events).toEqual([{ ended: "stopped", resume: ID }]);
+    }
+  });
+
+  // A row can fail once and the last one still be written.
+  it("says W21 once after Ctrl-C, 130, though no request was refused, whatever finish() finds", () => {
+    for (const end of ["unfinished", "finished", "notWritten"] as const) {
+      const r = ending({ blocked: "notWritten", pressed: true, end });
+      expect(r).toMatchObject({ code: 130, said: end === "finished" ? [W21] : [W21, W20], told: ["stopped"] });
+    }
+  });
+
+  it("says nothing after a passed check though the ledger is blocked for the record, Ctrl-C or not", () => {
+    for (const end of ["unfinished", "finished", "notWritten"] as const) {
+      expect(ending({ candidate: "passed", blocked: "notWritten", end })).toMatchObject({ code: 0, said: [] });
+      expect(ending({ candidate: "passed", blocked: "notWritten", end, pressed: true })).toMatchObject({ code: 130, said: [] });
     }
   });
 
@@ -1004,7 +1024,8 @@ describe("a loop's end", () => {
     expect(ending({ emit: fail })).toMatchObject({ code: 3, said: [notFinished(ID, "rounds")] });
   });
 
-  // Each mix the launch could hand it: the exit code goes with the event's word, and W20 with its `resume`.
+  // Each mix the launch could hand it: the exit code goes with the event's word, W20 with its `resume`, and W21 is said
+  // once for every record that could not be written, but for a passed check's.
   it("gives an exit code, W20 and a last event that agree, for every ending", () => {
     const codes: Record<string, number> = {
       passed: 0, rounds: 3, limit: 3, stuck: 4, failed: 1, stopped: 130, "not saved": 1, record: 1,
@@ -1026,6 +1047,8 @@ describe("a loop's end", () => {
                 given, code: codes[event!.ended], more: [], resume: last ? ID : undefined,
               });
               expect(new Set(r.said).size).toBe(r.said.length);
+              const lost = candidate !== "passed" && [blocked, end].includes("notWritten");
+              expect({ given, W21: r.said.filter((l) => l === W21).length }).toEqual({ given, W21: lost ? 1 : 0 });
               n++;
             }
           }

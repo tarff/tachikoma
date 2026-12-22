@@ -237,8 +237,6 @@ export function loopEnd(o: {
   pressed: boolean; // the stop's: Ctrl-C, never the ledger's stop
   ledger: Pick<Ledger, "blocked" | "mayStart">;
   limit: Reason | undefined; // the limit announced, if one was
-  failed: boolean;
-  declined: boolean;
   owner: Pick<LoopOwner, "ended" | "finish">;
   id: string; // the loop's
   lines: LoopLines; // the owner's `say` goes through it too
@@ -267,7 +265,8 @@ export function loopEnd(o: {
   }
   lines.hushed = candidate === "passed";
   const { how, unfinished } = loopResult({ ...known, end });
-  if (blocked !== undefined && (how === blocked || (blocked === "notWritten" && end === "notWritten"))) {
+  // A record that failed is said whatever decided the result, Ctrl-C too, as a row is missing from it.
+  if (how === blocked || blocked === "notWritten") {
     try {
       ledger.mayStart(); // refuses with the line of what blocked it
     } catch (err) {
@@ -281,7 +280,7 @@ export function loopEnd(o: {
   } catch {
     // stdout is gone; the exit code still says it
   }
-  return headlessExit({ aborted: o.pressed, limited: limit !== undefined, failed: o.failed, declined: o.declined, loop: how });
+  return headlessExit({ aborted: o.pressed, failed: how === "failed", declined: false, loop: how });
 }
 
 // Eight Claude Haiku 5.5 subagents ran at once on the user's account with none refused; eight was the
