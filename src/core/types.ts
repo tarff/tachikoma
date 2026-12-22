@@ -18,7 +18,9 @@ export type Part =
   // choice 6). `from: "server"`: text an MCP server supplied, a picked resource's or a prompt command's, sent after the
   // typed words and never part of them (release 8c plan, choice 34). `from: "note"`: a note the session added for the
   // model when the date or the setup changed since it was last told, never drawn, with `note`, what it told (system
-  // prompt plan, Task 3; design, "Notes to the model"). `from: "memory"`: the close matches from long-term memory put
+  // prompt plan, Task 3; design, "Notes to the model"); and, with no `note`, the prompt of an until-done loop's later
+  // round, which starts a turn on its own and holds the check's output, so it never counts as the user's words (release
+  // 13a plan, step 12). `from: "memory"`: the close matches from long-term memory put
   // in front of a conversation's first message, not the user's words, never drawn and left out of /export (8d plan,
   // step 24; Q10). `from: "skill"`: a typed skill's text, sent after the typed `/name args` and never part of it, as a
   // prompt command's (release 10 plan, step 15; Q32 (a)); and the using-superpowers text at session start (step 20).

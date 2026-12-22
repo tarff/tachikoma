@@ -3,10 +3,12 @@ import { type CommandLog, droppedNote } from "../exec/log.js";
 import { type Budget, BudgetRefusal, type LimitKind, type Reason } from "./budget.js";
 import { type BlockedFor, type Ledger, LedgerBlocked } from "./loopLedger.js";
 import type { LoopHow, Row } from "./loopRecord.js";
-import { checkEvent, checkFailedPrompt, checkLine, type CheckResult, roundsRanOut, STILL_FAILS, stuckLine } from "./loopText.js";
+import {
+  checkEvent, checkFailedPrompt, checkLine, checkMayRun, checkNotCompleted, type CheckResult, roundsRanOut, STILL_FAILS, stuckLine,
+} from "./loopText.js";
 import { visible } from "./permissions.js";
 import type { Ended } from "./session.js";
-import { errorText } from "./types.js";
+import { errorText, type Part } from "./types.js";
 
 // The until-done loop (release 13a plan). Step 10: its check, the user's own command, run where the model's commands run
 // but never through the shell tool: the permission gate is not asked, and it has no time limit of its own. A hard limit
@@ -122,7 +124,9 @@ export interface UntilOptions extends CheckOptions {
   prompt: string; // the first round's
   round: number; // the first round's number: those before it are used
   max?: number; // the rounds limit
-  send: (prompt: string) => Promise<Ended | void>; // one turn (Session.send)
+  // One turn (Session.send): the user's prompt as given, and each later round's as Tachikoma's note, which never counts
+  // as the user's words.
+  send: (prompt: string | Part[]) => Promise<Ended | void>;
   // The wait for background commands, `first` the turn's ending; `drainOnly`: no turn starts (waitForBackground, with
   // keepOpen, clilib.ts).
   wait: (first: Ended | void, drainOnly: boolean) => Promise<Ended | void>;
@@ -135,7 +139,9 @@ export interface UntilOptions extends CheckOptions {
   // before this function is back; the last one told counts. Told nothing when the check passed, which the record's rows
   // say, or when something threw, so that the loop reads as cut off (answers.md item 41).
   ended: (how: LoopHow) => void;
-  close: () => Promise<void>; // stops what is left in the background (closeBackground), once, however the loop ends
+  // Stops what is left in the background (closeBackground), once, however the loop ends. Its error comes out, unless one
+  // came before it.
+  close: () => Promise<void>;
 }
 
 // Runs the rounds: the prompt, the wait for background commands, the check, and again with the check's output, until one
@@ -154,6 +160,7 @@ export async function runUntil(o: UntilOptions): Promise<"passed" | LoopHow> {
   };
   if (signal.aborted) onStop();
   else signal.addEventListener("abort", onStop, { once: true });
+  let threw = false;
   try {
     const how = await rounds(o, () => stopped).catch((err: unknown) => {
       const blocked = err instanceof LedgerBlocked ? endingOf(err.reason) : undefined;
@@ -162,9 +169,17 @@ export async function runUntil(o: UntilOptions): Promise<"passed" | LoopHow> {
     });
     if (how !== "passed") o.ended(how);
     return how;
+  } catch (err) {
+    threw = true;
+    throw err;
   } finally {
-    await o.close();
-    signal.removeEventListener("abort", onStop);
+    try {
+      await o.close();
+    } catch (err) {
+      if (!threw) throw err;
+    } finally {
+      signal.removeEventListener("abort", onStop);
+    }
   }
 }
 
@@ -191,7 +206,8 @@ async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed"
     if (rule) o.say(rule.line);
     return rule?.how;
   };
-  for (let n = o.round, prompt = o.prompt; ; n++) {
+  let prompt: string | Part[] = o.prompt;
+  for (let n = o.round; ; n++) {
     const before = noMore(n);
     if (before !== undefined) return before;
     written(ledger, () => o.add({ row: "round", n, id: null, time: ledger.time() }));
@@ -210,7 +226,7 @@ async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed"
     });
     if ("interrupted" in got) {
       const { interrupted: how, error } = got;
-      if (error !== undefined) o.say(visible(errorText(error)));
+      if (error !== undefined) o.say((how === "failed" ? checkNotCompleted : checkMayRun)(visible(errorText(error))));
       return over(how === "stopped" || how === "failed" ? undefined : how) ?? "failed";
     }
     o.say(checkLine(n, max, got.check));
@@ -222,7 +238,7 @@ async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed"
       o.say(STILL_FAILS);
       return "stuck";
     }
-    prompt = checkFailedPrompt(visible(o.command), got.check, got.output);
+    prompt = [{ type: "text", text: checkFailedPrompt(visible(o.command), got.check, got.output), from: "note" }];
   }
 }
 

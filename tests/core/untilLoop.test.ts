@@ -11,7 +11,7 @@ import { addRow, createRecord, readLoop, recordFile, type StartRow } from "../..
 import { costAlone } from "../../src/core/loopText.js";
 import { type Ended, Session } from "../../src/core/session.js";
 import { Tasks } from "../../src/core/tasks.js";
-import type { Turn } from "../../src/core/types.js";
+import type { Part, Turn } from "../../src/core/types.js";
 import { runCheck, runUntil, type UntilOptions } from "../../src/core/untilLoop.js";
 import { type ExecResult, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalExecutor } from "../../src/exec/local.js";
@@ -511,7 +511,7 @@ function until(script: Script = {}) {
   const { limits, onStop, turns = [], checks = [], max } = script;
   const l = loop({ bare: true, ...(limits && { limits }), ...(onStop && { onStop }) });
   const trail: string[] = [];
-  const prompts: string[] = [];
+  const prompts: (string | Part[])[] = [];
   const said: string[] = [];
   const events: unknown[] = [];
   const told: string[] = [];
@@ -590,14 +590,16 @@ describe("the until-done loop: its rounds", () => {
     });
     expect(await u.go()).toBe("passed");
     expect(u.prompts[0]).toBe("fix the tests");
-    expect(u.prompts[1]).toBe(
+    // Marked as Tachikoma's note, so that no text a test prints counts as the user's words (answers.md item 57).
+    const note = (text: string) => [{ type: "text", text, from: "note" }];
+    expect(u.prompts[1]).toEqual(note(
       "Tachikoma's note, not the user's words. The check command (npm test⏎--all) failed with exit code 2. Its output:\n" +
         "2 failed\nat a.ts\n\nGo on with the task until the check passes.",
-    );
-    expect(u.prompts[2]).toBe(
+    ));
+    expect(u.prompts[2]).toEqual(note(
       "Tachikoma's note, not the user's words. The check command (npm test⏎--all) was ended by SIGTERM. Its output:\n" +
         `[5 earlier characters were dropped]\n${"x".repeat(MAX_TOOL_OUTPUT)}\n\nGo on with the task until the check passes.`,
-    );
+    ));
     expect(u.prompts).toHaveLength(3);
     expect(u.execs.map((e) => e.command)).toEqual(Array(3).fill("npm test\n--all"));
     expect(u.said).toEqual([failedAt(1, 5, 2), "Round 2 of 5: the check failed (ended by SIGTERM).", passedAt(3, 5)]);
@@ -823,7 +825,7 @@ describe("the until-done loop: a round that failed", () => {
   it("ends when the check could not be run, its error said, and never tries it again", async () => {
     const u = until({ max: 5, checks: [(run) => run.fail(new Error("the box\nis gone"))] });
     expect(await u.go()).toBe("failed");
-    expect(u.said).toEqual(["the box⏎is gone"]);
+    expect(u.said).toEqual(["The check could not be completed: the box⏎is gone"]);
     expect(u.execs).toHaveLength(1);
     expect(u.events).toEqual([]);
     const none = until({ max: 5, checks: [(run) => run.end(ended({ code: null }))] });
@@ -833,11 +835,15 @@ describe("the until-done loop: a round that failed", () => {
     for (const l of [u, none]) expect(l.state()).toMatchObject({ roundsUsed: 0, nextRound: 1 });
   });
 
-  it("says the error of a check that could not be stopped, as its command may still be running", async () => {
-    const unreached = new Error("The sandbox stopped working: The stop could not reach the box (no answer).");
+  it("says that the check may still be running when it could not be stopped, by the user or by a limit", async () => {
+    const unreached = new Error("The sandbox stopped working:\nThe stop could not reach the box (no answer).");
+    const line = "The check may still be running: The sandbox stopped working:⏎The stop could not reach the box (no answer).";
     const u: ReturnType<typeof until> = until({ onStop: unreached, checks: [() => queueMicrotask(() => u.stop.abort())] });
     expect(await u.go()).toBe("stopped");
-    expect(u.said).toEqual([unreached.message]);
+    expect(u.said).toEqual([line]);
+    const late: ReturnType<typeof until> = until({ limits: { time: 100 }, onStop: unreached, checks: [() => queueMicrotask(() => late.tick(100))] });
+    expect(await late.go()).toBe("time");
+    expect(late.said).toEqual([expect.stringContaining("The time limit ran out"), line]);
   });
 });
 
@@ -918,6 +924,12 @@ describe("the until-done loop: a blocked ledger", () => {
     expect(next.kinds()).toEqual(["round 1", "check begun", "check ended"]);
   });
 
+  it("ends as not saved when saving stopped in a turn that a limit ended too", async () => {
+    const u: ReturnType<typeof until> = until({ turns: [() => ((u.ledger.saveFailed = () => "disk full"), { limit: "time" })] });
+    expect(await u.go()).toBe("notSaved");
+    expect(u.told.at(-1)).toBe("notSaved");
+  });
+
   it("sends nothing when the round's first row cannot be written, and ends for the record when a check's cannot", async () => {
     for (const row of ["round", "check begun", "check ended"]) {
       const u = until({ checks: [0] });
@@ -965,5 +977,32 @@ describe("the until-done loop: closing what is left", () => {
     await expect(u.go()).rejects.toThrow("a fault of ours");
     expect([u.flags.closed, u.told]).toEqual([1, []]);
     expect(u.state().ended).toBe("cutOff");
+  });
+
+  it("is not back before the closing has finished", async () => {
+    let finish!: () => void;
+    let closing!: () => void;
+    const begun = new Promise<void>((resolve) => (closing = resolve));
+    const u = until({ checks: [0], close: () => (closing(), new Promise((resolve) => (finish = resolve))) });
+    let back = false;
+    const going = u.go().then((how) => ((back = true), how));
+    await begun;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(back).toBe(false);
+    finish();
+    expect(await going).toBe("passed");
+  });
+
+  it("lets the first error out when the closing fails too, and the closing's own when nothing failed before it", async () => {
+    const close = async () => { throw new Error("the closing failed"); };
+    const both = until({ turns: [() => { throw new Error("a fault of ours"); }], close });
+    await expect(both.go()).rejects.toThrow("a fault of ours");
+    const alone = until({ checks: [0], close });
+    await expect(alone.go()).rejects.toThrow("the closing failed");
+    for (const u of [both, alone]) {
+      expect(u.flags.closed).toBe(1);
+      u.stop.abort();
+      expect(u.told).toEqual([]); // it no longer listens for a stop
+    }
   });
 });

@@ -87,6 +87,10 @@ export function checkLine(n: number, max: number | undefined, check: CheckResult
 export const stuckLine = (reason: string) => `The model reported it was stuck: ${reason}`;
 export const STILL_FAILS = "The check still fails, so the loop stopped.";
 
+// The check's own error, by whether it failed or could not be stopped (approved 2026-12-22, answers.md item 57).
+export const checkNotCompleted = (error: string) => `The check could not be completed: ${error}`;
+export const checkMayRun = (error: string) => `The check may still be running: ${error}`;
+
 // W20, with the limit that ran out when one ended the loop; the flag's value is printed as written, as in W29.
 export function notFinished(name: string, ranOut?: LoopLimit): string {
   const value = { rounds: "<n>", time: "<time>", requests: "<n>", cost: "<dollars>" };

@@ -117,6 +117,11 @@ describe("loopText: a loop's lines with -p (W17 to W25, W72, W78, W79)", () => {
     expect(T.STILL_FAILS).toBe("The check still fails, so the loop stopped.");
   });
 
+  it("says that the check could not be completed, or may still be running", () => {
+    expect(T.checkNotCompleted("spawn powershell.exe ENOENT")).toBe("The check could not be completed: spawn powershell.exe ENOENT");
+    expect(T.checkMayRun("the box is gone")).toBe("The check may still be running: the box is gone");
+  });
+
   it("says how to carry an unfinished loop on, by the limit that ran out", () => {
     const line = "This loop did not finish. Carry it on with: tachi loop resume ab12";
     expect(T.notFinished("ab12")).toBe(line);
