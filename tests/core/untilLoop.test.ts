@@ -6,7 +6,7 @@ import { type BlockedFor, Ledger, LedgerBlocked } from "../../src/core/loopLedge
 import { recordFolder } from "../../src/core/loopLock.js";
 import { addRow, createRecord, readLoop, recordFile, type StartRow } from "../../src/core/loopRecord.js";
 import { runCheck } from "../../src/core/untilLoop.js";
-import { type ExecResult, MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
+import { type ExecResult, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalExecutor } from "../../src/exec/local.js";
 import { CommandLog, droppedNote } from "../../src/exec/log.js";
 import { fileTempDir } from "../helpers.js";
@@ -197,6 +197,14 @@ describe("the user's check: its output", () => {
 
   // Real commands, node alone, so that what a real executor's log holds is covered.
   const node = (code: string, arg = "") => `${process.platform === "win32" ? "& " : ""}'${process.execPath}' -e '${code}' '${arg}'`;
+  // The real local executor, with what it started. The command is stopped as the test finishes, however that goes, so a
+  // stop that does not work leaves no program running.
+  function real() {
+    const local = new LocalExecutor();
+    const got: { run?: Running } = {};
+    onTestFinished(() => got.run?.stop());
+    return { got, start: (command: string, cwd: string) => (got.run = local.start(command, cwd)) };
+  }
 
   it("keeps a real command's last line after 40,000 characters of errors", async () => {
     const l = loop();
@@ -204,10 +212,9 @@ describe("the user's check: its output", () => {
     const code =
       "process.stderr.write(String.fromCharCode(119).repeat(40000)); const t = setInterval(() => { if (!require(`fs`).existsSync(process.argv[1])) return; " +
       "clearInterval(t); process.stdout.write(`FAIL`); process.exitCode = 3 }, 20)";
-    let log: CommandLog | undefined;
-    const real = new LocalExecutor();
-    const check = l.run(node(code, go), { start: (...args) => ((r) => ((log = r.log), r))(real.start(...args)) });
-    await vi.waitFor(() => expect(log!.total).toBe(40_000), { timeout: 10_000 });
+    const by = real();
+    const check = l.run(node(code, go), by);
+    await vi.waitFor(() => expect(by.got.run!.log.total).toBe(40_000), { timeout: 10_000 });
     writeFileSync(go, "");
     const got = await check;
     if (!("output" in got)) throw new Error("the check did not end");
@@ -217,7 +224,7 @@ describe("the user's check: its output", () => {
 
   it("stops a real command, which is then not taken for one that a signal ended", async () => {
     const l = loop();
-    const check = l.run(node("setInterval(() => {}, 1000)"), new LocalExecutor());
+    const check = l.run(node("setInterval(() => {}, 1000)"), real());
     l.stop.abort();
     expect(await check).toEqual({ interrupted: "stopped" });
     expect(l.rows().map((r) => r.row)).toEqual(["check begun", "check interrupted"]);
