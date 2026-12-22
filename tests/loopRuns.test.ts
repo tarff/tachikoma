@@ -1,7 +1,7 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
@@ -12,13 +12,16 @@ import type { BudgetSnapshot } from "../src/core/budget.js";
 import { limitLine } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
 import { lockFolder, loopsDir, readHolder, recordFolder, take } from "../src/core/loopLock.js";
+import { tidyLoop } from "../src/core/loopOwner.js";
 import { readLoop, recordFile } from "../src/core/loopRecord.js";
 import {
-  checkFailedPrompt, checkLine, conversationNotSaved, costAlone, FREE_REQUEST, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT,
-  recordNotWritten, roundsRanOut, STARTS_NEW, STILL_FAILS, stuckLine,
+  checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT,
+  notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut, sessionInUse, STARTS_NEW, STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
+import type { OsLock } from "../src/memory/oslock.js";
+import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
@@ -771,5 +774,156 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const id = copies(h)[0]!;
     expect(lines(r.stderr()).slice(3)).toEqual([checkLine(1, 3, "passed"), `Changes kept for review: tachi review ${id}`]);
     expect([readFileSync(work(id), "utf8"), readdirSync(h.proj), records(h)]).toEqual(["made-up\n", ["notes.txt"], []]);
+  });
+});
+
+// Copy mode, as nothing named gives it, with the stand-in Docker's scripted check.
+const COPY = [...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "3"];
+const heldCheck = (h: Harness) => h.box("check.json", JSON.stringify({ marker: "CHECK", answers: [{ code: 0, wait: "let-go" }] }));
+const rowsOf = (h: Harness, id: string) =>
+  lines(readFileSync(recordFile(recordFolder(loops(h), id)), "utf8")).map((line) => JSON.parse(line) as { row: string; time: number });
+// Ends the launch itself, by its own process id, with none of its exit work. In copy mode with these stand-ins nothing it
+// started runs outside it at the held points: the check, the box's start and its stop are waits inside it.
+const kill = async (r: Run) => {
+  r.child.kill("SIGKILL");
+  expect([await r.closed, r.child.signalCode]).toEqual([null, "SIGKILL"]);
+};
+// `fn` under the loop's lock, or why it cannot be taken: tried by this process, which is not the loop's.
+const underLock = <T>(h: Harness, id: string, fn: (lock: OsLock) => T) => {
+  const lock = take(lockFolder(loops(h), id));
+  if (typeof lock === "string") return lock;
+  try {
+    return fn(lock);
+  } finally {
+    lock.release();
+  }
+};
+const tidied = (h: Harness, id: string) => underLock(h, id, (lock) => tidyLoop(loops(h), id, lock));
+// Makes the loop's session older than a launch's sweep keeps one, and another beside it that no loop has, which shows that
+// a sweep ran by being gone after it. `kept`: the sessions there now.
+const oldSessions = (h: Harness, id: string) => {
+  const folder = sessionsDir(h.proj, h.data);
+  const long = new Date("2020-01-01");
+  writeFileSync(path.join(folder, "no-loops.jsonl"), "");
+  for (const name of [id, "no-loops"]) utimesSync(path.join(folder, `${name}.jsonl`), long, long);
+  return { kept: () => readdirSync(folder).filter((name) => name.endsWith(".jsonl")) };
+};
+
+describe("a -p loop cut off, or met by other commands", { timeout: 60_000 }, () => {
+  it("killed: in a request", async () => {
+    const h = await harness(() => new Promise<Reply>(() => {}));
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id } = left(h);
+    expect(underLock(h, id, () => "taken")).toBe("busy");
+    await kill(r);
+    expect(left(h).state).toMatchObject({ state: "unfinished", ended: "cutOff", roundsUsed: 0, nextRound: 1, used: { requests: 1, units: 0, unknown: 1 } });
+    expect(underLock(h, id, () => "taken")).toBe("taken");
+    const copy = path.join(h.data, "copies", id);
+    expect([copies(h), existsSync(path.join(copy, MANIFEST)), readdirSync(path.join(copy, "work"))]).toEqual([[id], true, ["notes.txt"]]);
+    // A new launch sweeps the old sessions before it looks for the one it is asked for, which ends this one there.
+    const sessions = oldSessions(h, id);
+    const next = h.tachi([...LEAD, "-p", "hi", "-r", "none-such"]);
+    expect([await next.closed, next.stderr()]).toEqual([1, "No session named or numbered none-such in this folder; tachi --resume lists them.\n"]);
+    expect([sessions.kept(), records(h)]).toEqual([[`${id}.jsonl`], [id]]);
+  });
+
+  it("killed: in the check", async () => {
+    const h = await harness();
+    heldCheck(h);
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.calls()).toContainEqual(["check held", "let-go"]));
+    await kill(r);
+    const { id, state } = left(h);
+    const last = rowsOf(h, id).at(-1)!;
+    expect([last.row, state.used.time]).toEqual(["check begun", last.time]);
+    expect(last.time).toBeGreaterThan(0);
+    expect(state).toMatchObject({ state: "unfinished", ended: "cutOff", roundsUsed: 0, nextRound: 1 });
+    expect(underLock(h, id, () => "taken")).toBe("taken");
+  });
+
+  it("killed: after the check passed", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    h.box("hold-stop");
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    await kill(r);
+    const { id, state } = left(h);
+    expect(state.state).toBe("finished");
+    expect([tidied(h, id), records(h), copies(h)]).toEqual(["removed", [], [id]]);
+  });
+
+  it("killed: before running", async () => {
+    const h = await harness();
+    h.box("hold-start");
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.calls()).toContainEqual(["start begun"]));
+    await kill(r);
+    const { id, state } = left(h);
+    expect([rowsOf(h, id).map((row) => row.row), state.state, h.sent.length]).toEqual([["start"], "starting", 0]);
+    expect([tidied(h, id), records(h), copies(h)]).toEqual(["removed", [], [id]]);
+  });
+
+  // The clock is moved two hours on while the check is held, as tests/cli.test.ts moves it.
+  it("killed: Ctrl-C keeps the time", async () => {
+    const h = await harness();
+    heldCheck(h);
+    const [later, MOVED] = [path.join(h.top, "later"), 7_200_000];
+    const clock = imported(`import { existsSync } from "node:fs";
+      const real = Date.now;
+      let on = false;
+      Date.now = () => real() + ((on ||= existsSync(${JSON.stringify(later)})) ? ${MOVED} : 0);`);
+    const r = h.tachi(COPY, { imports: [clock] });
+    await h.until(() => expect(h.calls()).toContainEqual(["check held", "let-go"]));
+    writeFileSync(later, "");
+    h.ctrlC();
+    expect(await r.closed).toBe(CTRL_C);
+    const { id, state } = left(h);
+    expect(lines(r.stderr()).slice(3)).toEqual([`Changes kept for review: tachi review ${id}`, notFinished(id)]); // after the launch's three
+    expect(state).toMatchObject({ ended: "stopped", roundsUsed: 0 });
+    const rows = rowsOf(h, id);
+    expect(rows.find((row) => row.row === "check begun")!.time).toBeLessThan(MOVED);
+    expect(rows.at(-1)!.row).toBe("ended");
+    expect(rows.at(-1)!.time).toBeGreaterThanOrEqual(MOVED);
+  });
+
+  it("killed: Ctrl-C during the box's start", async () => {
+    const h = await harness();
+    h.box("hold-start");
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.calls()).toContainEqual(["start begun"]));
+    h.ctrlC();
+    expect([await r.closed, r.stdout()]).toEqual([CTRL_C, ""]);
+    expect(lines(r.stderr())).toEqual([`Copying ${h.proj} for the sandbox...`, "Starting the sandbox...", "Removing the copy (1 file)..."]);
+    expect([h.sent.length, records(h), copies(h), locks(h).length]).toEqual([0, [], [], 1]);
+  });
+
+  // The loop is finished by its record, but its process still has its files (R4).
+  it("shutdown: other commands wait their turn", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    h.box("hold-stop");
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    const { id } = left(h);
+    const holder = { pid: r.child.pid!, what: "a running loop" } as const;
+    const calls = h.calls();
+    const told = async (args: string[]) => {
+      const other = h.tachi(args);
+      return [await other.closed, other.stdout(), other.stderr()];
+    };
+    expect(await told(["review", id])).toEqual([1, "", `${copyInUse(id, holder)}\n`]);
+    const list = h.tachi(["review"]);
+    expect([await list.closed, list.stderr()]).toEqual([0, ""]);
+    const rows = lines(list.stdout()).slice(1).map((line) => line.split("  ")); // after the heading
+    expect(rows).toEqual([["", id, h.proj, expect.any(String), COPY_IN_USE]]);
+    const sessions = oldSessions(h, id);
+    // With -p, as without it a launch with no terminal is refused before the session is looked at.
+    expect(await told([...LEAD, "-p", "hi", "-r", id])).toEqual([1, "", `${sessionInUse(holder)}\n`]);
+    expect([sessions.kept(), records(h), copies(h)]).toEqual([[`${id}.jsonl`], [id], [id]]);
+    expect(h.calls()).toEqual(calls); // none of them asked Docker anything
+    h.box("stop");
+    expect([await r.closed, records(h)]).toEqual([0, []]);
   });
 });
