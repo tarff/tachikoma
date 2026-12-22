@@ -53,6 +53,7 @@ describe("loopText: refusals at the start (W9 to W16, W71)", () => {
       "--until and --every start a new loop, so they do not work with -c, -r or --fork-session; tachi loop resume <name> carries a loop on.",
     );
     expect(T.ROUNDS_WITHOUT_LOOP).toBe("--max-rounds works only with --until or --every.");
+    expect(T.NEEDS_COMMAND).toBe("--until needs a command");
     expect(T.loopNotStarted("EACCES")).toBe(
       "The loop did not start: its conversation could not be saved (EACCES), so it could not be carried on later.",
     );

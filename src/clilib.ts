@@ -14,8 +14,12 @@ import { type InstructionFile, type Instructions, type Reached, readInstructions
 import type { BlockedFor } from "./core/loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd } from "./core/loopOwner.js";
-import type { LoopHow } from "./core/loopRecord.js";
-import { parseEvery, parseRounds, sessionInUse, sessionOpen } from "./core/loopText.js";
+import type { LoopHow, LoopOptions } from "./core/loopRecord.js";
+import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
+import {
+  costAlone, NEEDS_COMMAND, NEEDS_LIMIT, ONLY_WITH_PRINT, parseEvery, parseRounds, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen,
+  STARTS_NEW,
+} from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
 import { REWIND_WORDS } from "./core/rewindWords.js";
@@ -323,6 +327,57 @@ export function givenBy(flags: Flags, env: NodeJS.ProcessEnv): Given {
 // Apart from resolve, since a missing lead is told before any bad flag, as in release 5.
 export function leadOf(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings): string | undefined {
   return flags.lead ?? (env.TACHI_LEAD || undefined) ?? settings.lead;
+}
+
+// The options a loop's start row saves (release 13a plan, step 17; its R9), from resolve's, leadOf's lead and the three
+// settings the launch reads beside them. Null where nothing was chosen, an empty --fallback, --worker or --judge included.
+export function savedOptions(options: ReturnType<typeof resolve>, lead: string, settings: Settings): LoopOptions {
+  const { workers, mode, sandbox, network, maxTasks, memory, search, timeCounts } = options;
+  const limits = settings.sandboxLimits;
+  return {
+    lead,
+    fallback: options.fallback || null,
+    worker: options.worker || null,
+    judge: options.judge || null,
+    workers,
+    effort: options.effort ?? null,
+    mode,
+    sandbox,
+    network,
+    allowedSites: settings.allowedSites ?? [],
+    sandboxLimits: limits ? { memory: limits.memory ?? null, cpus: limits.cpus ?? null, pids: limits.pids ?? null } : null,
+    dangerousCommands: settings.dangerousCommands ?? null,
+    maxTasks,
+    memory,
+    search,
+    timeCounts,
+  };
+}
+
+// Why a launch with --until or --max-rounds does not start, the first that applies, or nothing (release 13a plan, step 17,
+// point 2; the order is answers.md item 67's). -r alone is given an empty value (resumeArgs), so it counts.
+export function loopRefusal(
+  flags: Flags & { continue?: boolean; resume?: string },
+  options: Pick<ReturnType<typeof resolve>, "limits" | "maxRounds">,
+): string | undefined {
+  const { until } = flags;
+  if (until === undefined && flags["max-rounds"] === undefined) return undefined;
+  if (flags.print === undefined) return ONLY_WITH_PRINT;
+  if (until === undefined) return ROUNDS_WITHOUT_LOOP;
+  if (flags.continue || flags.resume !== undefined) return STARTS_NEW;
+  if (!until.trim()) return NEEDS_COMMAND;
+  return hasLimit({ ...options.limits, rounds: options.maxRounds }) ? undefined : NEEDS_LIMIT;
+}
+
+// W16 where the cost limit is a -p loop's only one and a model taking part runs on this computer, naming the first of
+// `models`: the lead, fallback, worker and judge, in that order (release 13a plan, step 17, point 4; its R7, rule 2).
+export function costAloneRefusal(
+  limits: LimitsSet,
+  maxRounds: number | undefined,
+  models: readonly (string | undefined)[],
+): string | undefined {
+  const model = localUnderCostAlone({ ...limits, rounds: maxRounds }, models);
+  return model === undefined ? undefined : costAlone("--max-cost", model);
 }
 
 // The signals that end Tachikoma through process.exit, so `exit` handlers run: the executor's, which stops running

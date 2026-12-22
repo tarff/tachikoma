@@ -38,6 +38,7 @@ import {
   chooseSession,
   closeBackground,
   copyEnd,
+  costAloneRefusal,
   exitOn,
   exitSignals,
   fullPossible,
@@ -51,6 +52,7 @@ import {
   jsonLine,
   leadOf,
   leadSession,
+  loopRefusal,
   loopResult,
   mcpLines,
   networkNoted,
@@ -66,6 +68,7 @@ import {
   type Sandbox,
   sandboxReady,
   sandboxStart,
+  savedOptions,
   screenMode,
   SITES_NOTE,
   scrollSpeed,
@@ -1894,6 +1897,200 @@ describe("loop defaults", () => {
   it("says the first bad flag in the order it always has", () => {
     expect(() => resolve({ ...until, effort: "x", sandbox: "x" }, {}, {})).toThrow("--effort must be one of");
     expect(() => resolve({ ...until, mode: "x", sandbox: "x" }, {}, {})).toThrow("--mode must be one of");
+  });
+});
+
+// Release 13a plan, step 17 (its R9): the options a loop's start row saves, made from the ones the launch goes by.
+describe("a loop's saved options", () => {
+  const until = { print: "fix it", until: "npm test" };
+  type File = Parameters<typeof resolve>[2];
+  const saved = (flags: Parameters<typeof resolve>[0], env: NodeJS.ProcessEnv, settings: File) =>
+    savedOptions(resolve(flags, env, settings), leadOf(flags, env, settings)!, settings);
+
+  it("holds R9's sixteen fields for a launch with everything named, and nothing else of the settings", () => {
+    const flags = {
+      ...until,
+      lead: "openai:a",
+      fallback: "openai:b",
+      worker: "openai:c",
+      judge: "openai:d",
+      workers: "claude-code,claude-code-api:opus",
+      effort: "high",
+      mode: "project",
+      sandbox: "live",
+      network: "sites",
+      "max-tasks": "3",
+      "time-counts": "wall",
+      "max-rounds": "5",
+    };
+    // The file names others where a flag wins, and holds what is never saved.
+    const file: File = {
+      lead: "x:1",
+      fallback: "x:2",
+      worker: "x:3",
+      judge: "x:4",
+      workers: ["claude-code:haiku"],
+      effort: "low",
+      mode: "ask",
+      sandbox: "off",
+      network: "off",
+      maxTasks: 7,
+      timeLimitCounts: "working",
+      allowedSites: [{ name: "example.com", port: 443 }],
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+      memory: { use: "/opt/mempalace" },
+      search: false,
+      llamaServer: { address: "http://localhost:8080", command: "start-it --api-key secret" },
+      cleanupPeriodDays: 9,
+    };
+    expect(saved(flags, { TACHI_LEAD: "x:5", TACHI_WORKER: "x:6", OPENAI_API_KEY: "secret" }, file)).toStrictEqual({
+      lead: "openai:a",
+      fallback: "openai:b",
+      worker: "openai:c",
+      judge: "openai:d",
+      workers: ["claude-code", "claude-code-api:opus"],
+      effort: "high",
+      mode: "project",
+      sandbox: "live",
+      network: "sites",
+      allowedSites: [{ name: "example.com", port: 443 }],
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+      maxTasks: 3,
+      memory: { use: "/opt/mempalace" },
+      search: false,
+      timeCounts: "wall",
+    });
+  });
+
+  it("writes null for each option neither a flag, a variable nor the file gives, and a loop's defaults for the rest", () => {
+    expect(saved({ ...until, lead: "openai:a" }, {}, {})).toStrictEqual({
+      lead: "openai:a",
+      fallback: null,
+      worker: null,
+      judge: null,
+      workers: [],
+      effort: null,
+      mode: "never",
+      sandbox: "copy",
+      network: "off",
+      allowedSites: [],
+      sandboxLimits: null,
+      dangerousCommands: null,
+      maxTasks: 8, // MAX_TASKS
+      memory: "own",
+      search: true,
+      timeCounts: "working",
+    });
+  });
+
+  it("writes null for a model an empty flag turned off, over a file that names one", () => {
+    const file = { lead: "openai:a", fallback: "x:1", worker: "x:2", judge: "x:3" };
+    const models = (flags: object) => {
+      const { fallback, worker, judge } = saved({ ...until, ...flags }, {}, file);
+      return { fallback, worker, judge };
+    };
+    expect(models({})).toEqual({ fallback: "x:1", worker: "x:2", judge: "x:3" });
+    expect(models({ fallback: "" })).toEqual({ fallback: null, worker: "x:2", judge: "x:3" });
+    expect(models({ worker: "" })).toEqual({ fallback: "x:1", worker: null, judge: "x:3" });
+    expect(models({ judge: "" })).toEqual({ fallback: "x:1", worker: "x:2", judge: null });
+  });
+
+  it("writes all three parts of the sandbox's limits, null for each one the settings leave out", () => {
+    const limits = (sandboxLimits: File["sandboxLimits"]) => saved(until, {}, { lead: "openai:a", sandboxLimits }).sandboxLimits;
+    expect(limits({ memory: "4g" })).toStrictEqual({ memory: "4g", cpus: null, pids: null });
+    expect(limits({ cpus: 2 })).toStrictEqual({ memory: null, cpus: 2, pids: null });
+    expect(limits({ pids: 100 })).toStrictEqual({ memory: null, cpus: null, pids: 100 });
+  });
+});
+
+// Release 13a plan, step 17, point 2, with the blank command of answers.md items 59 and 67.
+describe("a loop's refusals at the start", () => {
+  const LIMIT = "A loop needs a limit: add --max-rounds, --max-time, --max-requests or --max-cost.";
+  const PRINT = "--until, --every and --max-rounds work only with -p; in a session, use /loop.";
+  const NEW_LOOP =
+    "--until and --every start a new loop, so they do not work with -c, -r or --fork-session; tachi loop resume <name> carries a loop on.";
+  const ROUNDS = "--max-rounds works only with --until or --every.";
+  const BLANK = "--until needs a command";
+  const loop = { print: "fix it", until: "npm test", "max-rounds": "5" };
+  const refusal = (flags: Parameters<typeof loopRefusal>[0]) => loopRefusal(flags, resolve(flags, {}, {}));
+
+  it("lets a loop with any one of the four limits start", () => {
+    const bare = { print: "fix it", until: "npm test" };
+    for (const limit of [{ "max-rounds": "5" }, { "max-time": "1h" }, { "max-requests": "9" }, { "max-cost": "2" }]) {
+      expect(refusal({ ...bare, ...limit }), JSON.stringify(limit)).toBeUndefined();
+    }
+  });
+
+  it("says nothing about a launch with no loop flag, with or without -p", () => {
+    for (const flags of [{}, { "max-cost": "2" }, { continue: true }, { resume: "" }]) {
+      expect(refusal(flags)).toBeUndefined();
+      expect(refusal({ ...flags, print: "hi" })).toBeUndefined();
+    }
+  });
+
+  it("refuses --until or --max-rounds without -p", () => {
+    expect(refusal({ until: "npm test", "max-time": "1h" })).toBe(PRINT);
+    expect(refusal({ "max-rounds": "5" })).toBe(PRINT); // before "--max-rounds works only with"
+  });
+
+  it("refuses --max-rounds without --until", () => {
+    expect(refusal({ print: "hi", "max-rounds": "5" })).toBe(ROUNDS);
+  });
+
+  it("refuses a loop that would go on with a saved session", () => {
+    expect(refusal({ ...loop, continue: true })).toBe(NEW_LOOP);
+    expect(refusal({ ...loop, resume: "tests" })).toBe(NEW_LOOP);
+    expect(refusal({ ...loop, resume: "" })).toBe(NEW_LOOP); // -r alone
+    const forked = { ...loop, resume: "tests", "fork-session": true };
+    expect(refusal(forked)).toBe(NEW_LOOP);
+  });
+
+  it("refuses a command that is empty or only spaces", () => {
+    expect(refusal({ ...loop, until: "" })).toBe(BLANK);
+    expect(refusal({ ...loop, until: " \t " })).toBe(BLANK);
+  });
+
+  it("refuses a loop with none of the four limits", () => {
+    expect(refusal({ print: "fix it", until: "npm test" })).toBe(LIMIT);
+  });
+
+  it("says the earlier of two: without -p, --max-rounds alone, a saved session, no command, no limit", () => {
+    expect(refusal({ "max-rounds": "5", continue: true })).toBe(PRINT);
+    expect(refusal({ until: "npm test", "max-rounds": "5", continue: true })).toBe(PRINT);
+    expect(refusal({ print: "hi", "max-rounds": "5", continue: true })).toBe(ROUNDS);
+    expect(refusal({ ...loop, until: "", resume: "tests" })).toBe(NEW_LOOP);
+    expect(refusal({ print: "fix it", until: "" })).toBe(BLANK);
+  });
+});
+
+// Release 13a plan, step 17, point 4 (its R7, rule 2): what a cost limit alone never ends.
+describe("a loop's cost limit alone", () => {
+  const PAID = ["openai:a", "openai:b", "openai:c", "openai:d"];
+  const line = (model: string) =>
+    `--max-cost alone is no limit for a loop: ${model} runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit.`;
+
+  it("names a local lead, fallback, worker or judge", () => {
+    for (const i of PAID.keys()) {
+      expect(costAloneRefusal({ cost: 5 }, undefined, PAID.with(i, "ollama:x")), `${i}`).toBe(line("ollama:x"));
+    }
+  });
+
+  it("names the first local model of several, passing over a model not chosen", () => {
+    expect(costAloneRefusal({ cost: 5 }, undefined, ["openai:a", undefined, "llamacpp", "ollama:x"])).toBe(line("llamacpp"));
+  });
+
+  it("says nothing with a time, request or rounds limit beside it", () => {
+    expect(costAloneRefusal({ cost: 5, time: 1000 }, undefined, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({ cost: 5, requests: 9 }, undefined, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({ cost: 5 }, 3, ["ollama:x"])).toBeUndefined();
+  });
+
+  it("says nothing with no local model, or with no cost limit", () => {
+    expect(costAloneRefusal({ cost: 5 }, undefined, PAID)).toBeUndefined();
+    expect(costAloneRefusal({}, undefined, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({}, 3, ["ollama:x"])).toBeUndefined();
   });
 });
 

@@ -50,6 +50,8 @@ export const ONLY_WITH_PRINT = "--until, --every and --max-rounds work only with
 export const STARTS_NEW =
   "--until and --every start a new loop, so they do not work with -c, -r or --fork-session; tachi loop resume <name> carries a loop on.";
 export const ROUNDS_WITHOUT_LOOP = "--max-rounds works only with --until or --every.";
+// A blank --until (approved 2026-12-22, answers.md item 59).
+export const NEEDS_COMMAND = "--until needs a command";
 
 // W14: a rounds limit, by the rule and the wording of a request limit.
 export const parseRounds = (value: string) => parseRequests(value, LIMIT_FLAGS.rounds);
