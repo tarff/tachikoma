@@ -343,6 +343,10 @@ const WAITING_LINE_MS = 5_000;
 // needed was refused (a turn's limit ending, the first's included, or a turn for an ending the budget would refuse,
 // which is not started and is reported as a refusal of the run's own work, A9), no turn starts: the commands still
 // running are waited for until they end by themselves, their endings starting none, and the limit's ending returned.
+// A loop (release 13a plan, step 11) waits once per round, with one or both of two options. `keepOpen`: what is left is
+// not stopped here, and the loop calls closeBackground once, at its end. `drainOnly`: no turn starts, whatever `first` is,
+// a stuck turn's result too, which is returned; the running commands are waited for, until Ctrl-C, a failed call or a hard
+// stop as ever, one that never ends until its time limit; the endings stay with the tasks, for the next turn if any.
 export async function waitForBackground(
   first: Ended | void,
   session: Session,
@@ -355,10 +359,12 @@ export async function waitForBackground(
     waitingLine?: (line: string) => void;
     budget?: Budget;
     budgetStopped?: () => Promise<void> | undefined;
+    keepOpen?: boolean;
+    drainOnly?: boolean;
   },
 ): Promise<Ended | void> {
   const running = () => tasks.all.filter((t): t is CommandTask => t.kind === "command" && t.state === "running");
-  const { waitingLine, budget } = opts;
+  const { waitingLine, budget, drainOnly } = opts;
   const hardStop = () => budget?.signal.aborted === true;
   let limit = first && "limit" in first ? first : undefined;
   let said = false;
@@ -380,9 +386,9 @@ export async function waitForBackground(
       signal.addEventListener("abort", done);
     });
   try {
-    if (first && !limit) return first;
-    while (!signal.aborted && !opts.failed() && !hardStop() && (running().length || (!limit && tasks.wakes()))) {
-      if (limit || !tasks.wakes()) {
+    if (first && !limit && !drainOnly) return first;
+    while (!signal.aborted && !opts.failed() && !hardStop() && (running().length || (!limit && !drainOnly && tasks.wakes()))) {
+      if (limit || drainOnly || !tasks.wakes()) {
         await change();
         continue;
       }
@@ -399,17 +405,22 @@ export async function waitForBackground(
       if (ended && "limit" in ended) limit = ended;
       else if (ended) return ended;
     }
-    return limit;
+    return limit ?? first;
   } finally {
-    // A writer's merge (release 12b plan, step 21), as the window's close has it (queue.ts, leave): one still deciding,
-    // waiting for its lock or checking is cancelled first, as a spending stop cancels none and the budget's stop waits for
-    // each; once the tasks are closed, every writer still ending is waited for, one writing its merge said with W77.
-    tasks.cancelMerges();
-    // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
-    await opts.budgetStopped?.()?.catch(() => {});
-    tasks.close();
-    await tasks.finishing();
+    if (!opts.keepOpen) await closeBackground(tasks, opts.budgetStopped);
   }
+}
+
+// The end of -p's wait, or of a loop's last one: what is left stops.
+export async function closeBackground(tasks: Tasks, budgetStopped?: () => Promise<void> | undefined): Promise<void> {
+  // A writer's merge (release 12b plan, step 21), as the window's close has it (queue.ts, leave): one still deciding,
+  // waiting for its lock or checking is cancelled first, as a spending stop cancels none and the budget's stop waits for
+  // each; once the tasks are closed, every writer still ending is waited for, one writing its merge said with W77.
+  tasks.cancelMerges();
+  // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
+  await budgetStopped?.()?.catch(() => {});
+  tasks.close();
+  await tasks.finishing();
 }
 
 // A reader such as `head` that stops early is a normal end, not a crash.

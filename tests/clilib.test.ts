@@ -31,6 +31,7 @@ import {
   askServers,
   checkpointsOf,
   chooseSession,
+  closeBackground,
   exitOn,
   exitSignals,
   fullPossible,
@@ -79,6 +80,7 @@ import { setupNote } from "../src/core/setup.js";
 import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
+import { reportStuckTool } from "../src/tools/loop.js";
 import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
 import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { startClaudeBox } from "../src/sandbox/claudeBox.js";
@@ -501,6 +503,7 @@ describe("waitForBackground", () => {
       box?: boolean;
       kit?: (root: string) => Kit;
       worker?: Provider;
+      stuck?: boolean; // the lead has report_stuck, as in a loop (release 13a plan, step 11)
     } = {},
   ) {
     const ctx = await tempContext();
@@ -539,7 +542,7 @@ describe("waitForBackground", () => {
       ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }), ...(more.kit && { kit: more.kit(ctx.root) }),
     });
     onTestFinished(() => tasks.close());
-    const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
+    const tools = [...shellTools(tasks, { shell: "PowerShell", headless: true }), ...(more.stuck ? [reportStuckTool] : [])];
     const session = new Session({
       lead: metered, tools, system: "s", ctx: { ...ctx, executor }, bus, inbox: () => tasks.take(), tasks, ...hooks, ...(budget && { budget }),
     });
@@ -560,10 +563,11 @@ describe("waitForBackground", () => {
       signal: AbortSignal,
       waitingLine?: (line: string) => void,
       budgetStopped?: () => Promise<void> | undefined,
+      loop: { keepOpen?: true; drainOnly?: true } = {},
     ) =>
       waitForBackground(ended, session, tasks, signal, {
         bus, failed: () => failed, answer, ...(waitingLine ? { waitingLine } : {}), ...(budget && { budget }),
-        ...(budgetStopped && { budgetStopped }),
+        ...(budgetStopped && { budgetStopped }), ...loop,
       });
     const exit = (signal: AbortSignal, ended: unknown, limited = false) =>
       headlessExit({ aborted: signal.aborted, limited, failed: failed || ended !== undefined, declined: false });
@@ -987,6 +991,145 @@ describe("waitForBackground", () => {
     expect(await t.done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.cancelled, true)}` });
     expect(existsSync(path.join(s.ctx.root, ".vscode"))).toBe(false);
     expect((await keptCopies("s1", data)).map((k) => k.record.id)).toEqual(["t1"]);
+  });
+
+  // Release 13a plan, step 11: a loop waits once per round, the task manager left open, and closes it once at its end.
+  const open = { keepOpen: true } as const;
+  const drain = { keepOpen: true, drainOnly: true } as const;
+  const stuck = { stuck: "no database" };
+  const reports = callTool("c9", "report_stuck", { reason: "no database" });
+
+  it("loop: two waits in a row each give an ending its turn and leave the tasks open; closing comes once, at the end", async () => {
+    const s = await setup([
+      started("c1", "node a.js"), reply("Started a."), reply("a ended."),
+      started("c2", "node b.js"), reply("Started b."), reply("b ended."),
+    ]);
+    const stop = new AbortController();
+    const close = vi.spyOn(s.tasks, "close");
+    for (const round of [0, 1]) {
+      const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, open);
+      s.runs[round]!.end(ok(""));
+      expect(await waited).toBeUndefined();
+      expect(close).not.toHaveBeenCalled();
+    }
+    expect(s.answers).toEqual(["Started a.", "a ended.", "Started b.", "b ended."]);
+    await closeBackground(s.tasks);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("loop: a wait ended by Ctrl-C leaves its command running, which the closing function stops, unrecorded", async () => {
+    const s = await setup([started("c1", "npm run dev"), reply("Started it.")]);
+    const stop = new AbortController();
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, open);
+    stop.abort();
+    expect(await waited).toBeUndefined();
+    expect([s.runs[0]!.stopped, s.tasks.get("t1")!.state]).toEqual([false, "running"]);
+    await closeBackground(s.tasks);
+    expect([s.runs[0]!.stopped, s.tasks.get("t1")!.state, s.tasks.take()]).toEqual([true, "stopped", []]);
+  });
+
+  it("loop: the closing function waits for the budget's stop before it closes the tasks, and closes them if that stop fails", async () => {
+    const s = await setup([reply("Hello.")]);
+    const close = vi.spyOn(s.tasks, "close");
+    let fail!: (err: Error) => void;
+    const closing = closeBackground(s.tasks, () => new Promise((_, reject) => (fail = reject)));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(close).not.toHaveBeenCalled();
+    fail(new Error("the box is gone"));
+    await closing;
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("loop: after a stuck turn, a drain waits for a running command, sends no request, and keeps its ending untold", async () => {
+    const s = await setup([started("c1", "node build.js"), reports, reply("never asked")], { stuck: true });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual(stuck);
+    let resolved = false;
+    const waited = s.wait(first, stop.signal, undefined, undefined, drain).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, s.runs[0]!.stopped]).toEqual([false, false]);
+    s.runs[0]!.end(ok(""));
+    expect(await waited).toBe(first);
+    expect([s.runs[0]!.stopped, s.lead.seen.length]).toEqual([false, 2]);
+    // Not dropped: still waiting, for whatever turn comes next, which takes it once.
+    expect(s.tasks.take()).toEqual(["Background command t1 (node build.js) ended with exit code 0, with no new output."]);
+  });
+
+  // An ending that waits already starts no turn either, while another command runs or when none does.
+  it.each([
+    ["a stuck turn", true],
+    ["an ordinary turn", false],
+  ])("loop: a drain after %s starts no turn for an ending already waiting, and returns once nothing runs", async (_, isStuck) => {
+    const last = isStuck ? reports : reply("Started both.");
+    const s = await setup([both("node a.js", "node b.js"), last, reply("never asked")], { stuck: true });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual(isStuck ? stuck : undefined);
+    s.runs[0]!.end(ok(""));
+    await s.tasks.get("t1")!.done;
+    let resolved = false;
+    const waited = s.wait(first, stop.signal, undefined, undefined, drain).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(resolved).toBe(false);
+    s.runs[1]!.end(ok(""));
+    expect(await waited).toBe(first);
+    expect(await s.wait(first, stop.signal, undefined, undefined, drain)).toBe(first); // nothing runs: at once
+    expect([s.lead.seen.length, s.tasks.wakes()]).toEqual([2, true]);
+  });
+
+  it.each([
+    ["leaving the command to the closing function", drain, false],
+    ["and closes the tasks itself without the other option", { drainOnly: true } as const, true],
+  ])("loop: Ctrl-C ends a drain, %s, no listener left", async (_, how, stopped) => {
+    const s = await setup([started("c1", "npm run dev"), reports], { stuck: true });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    const listening = [s.bus.listenerCount("tasks"), getEventListeners(stop.signal, "abort").length];
+    const waited = s.wait(first, stop.signal, undefined, undefined, how);
+    stop.abort();
+    expect(await waited).toBe(first);
+    expect([s.runs[0]!.stopped, s.lead.seen.length]).toEqual([stopped, 2]);
+    expect([s.bus.listenerCount("tasks"), getEventListeners(stop.signal, "abort").length]).toEqual(listening);
+  });
+
+  // As in an ordinary wait, a failure is seen when the list next changes.
+  it("loop: a failed call ends a drain, the other command left running", async () => {
+    const s = await setup([both("node a.js", "npm run dev"), reports], { stuck: true });
+    const stop = new AbortController();
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, drain);
+    s.bus.emit("error", { kind: "provider", attempted: "", lead: "", message: "the model is down" });
+    s.runs[0]!.end(ok(""));
+    expect(await waited).toEqual(stuck);
+    expect([s.tasks.get("t2")!.state, s.lead.seen.length]).toEqual(["running", 2]);
+  });
+
+  it("loop: a hard stop ends a drain, and the tasks stay open for the closing function", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const s = await setup([started("c1", "npm run dev"), reports], { stuck: true, budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = s.tasks.budgetStop(budget.snapshot().blocked!)));
+    const stop = new AbortController();
+    const close = vi.spyOn(s.tasks, "close");
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, () => stopping, drain);
+    budget.settle({ units: 100 });
+    expect(await waited).toEqual(stuck);
+    const t1 = s.tasks.get("t1")!;
+    expect([t1.kind === "command" && t1.stoppedBy, s.lead.seen.length, close.mock.calls.length]).toEqual(["budget", 2, 0]);
+  });
+
+  it("loop: a command that never ends holds a drain until its -p time limit stops it", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const s = await setup([started("c1", "npm run dev"), reports], { stuck: true, limits: true });
+    const stop = new AbortController();
+    let resolved = false;
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, drain).then((e) => ((resolved = true), e));
+    await vi.advanceTimersByTimeAsync(HEADLESS_LIMIT - 1);
+    expect([resolved, s.runs[0]!.stopped]).toEqual([false, false]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await waited).toEqual(stuck);
+    expect([s.runs[0]!.stopped, s.lead.seen.length, vi.getTimerCount()]).toEqual([true, 2, 0]);
   });
 });
 
