@@ -1838,8 +1838,12 @@ describe("loop defaults", () => {
   });
 
   it("gives the rounds limit and the interval, read as the flags write them", () => {
-    expect(resolve({ ...until, "max-rounds": "5" }, {}, {})).toMatchObject({ maxRounds: 5, every: undefined, limits: {} });
-    expect(resolve(every, {}, {})).toMatchObject({ maxRounds: undefined, every: { shortest: 1_800_000 } });
+    const rounds = resolve({ ...until, "max-rounds": "5" }, {}, {});
+    expect([rounds.maxRounds, rounds.every]).toEqual([5, undefined]);
+    expect(rounds.limits).toEqual({}); // the loop counts its rounds, not the budget
+    const timer = resolve(every, {}, {});
+    expect([timer.maxRounds, timer.every]).toEqual([undefined, { shortest: 1_800_000 }]);
+    expect(timer.limits).toEqual({});
     expect(resolve({ ...every, every: "10m-2h" }, {}, {}).every).toEqual({ shortest: 600_000, longest: 7_200_000 });
     expect(() => resolve({ ...until, "max-rounds": "0" }, {}, {})).toThrow('--max-rounds must be a whole number from 1 (got "0")');
     expect(() => resolve({ ...every, every: "x" }, {}, {})).toThrow(
