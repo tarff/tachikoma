@@ -4,6 +4,8 @@ import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { projectFile } from "../../src/core/datadir.js";
+import { recordFolder } from "../../src/core/loopLock.js";
+import { recordFile } from "../../src/core/loopRecord.js";
 import { copySession, findSession, listSessions, openSession, removeSession, sessionPaths, sessionsDir, sweep } from "../../src/core/sessions.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message } from "../../src/core/types.js";
@@ -332,6 +334,27 @@ describe("sessions", { timeout: 15_000 }, () => {
       writeFileSync(path.join(dir, "open.lock"), String(process.ppid)); // running, and not this process
       expect(sweep(data, 30, now)).toEqual([]);
       expect(readdirSync(dir).sort()).toEqual(["open.jsonl", "open.lock"]);
+    });
+
+    // Release 13a plan, step 14 (R4): the clean-up of old loops removes a loop's session, never the sweep.
+    it("keeps an old session that has a loop record, whatever the record's age and what it says", () => {
+      const { data, dir } = place();
+      for (const [id, changed] of [["newer", now], ["older", new Date(old.getTime() - DAY)]] as const) {
+        age(session(dir, id, { prompt: "hi" }), old);
+        const record = recordFile(recordFolder(path.join(data, "loops", path.basename(dir)), id));
+        mkdirSync(path.dirname(record), { recursive: true });
+        writeFileSync(record, "not a row");
+        age(record, changed);
+      }
+      // One with a loop's folder and no record in it, and one whose loop is another project's.
+      age(session(dir, "none", { prompt: "hi" }), old);
+      mkdirSync(path.join(data, "loops", path.basename(dir), "none"));
+      age(session(dir, "elsewhere", { prompt: "hi" }), old);
+      mkdirSync(path.join(data, "loops", "other project", "elsewhere"), { recursive: true });
+      writeFileSync(recordFile(path.join(data, "loops", "other project", "elsewhere")), "not a row");
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(readdirSync(dir).sort()).toEqual(["newer.jsonl", "older.jsonl"]);
+      expect(existsSync(path.join(data, "loops", "locks"))).toBe(false);
     });
 
     it("removes a link in a session's folder without following it", () => {

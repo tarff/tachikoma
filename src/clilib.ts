@@ -11,14 +11,17 @@ import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import type { BlockedFor } from "./core/loopLedger.js";
+import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd } from "./core/loopOwner.js";
 import type { LoopHow } from "./core/loopRecord.js";
-import { parseEvery, parseRounds } from "./core/loopText.js";
+import { parseEvery, parseRounds, sessionInUse, sessionOpen } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
 import { REWIND_WORDS } from "./core/rewindWords.js";
 import { type Conversation, type Ended, Session, type SessionOptions } from "./core/session.js";
-import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
+import {
+  copySession, entryOf, findSession, hasLoop, listSessions, loopsBeside, openSession, removeSession, type Row, sessionPaths, Unreadable,
+} from "./core/sessions.js";
 import { type Known, sameSetup } from "./core/setup.js";
 import type { CommandTask, Tasks } from "./core/tasks.js";
 import { clearLeftovers } from "./core/restore.js";
@@ -1081,7 +1084,8 @@ export interface Opened {
 // The start line makes the sessions folder private, so the folder is there before the lock's file is made in it. When it
 // cannot be written, the session goes on unsaved and takes no lock; Session.load says so in the "Saving fails" line.
 // It records the launch's date and setup, `box` too, so an older Tachikoma still reads the sandbox setting, and the
-// conversation starts having told the model them (system prompt plan, Task 6; decision 4).
+// conversation starts having told the model them (system prompt plan, Task 6; decision 4). `locked`: whether its lock was
+// taken, which a loop does not start without (release 13a plan, step 14).
 export function newSaved(
   dir: string,
   start: Omit<Extract<Line, { t: "start" }>, "t" | "at" | "v" | "box" | "date" | "setup"> & {
@@ -1089,7 +1093,7 @@ export function newSaved(
     setup: Setup;
   },
   name?: string,
-): Opened {
+): Opened & { locked: boolean } {
   const { file, pictures } = sessionPaths(dir, start.id);
   const transcript = new Transcript(file, pictures);
   transcript.write({ t: "start", v: 1, ...start, box: start.setup.sandbox !== "off" });
@@ -1108,7 +1112,10 @@ export function newSaved(
     tools: start.tools,
     told: { date: start.date, setup: start.setup },
   };
-  return { conversation, lines: [], lost: [], reported: () => {}, interrupted: [], shown: () => {}, release: () => lock?.release(), built: true };
+  return {
+    conversation, lines: [], lost: [], reported: () => {}, interrupted: [], shown: () => {}, release: () => lock?.release(), built: true,
+    locked: lock !== null,
+  };
 }
 
 // The reason a copy is not made when its new id's lock is held. Approved by the user, 2026-11-06.
@@ -1124,6 +1131,10 @@ export interface Saved {
   release: () => void;
 }
 
+// The lock of the loop a session belongs to, tried once and before the session's own (release 13a plan, R4): undefined
+// when it belongs to none, and then nothing of a loop's is made.
+const takeLoop = (dir: string, id: string) => (hasLoop(dir, id) ? makeAndTake(lockFolder(loopsBeside(dir), id)) : undefined);
+
 // A saved session opened under its lock, or a copy of it when another window holds it or `fork` asks for one, the copy's
 // lock taken too (release 8a design, "Resuming" and "Names, branches and export"; plan, choice 8). A torn last line is
 // mended under the lock before anything is added ("When something goes wrong"). A session that cannot be read is
@@ -1131,18 +1142,48 @@ export interface Saved {
 // 2026-11-06), the lock let go and a copy made for it removed. The copy's lock is taken before anything of it is
 // written. A cleanup that fails leaves the leftover to the sweep and the problem as it was. `copy` is the copy's id; it
 // exists for the tests, as copySession's does.
-export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: string }): Saved | { problem: string } {
+// A loop's session is opened under its loop's lock too, let go with the session's own and wherever the opening fails;
+// while another holds it, nothing is opened or copied (release 13a plan, step 14). A copy belongs to no loop, so the
+// loop is let go before one is made. `loop`: the name of the loop whose own resume opens its session, holding the
+// loop's lock itself: a session open elsewhere is then refused, never copied.
+export function openSaved(
+  dir: string,
+  id: string,
+  o: { fork: boolean; copy?: string; loop?: string },
+): Saved | { problem: string } {
   const source = sessionPaths(dir, id).file;
   const unread = (why: string) => ({ problem: `${source} could not be read as a session (${why}).` });
   let lock: { release: () => void } | null = null;
+  let letLoopGo = () => {};
   try {
     privateDir(dir); // before the lock's file is made there
+    if (!o.fork && o.loop === undefined) {
+      const folder = lockFolder(loopsBeside(dir), id);
+      const loop = takeLoop(dir, id);
+      if (loop === "busy") return { problem: sessionInUse(readHolder(folder)) };
+      if (loop) {
+        writeHolder(folder, "an open session");
+        // The note is emptied while the lock is still held, and once only: a later holder's note is not this one's to empty.
+        letLoopGo = () => {
+          letLoopGo = () => {};
+          writeHolder(folder);
+          loop.release();
+        };
+      }
+    }
     if (!o.fork) lock = openSession(dir, id);
   } catch (err) {
+    letLoopGo();
     return unread(errorText(err));
   }
+  const release = () => {
+    lock?.release();
+    letLoopGo();
+  };
   let open = id;
   if (!lock) {
+    if (o.loop !== undefined) return { problem: sessionOpen(o.loop) };
+    letLoopGo();
     open = o.copy ?? randomUUID();
     const copied = (why: string) => ({ problem: `${source} could not be copied (${why}).` });
     try {
@@ -1156,17 +1197,23 @@ export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: st
   }
   const { file, pictures } = sessionPaths(dir, open);
   const transcript = new Transcript(file, pictures);
-  transcript.mend();
-  const read = readTranscript(file, pictures);
+  let read: Read | { problem: string };
+  try {
+    transcript.mend();
+    read = readTranscript(file, pictures);
+  } catch (err) {
+    release();
+    throw err;
+  }
   if ("problem" in read) {
-    lock?.release();
+    release();
     if (open === id) return read;
     try {
       removeSession(dir, open);
     } catch {}
     return { problem: read.problem.replace(file, () => source) }; // the session asked for, not the copy just removed
   }
-  return { id: open, transcript, read, copied: open !== id && !o.fork, release: () => lock?.release() };
+  return { id: open, transcript, read, copied: open !== id && !o.fork, release };
 }
 
 // Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
@@ -1484,6 +1531,8 @@ export type Tidying = { ended: Promise<void>; stop: () => void };
 // of it. `locked`: the project folder's merge lock Restore code takes, each clean-up run inside it, as a Restore under
 // way in another window cannot be told from a crash's leftovers (release 12b plan, step 17's review, answers 36 and 38);
 // a stop while it waits, or a lock that cannot be taken, ends it with nothing done, the leftovers left for a later run.
+// The leftovers of an `original` that belongs to a loop are removed only under the loop's lock too, /branch's included,
+// tried before the original's own (release 13a plan, R4).
 export function tidyOpened(
   opened: Opened,
   o: {
@@ -1511,17 +1560,21 @@ export function tidyOpened(
   };
   const parts = [tidy(opened.conversation.id)];
   if (o.original !== undefined && o.original !== opened.conversation.id) {
+    let loop: ReturnType<typeof takeLoop> = "busy";
     let lock: { release: () => void } | null = null;
     try {
-      lock = o.lock ? openSession(o.dir, o.original) : null;
+      loop = takeLoop(o.dir, o.original);
+      if (loop !== "busy") lock = o.lock ? openSession(o.dir, o.original) : { release: () => {} };
     } catch {} // a lock that cannot be taken counts as held
-    if (!o.lock) parts.push(tidy(o.original));
-    else if (lock) {
-      const held = lock;
+    const release = () => {
+      lock?.release();
+      if (loop !== "busy") loop?.release();
+    };
+    if (lock) {
       const part = tidy(o.original);
-      void part.ended.then(held.release);
+      void part.ended.then(release);
       parts.push(part);
-    }
+    } else release();
   }
   return { ended: Promise.all(parts.map((p) => p.ended)).then(() => {}), stop: () => parts.forEach((p) => p.stop()) };
 }

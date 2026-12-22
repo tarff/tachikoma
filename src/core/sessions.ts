@@ -4,6 +4,8 @@ import path from "node:path";
 import { tryLock } from "../auth/lock.js";
 import { privateDir } from "../auth/private.js";
 import { projectFile } from "./datadir.js";
+import { recordFolder } from "./loopLock.js";
+import { recordFile } from "./loopRecord.js";
 import { readOutline, sessionPaths, unsavedIn, wholeLines } from "./transcript.js";
 import { errorText } from "./types.js";
 
@@ -80,6 +82,14 @@ export function openSession(dir: string, id: string): { release: () => void } | 
   const release = tryLock(path.join(dir, `${id}.lock`));
   return release && { release };
 }
+
+// The project's folder of loops (loopLock.ts, loopsDir), found from its sessions folder: both are named alike in one data
+// folder, so whoever opens a session need not be told where the loops are (release 13a plan, step 14).
+export const loopsBeside = (dir: string) => path.join(path.dirname(path.dirname(dir)), "loops", path.basename(dir));
+
+// Whether the session belongs to a loop: a loop's record under its id is there, whatever it says.
+export const hasLoop = (dir: string, id: string) =>
+  statSync(recordFile(recordFolder(loopsBeside(dir), id)), { throwIfNoEntry: false }) !== undefined;
 
 // A copy under a new id, of everything saved so far: the transcript's whole lines, its start line naming the copy, and the
 // <id>/ folder, each subagent's file as its whole lines too, so a finished subagent still reads as finished (release 8a
@@ -170,7 +180,8 @@ const DAY = 24 * 60 * 60 * 1000;
 // Deletes every project's sessions left unchanged for `days` days, once per launch (release 8a plan, choice 10). A session
 // open in another window is kept: its lock is taken first, and its age checked again under it, so one resumed since the
 // first look is kept too. The folder goes before the transcript, so a session that could not be removed whole is still
-// found by the next sweep. Returns one line for each session or folder that could not be deleted; the launch goes on.
+// found by the next sweep. A session with a loop record is kept whatever its age, as it goes with its loop (release 13a
+// plan, R4). Returns one line for each session or folder that could not be deleted; the launch goes on.
 export function sweep(data: string, days: number, now: Date): string[] {
   const lines: string[] = [];
   const failed = (file: string, err: unknown) => lines.push(`An old session could not be deleted: ${file} (${errorText(err)}).`);
@@ -202,7 +213,7 @@ export function sweep(data: string, days: number, now: Date): string[] {
       };
       let release: (() => void) | null = null;
       try {
-        if (!old() || !(release = tryLock(path.join(dir, `${id}.lock`))) || !old()) continue;
+        if (!old() || hasLoop(dir, id) || !(release = tryLock(path.join(dir, `${id}.lock`))) || !old()) continue;
         removeSession(dir, id);
       } catch (err) {
         failed(file, err);
