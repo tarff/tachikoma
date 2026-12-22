@@ -1354,8 +1354,6 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
   });
 });
 
-// Release 12a plan, step 17 (answers.md item 35): the budget's stop takes background commands too, and each background
-// command counts as work.
 // Release 13a plan, step 6: with a loop's ledger, no subagent or Claude Code task starts spending once the lead's
 // conversation has stopped being saved. The subagent's provider is a real metered one over a stand-in fetch, as a fake
 // provider never passes the meter; the Claude Code program is the stand-in, answering the sign-in check for the form it was
@@ -1421,6 +1419,8 @@ describe("Tasks and a loop's ledger (release 13a plan, step 6)", () => {
   });
 });
 
+// Release 12a plan, step 17 (answers.md item 35): the budget's stop takes background commands too, and each background
+// command counts as work.
 describe("Tasks, commands and the budget (release 12a plan, step 17)", () => {
   // A command whose stop only starts its kill (`box`, as in the sandbox) or ends it at once; `kill` settles its run as a
   // kill, and `fail` rejects it, as a box kill that failed does.
