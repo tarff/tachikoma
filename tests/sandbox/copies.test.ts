@@ -1,16 +1,37 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it, onTestFinished } from "vitest";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { dropOnExit } from "../../src/clilib.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder } from "../../src/core/loopLock.js";
+import { recordFile } from "../../src/core/loopRecord.js";
+import type { Holder } from "../../src/core/loopText.js";
+import { mergeUnderWay } from "../../src/core/writerText.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
-import { keep, writerCopy } from "../../src/sandbox/writerCopy.js";
+import { keep, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, tempDir } from "../helpers.js";
+
+// Told of each path statSync is asked about and each renameSync puts in place, before the real call; the tests of a
+// loop's copy use them. A throw comes out as the call's own.
+const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {} }));
+vi.mock("node:fs", async (original) => {
+  const real = await original<typeof import("node:fs")>();
+  const statSync = (...args: Parameters<typeof real.statSync>) => {
+    calls.stat(String(args[0]));
+    return real.statSync(...args);
+  };
+  const renameSync = (...args: Parameters<typeof real.renameSync>) => {
+    calls.rename(String(args[1]));
+    return real.renameSync(...args);
+  };
+  return { ...real, statSync, renameSync };
+});
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const ok = (out = "") => ({ code: 0, out, err: "" });
@@ -706,5 +727,516 @@ describe("two reviews of one copy at once", { timeout: 15_000 }, () => {
     expect(await done).toBe(1);
     expect(r.err).toEqual(["No copy named s1 is waiting; tachi review lists them."]);
     expect(r.opened).toEqual([]);
+  });
+});
+
+// Release 13a plan, step 15 (R4): a copy whose name has a loop record in its project is a loop's, and the loop's lock is
+// tried before anything of it is touched. The other process is a real one: tests/core/loopLock-child.ts holds the loop's
+// lock, and mergeLock.ts, run by a node of its own, a folder's merge lock.
+describe("a loop's copy", { timeout: 60_000 }, () => {
+  type World = ReturnType<typeof world>;
+  type Copy = ReturnType<World["copy"]>;
+  type Said = ReturnType<typeof io>;
+  const HEAD = "Copies waiting for review (tachi review <name> opens one):";
+  const KEPT = (name: string) => `The copy is kept; tachi review ${name} opens it again.`;
+  const NO_TERMINAL = (name: string) => `tachi review ${name} needs a terminal; with none, nothing is applied or discarded.`;
+  const OLD = "2026-11-04T01:02:00.000Z";
+  const NEW = "2026-11-05T01:02:00.000Z";
+  const row = (c: Copy, last: string) => `  ${c.manifest.session}  ${c.root}  ${when(c.manifest.at)}  ${last}`;
+  const text = (file: string) => readFileSync(file, "utf8");
+
+  // Makes the copy a loop's: its record is there, whatever it says.
+  const looped = (w: World, c: Copy) => {
+    const folder = recordFolder(loopsDir(c.root, w.data), c.manifest.session);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(recordFile(folder), "");
+    return c;
+  };
+  const place = (w: World, c: Copy) => lockFolder(loopsDir(c.root, w.data), c.manifest.session);
+  const noteOf = (w: World, c: Copy) => path.join(place(w, c), "holder.json");
+  // The copy's own lock and the merge lock of its work/, as files.
+  const itsLock = (c: Copy) => `${c.folder}.lock`;
+
+  // A second process, ended at the test's end at the latest; its answer is the first line it says that `line` matches.
+  const process2 = async (args: string[], line: RegExp) => {
+    const child = spawn(process.execPath, ["--import", "tsx", ...args], { stdio: ["pipe", "pipe", "inherit"] });
+    const closed = new Promise<void>((resolve) => child.on("close", () => resolve()));
+    const end = async () => {
+      child.kill("SIGKILL");
+      await closed;
+    };
+    onTestFinished(end);
+    let out = "";
+    const answer = await new Promise<string>((resolve, reject) => {
+      child.stdout.on("data", (d) => {
+        const said = line.exec((out += d));
+        if (said) resolve(said[1]!);
+      });
+      void closed.then(() => reject(new Error(`the helper ended after saying "${out}"`)));
+    });
+    return { answer, pid: child.pid!, end, closed };
+  };
+  // One that tries the loop's lock once, and holds one it took until it is ended.
+  const other = (w: World, c: Copy, mode: "take" | "make", what?: Holder["what"]) => {
+    const go = path.join(w.dir, "go");
+    writeFileSync(go, "");
+    return process2([path.resolve("tests/core/loopLock-child.ts"), mode, place(w, c), go, ...(what ? [what] : [])], /^ready\r?\n(\w+)\r?\n/);
+  };
+  const holding = async (w: World, c: Copy, what?: Holder["what"]) => {
+    const h = await other(w, c, "make", what);
+    expect(h.answer).toBe("took");
+    return h;
+  };
+  // What a second process's try is told, the lock let go again.
+  const tried = async (w: World, c: Copy) => {
+    const { answer, end } = await other(w, c, "take");
+    await end();
+    return answer;
+  };
+  // One that holds the merge lock of the copy's work/ until the file `go` is there.
+  const merging = async (w: World, c: Copy, go: string) => {
+    const code = `import { existsSync } from "node:fs";
+      const { inMergeLock } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/sandbox/mergeLock.ts")).href)});
+      process.stdin.on("close", () => process.exit()).resume();
+      await inMergeLock(${JSON.stringify(path.join(c.folder, "work"))}, async () => {
+        console.log("took");
+        while (!existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 20));
+      }, { data: ${JSON.stringify(w.data)} });
+      process.exit();`;
+    return process2(["--input-type=module", "-e", code], /^(took)\r?\n/);
+  };
+  // Settles once a line the command says makes `check` hold.
+  const until = (r: Said, check: () => boolean) =>
+    new Promise<void>((resolve) => {
+      const { out } = r.io;
+      r.io.out = (line) => {
+        out(line);
+        if (check()) resolve();
+      };
+      if (check()) resolve();
+    });
+  // Every file of a folder with what it holds.
+  const tree = (folder: string) =>
+    Object.fromEntries(
+      readdirSync(folder, { recursive: true, withFileTypes: true })
+        .filter((e) => e.isFile())
+        .map((e) => path.join(e.parentPath, e.name))
+        .map((file) => [file, text(file)]),
+    );
+  const nothingDone = (r: Said) => expect([r.out, r.asked, r.opened]).toEqual([[], [], []]);
+  // The command ended with the loop's lock let go and its own note emptied.
+  const letGo = async (w: World, c: Copy) => {
+    expect(text(noteOf(w, c))).toBe("{}");
+    expect(await tried(w, c)).toBe("took");
+  };
+
+  // A writer's kept copy taken from the session's copy `c`, or from its parent's; its conversation is not named as the
+  // copy is, as after a resume.
+  const writer = async (w: World, c: Copy, id: string, change: Record<string, string>, from?: { id: string; work: string }) => {
+    const made = { session: "talk", id, description: `the ${id}`, copy: c.manifest.session, ...(from ? { parent: from.id } : {}) };
+    const got = await writerCopy(from?.work ?? path.join(c.folder, "work"), made, w.data, { free: async () => Number.MAX_SAFE_INTEGER });
+    if ("refused" in got) throw new Error(got.refused);
+    for (const [rel, to] of Object.entries(change)) writeFileSync(path.join(got.work, rel), to);
+    await keep(got.folder);
+    return { ...got, id };
+  };
+
+  afterEach(() => {
+    calls.stat = () => {};
+    calls.rename = () => {};
+  });
+
+  describe("in the list", () => {
+    it("is said to be in use while another process holds the loop's lock, Docker not asked about it; then it is counted", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: OLD, changed: { "a.txt": "edited\n" } }));
+      const plain = w.copy("s1", { "a.txt": "made-up a\n" }, { at: NEW });
+      const holder = await holding(w, loop, "a running loop");
+      const d = dockerWith({});
+      const r = io(w.data, { run: d.run });
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out).toEqual([HEAD, row(loop, "in use: a loop's copy"), row(plain, "0 changes")]);
+      expect(new Set(d.calls.flat().filter((a) => a.startsWith("label=tachikoma.session=")))).toEqual(new Set(["label=tachikoma.session=s1"]));
+      await holder.end();
+      const again = dockerWith({ b1: false });
+      const after = io(w.data, { run: again.run });
+      expect(await reviewCommand([], after.io)).toBe(0);
+      expect(after.out).toEqual([HEAD, row(loop, "1 change"), row(plain, "0 changes")]);
+      expect(await tried(w, loop)).toBe("took");
+    });
+
+    it("is tried at its own row: one taken while the row before is worked out is in use", async () => {
+      const w = world();
+      const first = w.copy("s1", { "a.txt": "made-up a\n" }, { at: OLD });
+      const second = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: NEW }));
+      const taken = path.join(w.dir, "taken");
+      let asked!: () => void;
+      const begun = new Promise<void>((resolve) => (asked = resolve));
+      const run: DockerRun = async () => {
+        asked();
+        while (!existsSync(taken)) await new Promise((r) => setTimeout(r, 20));
+        return ok();
+      };
+      const r = io(w.data, { run });
+      const done = reviewCommand([], r.io);
+      await begun;
+      await holding(w, second);
+      writeFileSync(taken, "");
+      expect(await done).toBe(0);
+      expect(r.out).toEqual([HEAD, row(first, "0 changes"), row(second, "in use: a loop's copy")]);
+    });
+
+    it("is counted inside the loop's lock, then its own, then its work folder's merge lock; another copy waits for none", async () => {
+      const w = world();
+      const plain = w.copy("s1", { "a.txt": "made-up a\n" }, { at: OLD });
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: NEW, changed: { "a.txt": "edited\n" } }));
+      const go = path.join(w.dir, "merged");
+      writeFileSync(itsLock(plain), String(liveSession()));
+      await merging(w, plain, path.join(w.dir, "never"));
+      const merge = await merging(w, loop, go);
+      const r = io(w.data);
+      const waiting = until(r, () => r.out.length === 3);
+      const done = reviewCommand([], r.io);
+      await waiting;
+      const waits = mergeUnderWay(path.join(loop.folder, "work"));
+      expect(r.out).toEqual([HEAD, row(plain, "0 changes"), waits]);
+      expect(text(itsLock(loop))).toBe(String(process.pid));
+      expect(await tried(w, loop)).toBe("busy");
+      writeFileSync(go, "");
+      expect(await done).toBe(0);
+      expect(r.out).toEqual([HEAD, row(plain, "0 changes"), waits, row(loop, "1 change")]);
+      await merge.closed;
+      expect(existsSync(itsLock(loop))).toBe(false);
+      expect(await tried(w, loop)).toBe("took");
+    });
+
+    // The loop's process ended, and changed or removed its copy, just before the lock was taken.
+    it("is read again under the lock, and left out when it is gone", async () => {
+      const w = world();
+      const changed = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: OLD, pid: liveSession() }));
+      const gone = looped(w, w.copy("lp2", { "a.txt": "made-up a\n" }, { at: NEW }));
+      calls.stat = (file) => {
+        if (file === recordFile(recordFolder(loopsDir(changed.root, w.data), "lp1")))
+          writeFileSync(path.join(changed.folder, "manifest.json"), JSON.stringify({ ...changed.manifest, pid: 0 }));
+        if (file === recordFile(recordFolder(loopsDir(gone.root, w.data), "lp2"))) rmSync(path.join(gone.folder, "manifest.json"), { force: true });
+      };
+      const r = io(w.data, { run: dockerWith({ b1: true }).run });
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out).toEqual([HEAD, row(changed, "0 changes")]);
+      expect([await tried(w, changed), await tried(w, gone)]).toEqual(["took", "took"]);
+    });
+
+    it("lets the loop go when its changes cannot be read, or its box runs or cannot be removed", async () => {
+      const w = world();
+      const unread = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: OLD }));
+      await removeTree(path.join(unread.folder, "work"));
+      const r = io(w.data);
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out[1]!.startsWith(row(unread, "changes unreadable (ENOENT: "))).toBe(true);
+      expect(await tried(w, unread)).toBe("took");
+      const stuck = io(w.data, { run: dockerWith({ b1: true }, true).run });
+      expect(await reviewCommand([], stuck.io)).toBe(0);
+      expect(stuck.out).toEqual([HEAD, row(unread, "The box could not be removed, so the copy was not reviewed.")]);
+      expect(await tried(w, unread)).toBe("took");
+    });
+  });
+
+  // Nobody can say whether another process has the loop, so nothing of the copy is touched.
+  describe.each([
+    [
+      "the system will not say whether its loop's record is there",
+      "EACCES: permission denied, stat",
+      (w: World, c: Copy) => {
+        const file = recordFile(recordFolder(loopsDir(c.root, w.data), c.manifest.session));
+        calls.stat = (asked) => {
+          if (asked === file) throw Object.assign(new Error("EACCES: permission denied, stat"), { code: "EACCES" });
+        };
+      },
+    ],
+    [
+      "its loop's lock cannot be tried",
+      "unable to open database file",
+      (w: World, c: Copy) => void mkdirSync(path.join(place(w, c), "use.lock"), { recursive: true }),
+    ],
+  ] as [string, string, (w: World, c: Copy) => void][])("when %s", (_what, why, broken) => {
+    it("is listed without its changes, Docker not asked, and the next copy is listed", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { at: OLD }));
+      const plain = w.copy("s1", { "a.txt": "made-up a\n" }, { at: NEW });
+      broken(w, loop);
+      const d = dockerWith({});
+      const r = io(w.data, { run: d.run });
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out).toEqual([HEAD, row(loop, `changes unreadable (${why})`), row(plain, "0 changes")]);
+      expect(d.calls.flat()).not.toContain("label=tachikoma.session=lp1");
+    });
+
+    it("is neither opened nor discarded, nor a writer's copy that merges into it, the error coming out", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      await writer(w, loop, "t1", { "a.txt": "t1's a\n" });
+      broken(w, loop);
+      const before = tree(path.join(w.data, "copies"));
+      for (const args of [["lp1"], ["lp1", "--discard"], ["talk/t1"], ["talk/t1", "--discard"]]) {
+        const d = dockerWith({ b1: false });
+        const r = io(w.data, { answer: true, run: d.run });
+        await expect(reviewCommand(args, r.io)).rejects.toThrow(why);
+        nothingDone(r);
+        expect([r.err, d.calls]).toEqual([[], []]);
+      }
+      expect(tree(path.join(w.data, "copies"))).toEqual(before);
+    });
+  });
+
+  describe("opened or discarded by name", () => {
+    it.each([[[] as string[]], [["--discard"]]])("is refused while another process holds the loop's lock, with a terminal or without (%j)", async (more) => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const holder = await holding(w, loop, "a running loop");
+      const before = tree(w.data);
+      for (const terminal of [true, false]) {
+        const d = dockerWith({ b1: false });
+        const r = io(w.data, { terminal, run: d.run });
+        expect(await reviewCommand(["lp1", ...more], r.io)).toBe(1);
+        expect(r.err).toEqual([`lp1 is the copy of a loop that is in use by process ${holder.pid} (a running loop); try again when it has ended.`]);
+        nothingDone(r);
+        expect(d.calls).toEqual([]);
+      }
+      expect(tree(w.data)).toEqual(before);
+      await holder.end();
+      const none = io(w.data, { terminal: false });
+      expect(await reviewCommand(["lp1", ...more], none.io)).toBe(1);
+      expect(none.err).toEqual([NO_TERMINAL("lp1")]);
+      const r = io(w.data, { answer: true });
+      expect(await reviewCommand(["lp1", ...more], r.io)).toBe(0);
+      expect(r.err).toEqual([]);
+      expect([r.opened, r.asked]).toEqual(more.length ? [[], [ASKED]] : [["lp1"], []]);
+      expect(existsSync(loop.folder)).toBe(more.length === 0);
+    });
+
+    it("says another process has the loop when its holder left no note", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      await holding(w, loop);
+      const r = io(w.data);
+      expect(await reviewCommand(["lp1"], r.io)).toBe(1);
+      expect(r.err).toEqual(["lp1 is the copy of a loop that is in use by another Tachikoma process; try again when it has ended."]);
+    });
+
+    it("holds the loop's lock from before its own lock to the command's end, its note saying a review", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      writeFileSync(itsLock(loop), String(liveSession()));
+      const r = io(w.data, { terminal: true });
+      const seen: unknown[] = [];
+      const look = async (at: string) => void seen.push([at, readHolder(place(w, loop)), await tried(w, loop)]);
+      r.io.open = async () => {
+        await look("open");
+        return { how: "applied", outcomes: [{ path: "a.txt", result: "applied" }], removed: false, lines: ["made-up summary"] };
+      };
+      r.io.applied = () => look("applied");
+      const waiting = until(r, () => r.out.length === 1);
+      const done = reviewCommand(["lp1"], r.io);
+      await waiting;
+      expect(r.out).toEqual(["Another review of this copy is open; waiting for it to end..."]);
+      await look("waiting");
+      unlinkSync(itsLock(loop));
+      expect(await done).toBe(0);
+      const review = { pid: process.pid, what: "a review" };
+      expect(seen).toEqual([["waiting", review, "busy"], ["open", review, "busy"], ["applied", review, "busy"]]);
+      await letGo(w, loop);
+    });
+
+    it("empties its note while the lock is still held, and only then lets it go", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const seen: string[][] = [];
+      calls.rename = (to) => {
+        if (to !== noteOf(w, loop)) return;
+        const got = makeAndTake(place(w, loop));
+        if (got !== "busy") got.release();
+        seen.push([text(`${to}.tmp`), got === "busy" ? "held" : "let go"]);
+      };
+      expect(await reviewCommand(["lp1"], io(w.data, { terminal: true }).io)).toBe(0);
+      expect(seen).toEqual([[JSON.stringify({ pid: process.pid, what: "a review" }), "held"], ["{}", "held"]]);
+      await letGo(w, loop);
+    });
+
+    // Ctrl-C, a closed terminal and a kill all end the process, and the system lets its lock go.
+    it("is let go when the process of its review ends at a question", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const review = await process2([path.resolve("tests/sandbox/review-child.ts"), w.data, "lp1", "--discard"], /"kind":"(ask)"/);
+      const r = io(w.data, { terminal: true });
+      expect(await reviewCommand(["lp1"], r.io)).toBe(1);
+      expect(r.err).toEqual([`lp1 is the copy of a loop that is in use by process ${review.pid} (a review); try again when it has ended.`]);
+      await review.end();
+      const after = io(w.data, { terminal: true });
+      expect(await reviewCommand(["lp1"], after.io)).toBe(0);
+      expect([after.err, after.opened]).toEqual([[], ["lp1"]]);
+    });
+
+    type Way = { args?: string[]; opts?: Parameters<typeof io>[1]; pid?: () => number; arrange?: (r: Said, c: Copy) => void | Promise<void>; code?: number; err?: string[]; error?: RegExp };
+    const fails = (said: string) => async () => {
+      throw new Error(said);
+    };
+    const left = (outcomes: Done[]) => async (): Promise<ReviewEnd> => ({ how: outcomes.length ? "applied" : "later", outcomes, removed: false, lines: [] });
+    it.each([
+      ["no terminal", { code: 1, err: [NO_TERMINAL("lp1")] }],
+      ["the review left for later", { opts: { terminal: true }, code: 0, err: [] }],
+      ["git's settings unread", { opts: { terminal: true, gitFails: true }, code: 1, err: ["The review did not open: git's settings could not be read (git was ended by SIGKILL), so the hooks folders they name could not be protected.", KEPT("lp1")] }],
+      ["a box still running", { opts: { terminal: true, run: dockerWith({ b1: true }).run }, pid: liveSession, code: 1, err: [BUSY("lp1")] }],
+      ["a box that cannot be removed", { opts: { terminal: true, run: dockerWith({ b1: false }, true).run }, code: 1, err: ["The box could not be removed, so the copy was not reviewed."] }],
+      ["a box that cannot be removed, at a discard", { args: ["--discard"], opts: { answer: true, run: dockerWith({ b1: false }, true).run }, code: 1, err: ["The box could not be removed, so the copy was not discarded.", KEPT("lp1")] }],
+      ["a discard answered no", { args: ["--discard"], opts: { answer: false }, code: 0, err: [] }],
+      ["a discard", { args: ["--discard"], opts: { answer: true }, code: 0, err: [] }],
+      ["a discard that fails", { args: ["--discard"], opts: { answer: true }, arrange: (r) => void (r.io.remove = fails("EBUSY")), code: 1 }],
+      ["the copy gone once its own lock is held", {
+        opts: { terminal: true },
+        arrange: (r, c) => {
+          writeFileSync(itsLock(c), String(liveSession()));
+          void until(r, () => r.out.length === 1).then(async () => {
+            await removeTree(c.folder);
+            unlinkSync(itsLock(c));
+          });
+        },
+        code: 1,
+        err: ["No copy named lp1 is waiting; tachi review lists them."],
+      }],
+      ["its own lock that cannot be taken", { opts: { terminal: true }, arrange: (_, c) => void mkdirSync(`${itsLock(c)}.${process.pid}`), error: /^E/ }],
+      ["the review failing", { opts: { terminal: true }, arrange: (r) => void (r.io.open = fails("the screen broke")), error: /^the screen broke$/ }],
+      ["the question failing", { args: ["--discard"], opts: { answer: true }, arrange: (r) => void (r.io.ask = fails("no input")), error: /^no input$/ }],
+      ["what follows an apply failing", {
+        opts: { terminal: true },
+        arrange: (r) => {
+          r.io.open = left([{ path: "a.txt", result: "applied" }]);
+          r.io.applied = fails("the index broke");
+        },
+        error: /^the index broke$/,
+      }],
+    ] as [string, Way][])("lets the loop go after %s", async (_what, way) => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { pid: way.pid?.() }));
+      const r = io(w.data, way.opts);
+      await way.arrange?.(r, loop);
+      const done = reviewCommand(["lp1", ...(way.args ?? [])], r.io);
+      if (way.error) await expect(done.catch((err: Error) => Promise.reject(err.message))).rejects.toMatch(way.error);
+      else expect(await done).toBe(way.code);
+      if (way.err) expect(r.err).toEqual(way.err);
+      await letGo(w, loop);
+    });
+  });
+
+  describe("that a writer's kept copy merges into", () => {
+    const REFUSED = (name: string, pid: number) => `${name} merges into the copy of a loop that is in use by process ${pid} (a running loop); try again when it has ended.`;
+
+    it("keeps the writer's copy from being merged or discarded while another process holds the loop's lock, a nested one's too", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const t1 = await writer(w, loop, "t1", { "a.txt": "t1's a\n" });
+      await writer(w, loop, "t2", { "a.txt": "t2's a\n" }, t1);
+      const holder = await holding(w, loop, "a running loop");
+      const before = tree(w.data);
+      for (const name of ["talk/t1", "talk/t2"])
+        for (const more of [[], ["--discard"]])
+          for (const terminal of [true, false]) {
+            const d = dockerWith({ b1: false });
+            const r = io(w.data, { ...(terminal ? { answer: true } : {}), run: d.run });
+            expect(await reviewCommand([name, ...more], r.io)).toBe(1);
+            expect(r.err).toEqual([REFUSED(name, holder.pid)]);
+            nothingDone(r);
+            expect(d.calls).toEqual([]);
+          }
+      expect(tree(w.data)).toEqual(before);
+      await holder.end();
+      const none = io(w.data);
+      expect(await reviewCommand(["talk/t1"], none.io)).toBe(1);
+      expect(none.err).toEqual([NO_TERMINAL("talk/t1")]);
+      await letGo(w, loop);
+      const r = io(w.data, { answer: true });
+      expect(await reviewCommand(["talk/t1"], r.io)).toBe(0);
+      expect(r.err).toEqual([]);
+      expect(text(path.join(loop.folder, "work", "a.txt"))).toBe("t1's a\n");
+      expect(text(path.join(loop.root, "a.txt"))).toBe("made-up a\n");
+      await letGo(w, loop);
+    });
+
+    // Its manifest goes first when a copy is removed (snapshot.ts, removeCopy), and with it the project's name.
+    it("counts as the loop's while it is half removed", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      await writer(w, loop, "t1", { "a.txt": "t1's a\n" });
+      unlinkSync(path.join(loop.folder, "manifest.json"));
+      const holder = await holding(w, loop, "a running loop");
+      const r = io(w.data, { answer: true });
+      expect(await reviewCommand(["talk/t1"], r.io)).toBe(1);
+      expect(r.err).toEqual([REFUSED("talk/t1", holder.pid)]);
+    });
+
+    it("has its loop held from before the family's locks to the command's end", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const t1 = await writer(w, loop, "t1", { "a.txt": "t1's a\n" });
+      const lock = `${t1.folder}.lock`;
+      writeFileSync(lock, String(liveSession()));
+      const r = io(w.data, { answer: true });
+      const seen: unknown[] = [];
+      const look = async (at: string) => void seen.push([at, readHolder(place(w, loop)), await tried(w, loop)]);
+      const ask = r.io.ask!;
+      r.io.ask = async (q) => (await look("ask"), ask(q));
+      r.io.remove = async (folder) => (await look("remove"), removeWriter(folder));
+      const waiting = until(r, () => r.out.length === 1);
+      const done = reviewCommand(["talk/t1"], r.io);
+      await waiting;
+      await look("waiting");
+      unlinkSync(lock);
+      expect(await done).toBe(0);
+      const review = { pid: process.pid, what: "a review" };
+      expect(seen).toEqual([["waiting", review, "busy"], ["ask", review, "busy"], ["remove", review, "busy"]]);
+      await letGo(w, loop);
+    });
+
+    type Way = { args?: string[]; opts?: Parameters<typeof io>[1]; arrange?: (r: Said, t1: string, c: Copy) => void; code?: number; err?: string[]; error?: string };
+    const kept = KEPT("talk/t1");
+    it.each([
+      ["a question answered no", { opts: { answer: false }, code: 0, err: [] }],
+      ["a discard", { args: ["--discard"], opts: { answer: true }, code: 0, err: [] }],
+      ["a box over the folder", { opts: { answer: true, run: async () => ok("b1\n") }, code: 1, err: [BUSY("talk/t1")] }],
+      ["git's settings unread", { opts: { answer: true, gitFails: true }, code: 1, err: ["The review did not open: git's settings could not be read (git was ended by SIGKILL), so the hooks folders they name could not be protected.", kept] }],
+      ["a conflict", { opts: { answer: true }, arrange: (_, _t1, c) => writeFileSync(path.join(c.folder, "work", "a.txt"), "the loop's own\n"), code: 1 }],
+      ["the copy gone once the family's locks are held", {
+        opts: { answer: true },
+        arrange: (r, t1) => {
+          writeFileSync(`${t1}.lock`, String(liveSession()));
+          void until(r, () => r.out.length === 1).then(async () => {
+            await removeTree(t1);
+            unlinkSync(`${t1}.lock`);
+          });
+        },
+        code: 1,
+        err: ["No copy named talk/t1 is waiting; tachi review lists them."],
+      }],
+      ["the screen failing", { opts: { answer: true }, arrange: (r) => void (r.io.open = async () => Promise.reject(new Error("the screen broke"))), error: "the screen broke" }],
+    ] as [string, Way][])("has its loop let go after %s", async (_what, way) => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const t1 = await writer(w, loop, "t1", { "a.txt": "t1's a\n" });
+      const r = io(w.data, way.opts);
+      way.arrange?.(r, t1.folder, loop);
+      const done = reviewCommand(["talk/t1", ...(way.args ?? [])], r.io);
+      if (way.error) await expect(done).rejects.toThrow(way.error);
+      else expect(await done).toBe(way.code);
+      if (way.err) expect(r.err).toEqual(way.err);
+      await letGo(w, loop);
+    });
+  });
+
+  it("is not one without a loop record: nothing of a loop's is made for it, whatever is asked of it", async () => {
+    const w = world();
+    const c = w.copy("s1", { "a.txt": "made-up a\n" });
+    await writer(w, c, "t1", { "a.txt": "t1's a\n" });
+    for (const opts of [{}, { answer: true }]) for (const args of [[], ["s1"], ["talk/t1"], ["s1", "--discard"]]) await reviewCommand(args, io(w.data, opts).io);
+    expect(existsSync(c.folder)).toBe(false);
+    expect(existsSync(path.join(w.data, "loops"))).toBe(false);
   });
 });
