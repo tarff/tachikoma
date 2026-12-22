@@ -722,6 +722,8 @@ export async function sandboxStart(
     waits?: { setup: number; check: number };
     // Whether memory is on at the launch, which names memory_search in the subagents' line (8d plan, steps 23, 27).
     memory?: boolean;
+    // The box's own name, for a loop's copy (executor.ts, BoxOptions).
+    name?: string;
     // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
     data?: string;
   },
@@ -773,7 +775,7 @@ export async function sandboxStart(
     // under way there finishes first, and one that starts afterwards sees the box's label (boxOver). W78 is said, as a
     // note, while another process holds it.
     const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(io.note && { say: io.note }) };
-    const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels };
+    const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels, ...(opts.name !== undefined && { name: opts.name }) };
     box = await inMergeLock(folder, () => DockerExecutor.start(spec, run), lock);
   } catch (err) {
     return net ? dropSites(errorText(err), net) : refuse(errorText(err));

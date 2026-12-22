@@ -36,6 +36,9 @@ export interface BoxOptions {
   // A writer's box (release 12b plan, step 26; A9): the writer's id, as its label; its stop removes that box alone,
   // never the launch's proxy, its folder or the lead's network.
   writer?: string;
+  // The container's own name, for the box of a loop's copy: Docker gives a name to one container at a time, also while it
+  // is still making it, so no two boxes run over that copy (release 13a plan, R4). Docker makes one up when none is given.
+  name?: string;
   // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
   // other (release 12b plan, step 28; writerBox.ts makes and removes it).
   ownNetwork?: string;
@@ -345,7 +348,7 @@ export class DockerExecutor implements Executor {
       : [];
     const network = sites ? [sites.network, "--dns", sites.address] : [opts.network === "on" ? (opts.ownNetwork ?? "bridge") : "none"];
     const got = await run([
-      "run", "-d", "--pull", "never", "--init", "--user", opts.user, "-e", `HOME=${BOX_HOME}`,
+      "run", "-d", "--pull", "never", "--init", ...(opts.name === undefined ? [] : ["--name", opts.name]), "--user", opts.user, "-e", `HOME=${BOX_HOME}`,
       ...proxyEnv, ...(sites ? ["-e", "NODE_USE_ENV_PROXY=1"] : []),
       ...Object.entries(opts.env ?? {}).flatMap(([name, value]) => ["-e", `${name}=${value}`]), "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges", "--network", ...network,

@@ -1300,3 +1300,35 @@ const box = await DockerExecutor.start({ ...${JSON.stringify(opts)}, session: "t
     }
   });
 });
+
+// Release 13a plan, step 16 (R4, A12): the box of a loop's copy is started under a fixed name, which Docker gives to one
+// container at a time.
+describe("a named box:", () => {
+  const started = async (more: Partial<BoxOptions>) => {
+    const fake = fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : ok()));
+    await (await DockerExecutor.start({ ...OPTS, ...more }, fake.run)).stop();
+    return fake.calls;
+  };
+
+  it("a start given a name puts --name and it in the command, and changes nothing else in it", async () => {
+    const plain = await started({});
+    const named = await started({ name: "tachikoma-loop-l1" });
+    const run = named[0]!;
+    const at = run.indexOf("--name");
+    expect(run.slice(at, at + 2)).toEqual(["--name", "tachikoma-loop-l1"]);
+    expect([[...run.slice(0, at), ...run.slice(at + 2)], ...named.slice(1)]).toEqual(plain);
+  });
+
+  it("a start given none has no --name", async () => {
+    const [run] = await started({});
+    expect(run!.some((a) => a.startsWith("--name"))).toBe(false);
+  });
+
+  it("a start refused because the name is taken gives Docker's words, and nothing is left for the exit's removal", async () => {
+    const words = 'docker: Error response from daemon: Conflict. The container name "/tachikoma-loop-l1" is already in use.';
+    const fake = fakeDocker(() => ({ code: 125, out: "", err: `${words}\n` }));
+    const before = [...atExit.boxes];
+    await expect(DockerExecutor.start({ ...OPTS, name: "tachikoma-loop-l1" }, fake.run)).rejects.toThrow(`The sandbox could not start: ${words}`);
+    expect([fake.calls.length, [...atExit.boxes]]).toEqual([1, before]);
+  });
+});

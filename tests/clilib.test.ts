@@ -4096,3 +4096,30 @@ describe("Claude Code box: what the launch hands on", () => {
     await expect(got.stop()).resolves.toBe(true);
   });
 });
+
+// Release 13a plan, step 16: the launch hands a loop's box its name (executor.test.ts has what Docker is given).
+describe("a named box: the launch's start", () => {
+  const start = async (more: { name?: string }) => {
+    const root = tempDir("tachi-named-box-");
+    const calls: string[][] = [];
+    const info = JSON.stringify({ NCPU: 24, MemTotal: 33518923776, SecurityOptions: [], MemoryLimit: true, CpuCfsQuota: true, PidsLimit: true });
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      const node = args[1] === "-w" && args.at(-1)!.startsWith("node -e");
+      return { code: 0, out: args[0] === "info" ? info : args[0] === "run" ? "b0x\n" : node ? "v24.22.2 function" : "", err: "" };
+    };
+    const ready: Ready = { tag: "tachikoma-sandbox:0123456789ab", git: undefined, mounts: [], env: {}, gitOutside: false };
+    const opts = { network: "off" as const, limits: undefined, session: "s1", data: tempDir("tachi-named-box-data-"), ...more };
+    const lines: string[] = [];
+    const got = await sandboxStart(root, ready, opts, { err: (l) => lines.push(l), run });
+    if ("exit" in got) throw new Error(lines.join("\n"));
+    await got.box.stop();
+    return calls.find((c) => c[0] === "run")!;
+  };
+
+  it("passes the name on, and none when none is given", async () => {
+    const named = await start({ name: "tachikoma-loop-l1" });
+    expect(named[named.indexOf("--name") + 1]).toBe("tachikoma-loop-l1");
+    expect((await start({})).includes("--name")).toBe(false);
+  });
+});
