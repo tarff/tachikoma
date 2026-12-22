@@ -101,10 +101,10 @@ const errorIn = (text: string | undefined, line: (error: string) => string) => {
   expect(text).toBe(line(error));
   return error;
 };
-// How often stderr has this sentence, or, for a line that holds an error, the words before the error.
-const said = (r: Run, line: string | ((error: string) => string)) =>
-  r.stderr().split(typeof line === "string" ? line : line("|").split("|")[0]!).length - 1;
+// How often stderr has this line, which holds an error, by the words before the error.
+const said = (r: Run, line: (error: string) => string) => r.stderr().split(line("|").split("|")[0]!).length - 1;
 const requestsRanOut = (n: number) => limitLine("requests", { requests: { used: n, max: n } } as BudgetSnapshot, "working", true);
+const TOTALS = ["Time: ", "Requests: ", "Cost: "].map((start) => expect.stringMatching(`^${start}`) as string); // said after a limit
 const checksRun = (h: Harness) => (existsSync(path.join(h.top, "check-runs")) ? readFileSync(path.join(h.top, "check-runs"), "utf8").length : 0);
 // The model reads a file, so its turn goes on to another request.
 const READS: Reply = { tools: [{ name: "read_file", args: { path: "notes.txt" } }] };
@@ -507,7 +507,7 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi(["--lead", "openrouter:lead", "--no-memory", "--sandbox", "off", "-p", "fix it", "--until", hostCheck(h, 0), "--max-cost", "1"]);
     expect([await r.closed, r.stdout()]).toEqual([3, ""]);
     const { id, state } = left(h);
-    expect([said(r, FREE_REQUEST), lines(r.stderr()).at(-1)]).toEqual([1, notFinished(id)]);
+    expect(lines(r.stderr())).toEqual([FREE_REQUEST, notFinished(id)]);
     expect([h.sent.length, checksRun(h), state.ended]).toEqual([1, 0, "free"]);
   });
 
@@ -526,7 +526,10 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi(args, { env: { TACHI_TEST_STANDIN_DOCKER: "held-kill", TACHI_TEST_STANDIN_RELEASE: release } });
     await h.until(() => expect(running()).toBe(true));
     await h.until(() => expect(r.child.exitCode, "the exit code of a launch still running").not.toBeNull());
-    expect([await r.closed, said(r, FREE_REQUEST), left(h).state.ended, h.sent.length]).toEqual([3, 1, "free", 2]);
+    const code = await r.closed;
+    const { id, state } = left(h);
+    expect([code, state.ended, h.sent.length]).toEqual([3, "free", 2]);
+    expect(lines(r.stderr()).slice(3)).toEqual([`Changes kept for review: tachi review ${id}`, FREE_REQUEST, notFinished(id)]); // after the launch's three
     expect(h.calls()).toContainEqual(["released"]); // the command's kill ran
   });
 
@@ -573,15 +576,15 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi([...OFF, "--until", hostCheck(h, 1), "--max-rounds", "3", "--max-requests", "1"]);
     expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
     const { id, state } = left(h);
-    expect(lines(r.stderr()).slice(0, 2)).toEqual([failed(1, 3, 1), requestsRanOut(1)]);
-    expect([said(r, requestsRanOut(1)), lines(r.stderr()).at(-1)]).toEqual([1, notFinished(id, "requests")]);
+    expect(lines(r.stderr())).toEqual([failed(1, 3, 1), requestsRanOut(1), ...TOTALS, notFinished(id, "requests")]);
     const rows = lines(readFileSync(recordFile(recordFolder(loops(h), id)), "utf8")).map((line) => JSON.parse(line) as { row: string; n?: number });
     expect(rows.filter((row) => row.row === "round").map((row) => row.n)).toEqual([1]);
     expect([h.sent.length, checksRun(h), state.ended]).toEqual([1, 1, "requests"]);
   });
 
   // Of two subagents, one has the last request, which fails, and the other is refused, so the limit is announced; the model's
-  // report ends the turn with no request of its own to refuse, and the round's result is the failed request.
+  // report ends the turn with no request of its own to refuse, and the round's result is the failed request. It depends on
+  // both subagents' turns beginning before either request is sent: a turn begun later is refused with nothing announced.
   it("until: a limit already announced wins over a failed request", async () => {
     const helper = (task: string) => ({ name: "delegate", args: { description: task, task } });
     const h = await harness((n) =>
@@ -592,7 +595,7 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: { message?: string } });
     expect(events.filter((e) => e.event === "error" && e.data.message?.includes("the stand-in refused"))).toHaveLength(1);
     expect(events.at(-1)).toEqual({ event: "loop", data: { ended: "limit", resume: id } });
-    expect([said(r, requestsRanOut(2)), lines(r.stderr()).at(-1)]).toEqual([1, notFinished(id, "requests")]);
+    expect(lines(r.stderr())).toEqual([requestsRanOut(2), stuckLine("no way in"), ...TOTALS, notFinished(id, "requests")]);
     expect([h.sent.length, checksRun(h), state.ended]).toEqual([2, 0, "requests"]);
   });
 
@@ -605,7 +608,7 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     settings(h, { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] } });
     const check = hostCheck(h, 3, 0);
     const r = h.tachi([...OFF, "--until", check, "--max-rounds", "2"]);
-    expect(await r.closed).toBe(0);
+    expect([await r.closed, lines(r.stderr())]).toEqual([0, [failed(1, 2, 3), checkLine(2, 2, "passed")]]);
     expect(lines(readFileSync(prompts, "utf8")).map((line) => JSON.parse(line) as string)).toEqual(["fix it"]);
     expect(h.sent).toHaveLength(2);
     expect(lastText(h.sent[1]!).replaceAll("\r\n", "\n")).toContain(checkFailedPrompt(visible(check), { code: 3 }, "check 1 has run\n"));
