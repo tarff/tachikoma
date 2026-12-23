@@ -1643,7 +1643,8 @@ describe("a timer loop's rounds", () => {
     const state = () => readLoop(folder) as LoopState;
     const uncountedRows = () => state().uncounted.map((round) => rows(roundFolder(LOOPS, id, round)));
     const minutes = () => (time - LAUNCHED) / MIN; // on the clock, since the launch
-    return { id, folder, said, events, told, trail, handed, begun, chosen, stop, ledger, owner, run, state, uncountedRows, minutes };
+    const pass = (ms: number) => void (time += ms); // the clock goes on
+    return { id, folder, said, events, told, trail, handed, begun, chosen, stop, ledger, owner, run, state, uncountedRows, minutes, pass };
   }
 
   const failsOn = (kind: Row["row"], error = "disk full"): RecordHooks => ({
@@ -1725,6 +1726,8 @@ describe("a timer loop's rounds", () => {
     ["its own stop, with a request sent", { rows: ran("stopped") }, "stopped", ["Round 1 of 3: stopped."], "stopped"],
     ["no ending, with a request settled", { rows: [BEGAN, ...requests(7)] }, "noResult", [NO_RESULT], "no result"],
     ["nothing written at all", {}, "noResult", [NO_RESULT], "no result"],
+    ["no ending, and an error of its process after it began", { rows: [BEGAN, ...requests(7)], error: new Error("late") }, "noResult",
+      [NO_RESULT], "no result"],
     ["its loop's process taken as gone", { rows: ran("loopGone") }, "noResult", [NO_RESULT], "no result"],
     ["a row it could not write", { rows: ran("notWritten") }, "notWritten", [], undefined],
     ["a failure message and no ending", { rows: [BEGAN, ...requests(7)], message: "disk full" }, "notWritten", [], undefined],
@@ -1799,6 +1802,31 @@ describe("a timer loop's rounds", () => {
     const t = timer({ limits: { rounds: 2 }, counts: "wall" }, good, good);
     await t.run();
     expect(t.state().totals.map((row) => row.time / MIN)).toEqual([5, 35]);
+  });
+
+  it("timer: that time is read once the round's lock is held, so the wait for it is in it", async () => {
+    const act = (folder: string) => {
+      const lock = makeAndTake(roundLockFolder(LOOPS, t.id, path.basename(folder)));
+      if (lock === "busy") throw new Error("the lock is held");
+      locks.push(lock);
+      setImmediate(() => { // by then the lock is waited for
+        t.pass(3 * MIN);
+        lock.release();
+      });
+    };
+    const t = timer({ limits: { rounds: 1 }, counts: "wall" }, { ...good, act });
+    expect(await t.run()).toEqual({ how: "finished", failed: false });
+    expect(t.state().totals.map((row) => row.time / MIN)).toEqual([8]);
+  });
+
+  it("timer: a loop resumed with a raised rounds limit names that one", async () => {
+    const before = timer({ limits: { rounds: 1 } }, good);
+    await before.run();
+    addRow(before.folder, { row: "running again", limits: { ...NONE, rounds: 2 }, time: 5 * MIN });
+    const t = timer({ on: before.id }, good);
+    expect(await t.run()).toEqual({ how: "finished", failed: false });
+    expect(t.said).toEqual(["Round 2 of 2: finished.", "The loop finished: 2 of 2 rounds."]);
+    expect(t.events).toEqual([{ round: 2, of: 2, ended: "finished" }]);
   });
 
   it("timer: started with a round left behind, counts it before the first hand-over, and runs its number again", async () => {
@@ -1931,6 +1959,33 @@ describe("a timer loop's rounds", () => {
       stopping = t.stop;
       expect(await t.run()).toEqual({ how: "stopped", failed: false });
       expect([t.said, t.told.at(-1)]).toEqual([[recordNotWritten("disk full")], "stopped"]);
+    });
+
+    it("timer: in a round that says its record could not be written: nothing more said of it, and stopped", async () => {
+      const t = timer({}, { ...inARound(BEGAN, ...requests(7)), message: "disk full" });
+      stopping = t.stop;
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect([t.said, t.events]).toEqual([[], []]);
+      expect(t.state().totals.map((row) => row.how)).toEqual(["notWritten"]);
+    });
+
+    it.each(["round", "loop"])("timer: in a round, the %s's record then damaged: it is kept, W79 said, and stopped", async (whose) => {
+      let damaged = "";
+      const act = (folder: string) =>
+        void setImmediate(() => {
+          t.stop.abort();
+          damaged = whose === "round" ? folder : t.folder;
+          damage(damaged);
+        });
+      const t = timer({ owned: true }, { rows: GOOD, held: [], act });
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      const line79 = recordNotRead(t.id, `${recordFile(damaged)}, line 1: not a row of this record`);
+      expect(t.trail.slice(-3)).toEqual(["keep", `say ${line79}`, "told stopped"]);
+      const after = tree(t.folder);
+      expect(after).toContainEqual([recordFile(damaged), "damaged\n"]);
+      expect(t.owner!.finish()).toBe("unfinished");
+      expect(tree(t.folder)).toEqual(after);
+      expect([t.said, t.events]).toEqual([[line79], []]);
     });
 
     it("timer: in the wait: the owner is told at once, and no round follows", async () => {
