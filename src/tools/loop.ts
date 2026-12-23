@@ -34,7 +34,7 @@ export const nextWaitTool = (shortest: number, longest: number, store: (choice: 
         return waitRefused(shortest, longest, value);
       }
       if (wait < shortest || wait > longest) return waitRefused(shortest, longest, value);
-      store({ wait, note: note === undefined ? null : truncate(note) });
+      store({ wait, note: note?.trim() ? truncate(note) : null });
       return waitSet(wait);
     },
   );

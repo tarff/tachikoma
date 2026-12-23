@@ -99,6 +99,18 @@ describe("next_wait", () => {
     expect(kept.choice).toEqual({ wait: 45 * MIN, note: "first" });
   });
 
+  it.each(["", "   ", "\n", " \r\n\t"])("stores a blank note, %j, as none", async (note) => {
+    const { kept, tool } = made();
+    await tool.run({ wait: "45m", note }, await tempContext());
+    expect(kept.choice).toEqual({ wait: 45 * MIN, note: null });
+  });
+
+  it("keeps the spaces around a real note", async () => {
+    const { kept, tool } = made();
+    await tool.run({ wait: "45m", note: "  issue 12 is open\n" }, await tempContext());
+    expect(kept.choice!.note).toBe("  issue 12 is open\n");
+  });
+
   it("cuts a long note as any text given to the model is cut", async () => {
     const { kept, tool } = made();
     await tool.run({ wait: "45m", note: "n".repeat(MAX_TOOL_OUTPUT + 7) }, await tempContext());
