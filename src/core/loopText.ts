@@ -127,7 +127,8 @@ export const recordNotRead = (name: string, error: string) =>
 
 // W26: the data of --json's "loop" events, for jsonLine (src/clilib.ts), which leaves out what is undefined.
 export type RoundEnded = "finished" | "failed" | "stuck" | "limit" | "stopped" | "no request" | "no result";
-export type LoopEnded = "passed" | "finished" | "rounds" | "limit" | "stuck" | "failed" | "stopped" | "not saved" | "no result" | "record";
+export type LoopEnded =
+  | "passed" | "finished" | "rounds" | "limit" | "stuck" | "failed" | "stopped" | "not saved" | "no request" | "no result" | "record";
 export const checkEvent = (round: number, of: number | undefined, check: CheckResult) =>
   check === "passed" ? { round, of, check } : { round, of, check: "failed", ...check };
 export const roundEvent = (round: number, of: number | undefined, ended: RoundEnded) => ({ round, of, ended });

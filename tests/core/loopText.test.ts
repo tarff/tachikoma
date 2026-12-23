@@ -187,7 +187,7 @@ describe("loopText: the JSON events (W26)", () => {
     expect(jsonLine("loop", T.roundEvent(2, undefined, ended))).toBe(`{"event":"loop","data":{"round":2,"ended":"${ended}"}}`);
   });
 
-  it.each(["passed", "finished", "rounds", "limit", "stuck", "failed", "stopped", "not saved", "no result", "record"] as const)(
+  it.each(["passed", "finished", "rounds", "limit", "stuck", "failed", "stopped", "not saved", "no request", "no result", "record"] as const)(
     "writes a loop that ended %s",
     (ended) => {
       expect(jsonLine("loop", T.endEvent(ended, "ab12"))).toBe(`{"event":"loop","data":{"ended":"${ended}","resume":"ab12"}}`);

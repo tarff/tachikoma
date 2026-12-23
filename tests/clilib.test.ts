@@ -16,7 +16,7 @@ import { type BlockedFor, Ledger } from "../src/core/loopLedger.js";
 import type { LoopEnd } from "../src/core/loopOwner.js";
 import { recordFile } from "../src/core/loopRecord.js";
 import {
-  conversationNotSaved, FREE_REQUEST, type Holder, notFinished, recordNotWritten, STILL_FAILS, stuckLine,
+  conversationNotSaved, FREE_REQUEST, type Holder, noRequest, notFinished, recordNotRead, recordNotWritten, STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
@@ -60,6 +60,7 @@ import {
   loopLines,
   loopRefusal,
   loopResult,
+  type LoopResult,
   loopStop,
   mcpLines,
   networkNoted,
@@ -1056,6 +1057,122 @@ describe("a loop's end", () => {
       }
     }
     expect(n).toBe(13 * 2 * 4 * 3 * 3);
+  });
+});
+
+// Release 13a plan, part 2a, piece 7 (its C6's table): the same end, told that the loop is a timer.
+describe("a timer loop's end", () => {
+  const ID = "loop-1";
+  const W20 = notFinished(ID);
+  const W21 = recordNotWritten("disk full");
+  type Given = {
+    end?: LoopEnd; // what finish() gives, saying W21 with "notWritten" as the real one does
+    failed?: boolean; // a counted round failed or was stuck
+    pressed?: boolean;
+    before?: string[]; // what the loop's rounds said already
+  };
+  // Ends a loop whose rounds came to `candidate`. `did`: what the owner was given, then the lines, then the event, in order.
+  const ending = (candidate: LoopResult, { end = "unfinished", failed = false, pressed = false, before = [] }: Given = {}) => {
+    const did: unknown[] = [];
+    const lines = loopLines((line) => did.push(line));
+    for (const line of before) lines.say(line);
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    const code = loopEnd({
+      candidate, pressed, ledger, limit: undefined, id: ID, lines, timer: { failed },
+      emit: (data) => did.push(data),
+      owner: {
+        ended: (how) => did.push({ told: how }),
+        finish() {
+          if (end === "notWritten") lines.say(W21);
+          return end;
+        },
+      },
+    });
+    return { code, did };
+  };
+
+  it("is 0 when it finished, the owner given no ending, with no W20", () => {
+    expect(ending("finished", { end: "finished" })).toEqual({ code: 0, did: [{ ended: "finished" }] });
+  });
+
+  it("is 1 when it finished with a failed or stuck round among those counted", () => {
+    expect(ending("finished", { end: "finished", failed: true })).toEqual({ code: 1, did: [{ ended: "finished" }] });
+  });
+
+  // Its record read finished already: only its removal failed.
+  it("stays finished when finish() then fails, and does not say W21", () => {
+    expect(ending("finished", { end: "notWritten" })).toEqual({ code: 0, did: [{ ended: "finished" }] });
+    expect(ending("finished", { end: "notWritten", failed: true })).toEqual({ code: 1, did: [{ ended: "finished" }] });
+  });
+
+  it.each([
+    ["time", "--max-time <time>"],
+    ["requests", "--max-requests <n>"],
+    ["cost", "--max-cost <dollars>"],
+  ] as const)("is 3 when a limit cut a round short (%s), W20 naming its flag, whether or not a round failed", (candidate, flag) => {
+    for (const failed of [false, true]) {
+      const line = notFinished(ID, candidate);
+      expect(line).toContain(`such as ${flag})`);
+      expect(ending(candidate, { failed })).toEqual({ code: 3, did: [{ told: candidate }, line, { ended: "limit", resume: ID }] });
+    }
+  });
+
+  it.each(["time", "requests", "cost"] as const)("is finished when finish() finds that the limit ran out between rounds (%s)", (candidate) => {
+    const did = [{ told: candidate }, { ended: "finished" }];
+    expect(ending(candidate, { end: "finished" })).toEqual({ code: 0, did });
+    expect(ending(candidate, { end: "finished", failed: true })).toEqual({ code: 1, did });
+  });
+
+  it("is the record's failure, 1, when the time ran out between rounds and its row could not be written", () => {
+    expect(ending("time", { end: "notWritten" })).toEqual({ code: 1, did: [{ told: "time" }, W21, W20, { ended: "record", resume: ID }] });
+  });
+
+  it.each(["unknown", "free", "local"] as const)("is 3 for a loop no limit's raise helps (%s), W20 naming none", (candidate) => {
+    expect(ending(candidate)).toEqual({ code: 3, did: [{ told: candidate }, W20, { ended: "limit", resume: ID }] });
+  });
+
+  // W24 has the advice already, given once (answers.md item 108).
+  it("is 1 when a round sent no request, with no W20 after W24, whatever finish() or Ctrl-C came to", () => {
+    const line = noRequest(2, ID);
+    const o = { before: [line] };
+    expect(ending("noRequest", o)).toEqual({ code: 1, did: [line, { told: "noRequest" }, { ended: "no request", resume: ID }] });
+    expect(ending("noRequest", { ...o, end: "notWritten" })).toEqual({
+      code: 1, did: [line, { told: "noRequest" }, W21, { ended: "record", resume: ID }],
+    });
+    expect(ending("noRequest", { ...o, pressed: true })).toEqual({
+      code: 130, did: [line, { told: "stopped" }, { ended: "stopped", resume: ID }],
+    });
+  });
+
+  it("is 1 when a round gave no result", () => {
+    expect(ending("noResult")).toEqual({ code: 1, did: [{ told: "noResult" }, W20, { ended: "no result", resume: ID }] });
+  });
+
+  it("is 1 when a record could not be written, W20 only while it is unfinished", () => {
+    const o = { before: [W21] };
+    expect(ending("notWritten", o)).toEqual({ code: 1, did: [W21, { told: "notWritten" }, W20, { ended: "record", resume: ID }] });
+    expect(ending("notWritten", { ...o, end: "notWritten" }).did).toEqual([W21, { told: "notWritten" }, W20, { ended: "record", resume: ID }]);
+    expect(ending("notWritten", { ...o, end: "finished" })).toEqual({ code: 1, did: [W21, { told: "notWritten" }, { ended: "record" }] });
+  });
+
+  // The owner was told to keep the record, so its finish() says nothing and gives "unfinished".
+  it("is 1 when a record could not be read, W79 the only line of the fault", () => {
+    const line = recordNotRead(ID, "disk full");
+    expect(ending("notRead", { before: [line] })).toEqual({
+      code: 1, did: [line, { told: "notRead" }, W20, { ended: "record", resume: ID }],
+    });
+  });
+
+  it("is 130 after Ctrl-C, or a round's own stop, W20 only while it is unfinished", () => {
+    const stopped = { code: 130, did: [{ told: "stopped" }, W20, { ended: "stopped", resume: ID }] };
+    expect(ending("stopped", { pressed: true })).toEqual(stopped);
+    expect(ending("stopped")).toEqual(stopped);
+    expect(ending("time", { pressed: true })).toEqual(stopped);
+    for (const candidate of ["stopped", "time"] as const) {
+      expect(ending(candidate, { pressed: true, end: "finished" })).toEqual({ code: 130, did: [{ told: "stopped" }, { ended: "stopped" }] });
+    }
+    expect(ending("finished", { pressed: true, end: "notWritten" })).toEqual({ code: 130, did: [{ told: "stopped" }, { ended: "stopped" }] });
   });
 });
 

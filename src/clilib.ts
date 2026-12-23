@@ -110,43 +110,54 @@ export function headlessDeclined(summary: string, owner?: string, warnings: stri
 // Stopped wins: an aborted request reports no error, and the shell reads 128 + n as "stopped by signal n".
 // Then a spending limit that stopped the run before it finished, 3 (release 12a plan, step 19; A7).
 // A declined action fails the run, or a script would take a run that did nothing for success.
-// `loop`: how a loop ended (loopResult); only its failed request goes by the rules above.
+// `loop`: how a loop ended (loopResult); only its failed request goes by the rules above. A timer loop that finished fails
+// the run if a round of its own did, `failed`.
 export function headlessExit(run: { aborted: boolean; limited?: boolean; failed: boolean; declined: boolean; loop?: LoopResult }): number {
   const { loop } = run;
   if (run.aborted || loop === "stopped") return 128 + constants.signals.SIGINT;
+  if (loop === "finished") return run.failed ? 1 : 0;
   if (loop !== undefined && loop !== "failed") return LOOP_EXIT[loop];
   if (run.limited) return 3;
   return run.failed || run.declined || loop === "failed" ? 1 : 0;
 }
 
 // How a loop's rounds ended (runUntil, core/untilLoop.ts), and its exit code (release 13a design, section 1): a passed
-// check whatever was declined, any limit, stuck, and what could not be written, saved or read.
-export type LoopResult = "passed" | LoopHow;
-const LOOP_EXIT: Record<Exclude<LoopResult, "stopped" | "failed">, number> = {
+// check whatever was declined, any limit, stuck, and what could not be written, saved or read. "finished" is a timer loop's
+// alone: its rounds are used up, or another limit ran out between two of them.
+export type LoopResult = "passed" | "finished" | LoopHow;
+const LOOP_EXIT: Record<Exclude<LoopResult, "stopped" | "failed" | "finished">, number> = {
   passed: 0,
   rounds: 3, time: 3, requests: 3, cost: 3, unknown: 3, free: 3, local: 3,
   stuck: 4,
   notWritten: 1, notSaved: 1, notRead: 1, noResult: 1, noRequest: 1,
 };
 
+// What the loop's record says is over already, so nothing that fails later undoes it.
+const over = (how: LoopResult) => how === "passed" || how === "finished";
+// The limits W20 names a flag for.
+const RAISABLE = ["rounds", "time", "requests", "cost"] as const;
+
 // How a loop ended, once the shutdown has spent its last (release 13a plan, step 13; its R6), and whether it is left to be
 // carried on (W20). `candidate`: the rounds' own result; `stopped`: Ctrl-C, not the ledger's stop; `blocked`: the
 // ledger's reason; `end`: what the owner's finish() gave, left out before it. A passed check has finished the record, so
-// no later failure undoes it, and a Ctrl-C changes the exit code alone.
+// no later failure undoes it, and a Ctrl-C changes the exit code alone; so has a timer loop that is "finished" already. A
+// `timer` loop's limit makes it finished too when finish() finds that it ran out between rounds (part 2a, C6).
 export function loopResult(o: {
   candidate: LoopResult;
   stopped: boolean;
   blocked: BlockedFor | undefined;
   end?: LoopEnd;
+  timer?: boolean;
 }): { how: LoopResult; unfinished: boolean } {
   const { candidate, blocked, end } = o;
   const how = (): LoopResult => {
     if (o.stopped || candidate === "stopped") return "stopped";
-    if (candidate === "passed") return candidate;
+    if (over(candidate)) return candidate;
     if (blocked === "notWritten" || end === "notWritten") return "notWritten";
-    return blocked === "notSaved" || blocked === "free" ? blocked : candidate;
+    if (blocked === "notSaved" || blocked === "free") return blocked;
+    return o.timer && end === "finished" && RAISABLE.some((kind) => kind === candidate) ? "finished" : candidate;
   };
-  return { how: how(), unfinished: candidate !== "passed" && end !== "finished" && end !== "neverRan" };
+  return { how: how(), unfinished: !over(candidate) && end !== "finished" && end !== "neverRan" };
 }
 
 // What stops a -p loop (release 13a plan, step 17b): one signal for the whole run, which the ledger's own stop aborts too,
@@ -219,41 +230,42 @@ export function loopLines(print: (line: string) => void): LoopLines {
   return lines;
 }
 
-// W26's word for each ending. No until-done loop ends for want of a request, whose word is still to be chosen (item 18).
-const ENDED: Record<LoopResult, LoopEnded | undefined> = {
-  passed: "passed",
+// W26's word for each ending.
+const ENDED: Record<LoopResult, LoopEnded> = {
+  passed: "passed", finished: "finished",
   rounds: "rounds",
   time: "limit", requests: "limit", cost: "limit", unknown: "limit", free: "limit", local: "limit",
   stuck: "stuck", failed: "failed", stopped: "stopped",
   notSaved: "not saved", notWritten: "record", notRead: "record", noResult: "no result",
-  noRequest: undefined,
+  noRequest: "no request",
 };
 
 // The end of a -p loop, the last thing its launch does (release 13a plan, step 17b; its R6): finishes the owner, says what
 // is left to say with W20 after it, gives the last W26 event, and gives back the exit code, for the caller to set, as
 // finish() sets one of its own. Nothing is waited for, and nothing here throws.
 export function loopEnd(o: {
-  candidate: LoopResult; // the rounds' own (runUntil)
-  pressed: boolean; // the stop's: Ctrl-C, never the ledger's stop
+  candidate: LoopResult; // the rounds' own (runUntil, or a timer loop's)
+  pressed: boolean; // the stop's: Ctrl-C or a signal that ends the process, never the ledger's stop
   ledger: Pick<Ledger, "blocked" | "mayStart">;
   limit: Reason | undefined; // the limit announced, if one was
   owner: Pick<LoopOwner, "ended" | "finish">;
   id: string; // the loop's
   lines: LoopLines; // the owner's `say` goes through it too
+  timer?: { failed: boolean }; // for a timer loop: whether any round counted failed or was stuck, earlier launches' too
   emit: (data: ReturnType<typeof endEvent>) => void;
 }): number {
-  const { limit, ledger, owner, lines } = o;
+  const { limit, ledger, owner, lines, timer } = o;
   const { blocked } = ledger;
   // An announced limit goes before a failed request, as in headlessExit; money set aside is the cost limit's (item 28).
   const candidate = o.candidate === "failed" && limit !== undefined ? (limit === "aside" ? "cost" : limit) : o.candidate;
-  const known = { candidate, stopped: o.pressed, blocked };
+  const known = { candidate, stopped: o.pressed, blocked, timer: timer !== undefined };
   const before = loopResult(known).how;
-  // finish() says W21 itself. It is not true after a passed check (item 40), and once the ledger is blocked for the record
-  // its own W21, said below, has the first error.
-  lines.hushed = candidate === "passed" || blocked === "notWritten";
+  // finish() says W21 itself. It is not true after a passed check, or of a finished loop (item 40), and once the ledger is
+  // blocked for the record its own W21, said below, has the first error.
+  lines.hushed = over(candidate) || blocked === "notWritten";
   let end: LoopEnd;
   try {
-    if (before !== "passed") owner.ended(before);
+    if (before !== "passed" && before !== "finished") owner.ended(before);
   } catch {
     // the ending is still written, as far as the owner knows it
   }
@@ -263,7 +275,7 @@ export function loopEnd(o: {
     end = "notWritten";
     lines.say(recordNotWritten(errorText(err)));
   }
-  lines.hushed = candidate === "passed";
+  lines.hushed = over(candidate);
   const { how, unfinished } = loopResult({ ...known, end });
   // A record that failed is said whatever decided the result, Ctrl-C too, as a row is missing from it.
   if (how === blocked || blocked === "notWritten") {
@@ -273,14 +285,15 @@ export function loopEnd(o: {
       lines.say(errorText(err));
     }
   }
-  if (unfinished) lines.say(notFinished(o.id, (["rounds", "time", "requests", "cost"] as const).find((kind) => kind === how)));
-  const ended = ENDED[how];
+  // The line of a round that sent no request (W24) has W20's advice already, which is given once (item 108).
+  if (unfinished && candidate !== "noRequest") lines.say(notFinished(o.id, RAISABLE.find((kind) => kind === how)));
   try {
-    if (ended !== undefined) o.emit(endEvent(ended, unfinished ? o.id : undefined));
+    o.emit(endEvent(ENDED[how], unfinished ? o.id : undefined));
   } catch {
     // stdout is gone; the exit code still says it
   }
-  return headlessExit({ aborted: o.pressed, failed: how === "failed", declined: false, loop: how });
+  const failed = how === "failed" || (timer?.failed ?? false);
+  return headlessExit({ aborted: o.pressed, failed, declined: false, loop: how });
 }
 
 // Eight Claude Haiku 5.5 subagents ran at once on the user's account with none refused; eight was the
