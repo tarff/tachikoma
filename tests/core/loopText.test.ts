@@ -141,7 +141,7 @@ describe("loopText: a loop's lines with -p (W17 to W25, W72, W78, W79)", () => {
       "The loop stopped: its conversation could not be saved (ENOSPC). Nothing more is spent.",
     );
     expect(T.recordNotRead("ab12", "line 3 is damaged")).toBe(
-      "Loop ab12 cannot go on: its record could not be read (line 3 is damaged). Nothing was removed.",
+      "Loop ab12 cannot go on: its record could not be read (line 3 is damaged). Its record was kept.",
     );
   });
 

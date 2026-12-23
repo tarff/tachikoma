@@ -123,7 +123,7 @@ export const conversationNotSaved = (error: string) =>
 export const noResult = (n: number) =>
   `Round ${n} ended without a result, so the loop stopped: it may have been killed, or its record could not be written. What it spent is counted.`;
 export const recordNotRead = (name: string, error: string) =>
-  `Loop ${name} cannot go on: its record could not be read (${error}). Nothing was removed.`;
+  `Loop ${name} cannot go on: its record could not be read (${error}). Its record was kept.`;
 
 // W26: the data of --json's "loop" events, for jsonLine (src/clilib.ts), which leaves out what is undefined.
 export type RoundEnded = "finished" | "failed" | "stuck" | "limit" | "stopped" | "no request" | "no result";
