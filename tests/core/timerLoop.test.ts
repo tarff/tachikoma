@@ -1,16 +1,18 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
+import { ownNewLoop } from "../../src/core/loopOwner.js";
 import {
-  addRow, createRecord, type HandedRow, type LoopOptions, readLoop, readRound, recordFile, type RecordHooks, type Row, type StartRow,
+  addRow, createRecord, type HandedRow, type LoopOptions, type LoopState, readLoop, readRound, recordFile, type RecordHooks,
+  type RoundHow, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
-import { closeRound, makeRound } from "../../src/core/timerLoop.js";
+import { type Closed, closeRound, countRound, type Counted, makeRound } from "../../src/core/timerLoop.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { fileTempDir, tempDir } from "../helpers.js";
 
-// Release 13a plan, part 2a, piece 3 (R3 and C3). Every limit, time and charge below is a test fixture, not a product
+// Release 13a plan, part 2a, pieces 3 and 4 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a product
 // setting.
 
 const CHILD = path.resolve("tests/core/loopOwner-child.ts");
@@ -46,14 +48,14 @@ afterEach(async () => {
 const LOOPS = fileTempDir("tachi-timerloop-");
 let made = 0;
 
+const start = (id: string): StartRow => ({
+  row: "start", id, name: null, prompt: "look", repeat: { every: { shortest: 60_000, longest: null }, typed: [] },
+  limits: { rounds: 3, time: null, requests: null, cost: 100 }, options: OPTIONS,
+});
 // The id of a timer loop that is about to start rounds.
 function loop(): string {
   const id = `loop-${++made}`;
-  const start: StartRow = {
-    row: "start", id, name: null, prompt: "look", repeat: { every: { shortest: 60_000, longest: null }, typed: [] },
-    limits: { rounds: 3, time: null, requests: null, cost: 100 }, options: OPTIONS,
-  };
-  createRecord(LOOPS, id, start);
+  createRecord(LOOPS, id, start(id));
   addRow(recordFolder(LOOPS, id), { row: "running", time: 0 });
   return id;
 }
@@ -285,5 +287,277 @@ describe("closing a timer loop's round", () => {
     await expect(close(id, round, undefined, { write })).rejects.toThrow("disk full");
     expect(rows(roundFolder(LOOPS, id, round))).toEqual(["handed"]);
     expect(lockIs(id, round)).toBe("free");
+  });
+});
+
+describe("counting a timer loop's round", () => {
+  type RoundRow = Exclude<Row, StartRow | HandedRow>;
+  const BEGAN: RoundRow = { row: "began", pid: 1, time: 0 };
+  const SENT: RoundRow = { row: "sent", id: "q1", free: false, time: 1 };
+  const ONE: RoundRow[] = [SENT, { row: "settled", id: "q1", charges: [7], time: 4 }]; // one request, settled
+  const ASIDE: RoundRow = { row: "aside", id: "k1", task: "t1", cap: 30, time: 2 };
+  const end = (how: RoundHow, time = 10, reason: string | null = null): RoundRow => ({ row: "round ended", how, reason, time });
+  const NOTHING = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
+
+  // A round whose own record holds these rows, its process gone.
+  function ran(id: string, ...own: RoundRow[]): string {
+    const round = make(id);
+    for (const row of own) addRow(roundFolder(LOOPS, id, round), row);
+    return round;
+  }
+  // Closes a round, for the count to let its lock go.
+  async function ready(id: string, round: string, hooks?: RecordHooks): Promise<Exclude<Closed, "stopped" | { unreadable: string }>> {
+    const got = await close(id, round, undefined, hooks);
+    if (got === "stopped" || (typeof got === "object" && "unreadable" in got)) throw new Error(`not closed: ${JSON.stringify(got)}`);
+    return got;
+  }
+  type Given = Parameters<typeof countRound>[4];
+  const count = async (id: string, round: string, given: Given = { time: "working" }, hooks?: RecordHooks) =>
+    countRound(LOOPS, id, round, await ready(id, round), given, hooks);
+  // The same for a round that is counted: its totals row, the model's reason, and the loop's record as read back.
+  async function counted(id: string, round: string, given?: Given, hooks?: RecordHooks) {
+    const got: Counted = await count(id, round, given, hooks);
+    if (!("counted" in got)) throw new Error(`not counted: ${JSON.stringify(got)}`);
+    return got;
+  }
+  const state = (id: string) => readLoop(recordFolder(LOOPS, id)) as LoopState;
+  // Every totals row in the loop's record, one written twice too.
+  const totals = (id: string) =>
+    text(recordFolder(LOOPS, id)).trimEnd().split("\n").map((one) => JSON.parse(one) as Row)
+      .filter((row): row is TotalsRow => row.row === "totals");
+  const there = (id: string, round: string) => existsSync(roundFolder(LOOPS, id, round));
+  // Cuts what runs right after this row is on disk, as a kill there would (C8).
+  const cutAfter = (kind: Row["row"]): RecordHooks => ({
+    written: (row) => {
+      if (row.row === kind) throw new Error("cut");
+    },
+  });
+  const failing: RecordHooks = {
+    write: () => {
+      throw new Error("disk full");
+    },
+  };
+
+  it("counts what it spent once, gives its wait, note and the loop's record, and removes it", async () => {
+    const id = loop();
+    const round = ran(id, BEGAN, ...ONE, { row: "wait", wait: 90_000, note: "look again", time: 5 }, end("finished"));
+    const got = await counted(id, round);
+    const row: TotalsRow = {
+      row: "totals", id: round, used: { ...NOTHING, requests: 1, units: 7, time: 10 }, how: "finished",
+      wait: 90_000, note: "look again", time: 15,
+    };
+    expect(got).toEqual({ counted: row, reason: null, loop: state(id) });
+    expect(totals(id)).toEqual([row]);
+    expect(got.loop).toMatchObject({ uncounted: [], roundsUsed: 1, used: { requests: 1, units: 7, time: 15 } }); // named at 5
+    expect(there(id, round)).toBe(false);
+    expect(lockIs(id, round)).toBe("free"); // its folder stays
+  });
+
+  it("gives the model's reason when it was stuck, read before the round is removed", async () => {
+    const id = loop();
+    const got = await counted(id, ran(id, BEGAN, ...ONE, end("stuck", 10, "no access")));
+    expect(got).toMatchObject({ counted: { how: "stuck" }, reason: "no access" });
+  });
+
+  it("cut after closed, before totals: counts the round once when called again", async () => {
+    const id = loop();
+    const round = ran(id, BEGAN, ...ONE, end("finished"));
+    await expect(ready(id, round, cutAfter("closed"))).rejects.toThrow("cut");
+    expect(rows(roundFolder(LOOPS, id, round))).toEqual(["handed", "began", "sent", "settled", "round ended", "closed"]);
+    expect(totals(id)).toEqual([]);
+    expect(await counted(id, round)).toMatchObject({ loop: { used: { requests: 1, units: 7, time: 15 } } });
+    expect(totals(id)).toHaveLength(1);
+    expect(there(id, round)).toBe(false);
+  });
+
+  it("cut after totals, before removal: adds nothing when called again, and removes the round", async () => {
+    const id = loop();
+    const round = ran(id, BEGAN, ...ONE, end("finished"));
+    await expect(count(id, round, undefined, cutAfter("totals"))).rejects.toThrow("cut");
+    expect(there(id, round)).toBe(true);
+    expect(lockIs(id, round)).toBe("free");
+    const before = text(recordFolder(LOOPS, id));
+    expect(await counted(id, round)).toMatchObject({ counted: { how: "finished" }, loop: { used: { requests: 1, time: 15 } } });
+    expect(text(recordFolder(LOOPS, id))).toBe(before);
+    expect(there(id, round)).toBe(false);
+  });
+
+  it("counts as not started a round that is only named, and one that was never published", async () => {
+    const id = loop();
+    for (const round of ["r1", "r2"]) addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: round, time: 5 });
+    writeFileSync(`${recordFile(found(id))}.tmp`, "half");
+    const notStarted = { used: NOTHING, how: "notStarted", wait: null, note: null, time: 5 };
+    expect(await counted(id, "r1")).toMatchObject({ counted: notStarted, reason: null });
+    expect(await counted(id, "r2")).toMatchObject({ counted: notStarted, reason: null, loop: { uncounted: [], roundsUsed: 0 } });
+    expect(there(id, "r1")).toBe(false);
+    expect(existsSync(roundLockFolder(LOOPS, id, "r2"))).toBe(false); // nothing is there, so no lock was made for it
+  });
+
+  const ALONE = { ...NOTHING, time: 10 };
+  const REQUEST = { ...ALONE, requests: 1, units: 7 };
+  const SPENT: RoundRow = { row: "outcome", id: "k1", end: { units: 20, counted: false }, time: 9 };
+  const FAILED = { notWritten: "disk full" };
+  it.each<[string, RoundRow[], TotalsRow["how"], TotalsRow["used"], { notWritten: string }?]>([
+    ["only handed over", [], "notStarted", NOTHING],
+    ["began, no ending, no request", [BEGAN], "noResult", NOTHING],
+    ["began, no ending, a request", [BEGAN, ...ONE], "noResult", { ...REQUEST, time: 4 }],
+    ["cut off with a request open", [BEGAN, SENT], "noResult", { ...NOTHING, requests: 1, unknown: 1, time: 1 }],
+    ["finished, no request", [BEGAN, end("finished")], "noRequest", ALONE],
+    ["failed, no request", [BEGAN, end("failed")], "noRequest", ALONE],
+    ["stuck, no request", [BEGAN, end("stuck", 10, "no access")], "noRequest", ALONE],
+    ["stopped, no request", [BEGAN, end("stopped")], "noRequest", ALONE],
+    ["stopped, a request", [BEGAN, ...ONE, end("stopped")], "stopped", REQUEST],
+    ["stopped, a request open", [BEGAN, SENT, end("stopped")], "stopped", { ...ALONE, requests: 1, unknown: 1 }],
+    ["a time limit, no request", [BEGAN, end("time")], "time", ALONE],
+    ["a cost limit, a request", [BEGAN, ...ONE, end("cost")], "cost", REQUEST],
+    ["an unreported charge, no request", [BEGAN, end("unknown")], "unknown", ALONE],
+    ["a free request, no request", [BEGAN, end("free")], "free", ALONE],
+    ["the local-model rule, no request", [BEGAN, end("local")], "local", ALONE],
+    ["its loop gone, no request", [BEGAN, end("loopGone")], "loopGone", ALONE],
+    ["no request, a task's money spent", [BEGAN, ASIDE, SPENT, end("finished")], "noRequest", { ...ALONE, units: 20 }],
+    ["no request, a task's money still set aside", [BEGAN, ASIDE, end("finished")], "noRequest",
+      { ...ALONE, units: 30, counted: [{ id: "t1", units: 30 }] }],
+    ["a failure message, no ending", [BEGAN, ...ONE], "notWritten", { ...REQUEST, time: 4 }, FAILED],
+    ["a failure message, not even begun", [], "notWritten", NOTHING, FAILED],
+    ["a failure message, an ending and no request", [BEGAN, end("finished")], "notWritten", ALONE, FAILED],
+    ["its own ending not written, a request", [BEGAN, ...ONE, end("notWritten")], "notWritten", REQUEST],
+    ["its own ending not written, no request", [BEGAN, end("notWritten")], "notWritten", ALONE],
+  ])("says how it ended and what it spent: %s", async (_, own, how, used, message) => {
+    const id = loop();
+    const got = await counted(id, ran(id, ...own), { time: "working", message });
+    expect(got).toMatchObject({ counted: { how, used }, reason: null });
+    expect(got.loop.used).toEqual({ ...used, time: 5 + used.time }); // the loop's record says 5 when a round is named
+  });
+
+  it("adds up the rounds' own times in working time, one counted again after a cut only once", async () => {
+    const id = loop();
+    const first = ran(id, BEGAN, ...ONE, end("finished", 100));
+    await expect(count(id, first, undefined, cutAfter("totals"))).rejects.toThrow("cut");
+    expect((await counted(id, first)).loop.used.time).toBe(105);
+    const second = makeRound(LOOPS, id, { n: 2, time: 105 }, HANDED);
+    for (const row of [BEGAN, SENT, end("finished", 30)]) addRow(roundFolder(LOOPS, id, second), row);
+    await counted(id, second);
+    expect(totals(id).map((row) => row.time)).toEqual([105, 135]);
+  });
+
+  it.each([
+    ["the time given", 900, 900],
+    ["the record's when that is later", 3, 5],
+  ])("in real clock time writes %s, never adding the round's own", async (_, time, written) => {
+    const id = loop();
+    const got = await counted(id, ran(id, BEGAN, ...ONE, end("finished", 100)), { time });
+    expect(got).toMatchObject({ counted: { time: written, used: { time: 100 } }, loop: { used: { time: written } } });
+  });
+
+  // A loop with its real owner, whose time is what the last read back of the record gave (C2).
+  async function owned() {
+    const id = `loop-${++made}`;
+    let time = 0;
+    const own = ownNewLoop(LOOPS, start(id), { time: () => time, stop: () => {}, say: () => {} });
+    locks.push(own.lock);
+    own.running();
+    const before = makeRound(LOOPS, id, { n: 1, time }, HANDED);
+    addRow(roundFolder(LOOPS, id, before), BEGAN);
+    addRow(roundFolder(LOOPS, id, before), end("failed", 50));
+    time = (await counted(id, before)).loop.used.time;
+    const round = makeRound(LOOPS, id, { n: 2, time }, HANDED);
+    for (const row of [BEGAN, ...ONE, end("finished", 100)]) addRow(roundFolder(LOOPS, id, round), row);
+    return {
+      id,
+      round,
+      async count(hooks?: RecordHooks) {
+        const got = await count(id, round, undefined, hooks);
+        if ("counted" in got) time = got.loop.used.time;
+        return got;
+      },
+      // The owner's last row, and its lock let go, as when its process ends.
+      last() {
+        own.ended("stopped");
+        expect(own.finish()).toBe("unfinished");
+        own.lock.release();
+        return JSON.parse(text(recordFolder(LOOPS, id)).trimEnd().split("\n").at(-1)!) as Row;
+      },
+    };
+  }
+
+  it("leaves the loop's time alone when the totals row is not written but the owner's last row is", async () => {
+    const { id, round, count: first, last } = await owned();
+    expect(await first(failing)).toEqual({ notWritten: "disk full" });
+    expect(rows(roundFolder(LOOPS, id, round))).toEqual(["handed", "began", "sent", "settled", "round ended", "closed"]);
+    expect(lockIs(id, round)).toBe("free");
+    expect(last()).toEqual({ row: "ended", how: "stopped", time: 50 });
+    expect(state(id)).toMatchObject({ uncounted: [round], used: { requests: 0, time: 50 } });
+    expect(await counted(id, round)).toMatchObject({ loop: { uncounted: [], used: { requests: 1, time: 150 } } });
+    expect(totals(id).map((row) => row.time)).toEqual([50, 150]);
+  });
+
+  it("takes the totals row as written when it is in the record though the write failed", async () => {
+    const { id, round, count: first, last } = await owned();
+    const write: RecordHooks["write"] = (fd, bytes, from, length, at) => {
+      writeSync(fd, bytes, from, length, at);
+      throw new Error("not flushed");
+    };
+    expect(await first({ write })).toMatchObject({ counted: { id: round, time: 150 }, loop: { used: { requests: 1, time: 150 } } });
+    expect(there(id, round)).toBe(false);
+    expect(last()).toEqual({ row: "ended", how: "stopped", time: 150 });
+    expect(state(id).used).toMatchObject({ requests: 1, time: 150 });
+  });
+
+  it("changes neither the time nor the spending when a round is counted a second time", async () => {
+    const { id, round, count: first, last } = await owned();
+    await first();
+    last();
+    const before = text(recordFolder(LOOPS, id));
+    const got = await counted(id, round);
+    expect(got).toMatchObject({ counted: { how: "finished", time: 150 }, loop: { used: { requests: 1, time: 150 } } });
+    expect(text(recordFolder(LOOPS, id))).toBe(before);
+  });
+
+  it("removes nothing when the loop's record cannot be read back", async () => {
+    const id = loop();
+    const round = ran(id, BEGAN, ...ONE, end("finished"));
+    const write: RecordHooks["write"] = (fd, _bytes, _from, length, at) => {
+      writeSync(fd, "damaged\n", at);
+      return length;
+    };
+    expect(await count(id, round, undefined, { write })).toEqual({
+      unreadable: expect.stringContaining("record.jsonl, line 4: not a row of this record"),
+    });
+    expect(readRound(roundFolder(LOOPS, id, round))).toMatchObject({ used: { requests: 1 }, closed: true });
+    expect(lockIs(id, round)).toBe("free");
+  });
+
+  it.each([
+    ["damaged", "damaged\n", "record.jsonl, line 1: not a row of this record"],
+    ["gone", undefined, "ENOENT"],
+  ])("writes and removes nothing when the loop's record is %s before the count", async (_, inside, error) => {
+    const id = loop();
+    const round = ran(id, BEGAN, ...ONE, end("finished"));
+    const file = recordFile(recordFolder(LOOPS, id));
+    if (inside === undefined) unlinkSync(file);
+    else writeFileSync(file, inside);
+    expect(await count(id, round)).toEqual({ unreadable: expect.stringContaining(error) });
+    expect(existsSync(file) ? readFileSync(file, "utf8") : undefined).toBe(inside);
+    expect(there(id, round)).toBe(true);
+    expect(lockIs(id, round)).toBe("free");
+  });
+
+  // Windows keeps a folder that is some process's current one; elsewhere it goes.
+  it.runIf(process.platform === "win32")("still counts a round whose folder cannot be removed", async () => {
+    const id = loop();
+    const round = ran(id, BEGAN, ...ONE, end("finished"));
+    const got = await ready(id, round);
+    const cwd = process.cwd();
+    process.chdir(roundFolder(LOOPS, id, round));
+    try {
+      const answer = countRound(LOOPS, id, round, got, { time: "working" });
+      expect(answer).toMatchObject({ counted: { how: "finished" }, loop: { uncounted: [] } });
+      expect(there(id, round)).toBe(true);
+    } finally {
+      process.chdir(cwd);
+    }
+    expect(lockIs(id, round)).toBe("free");
+    await counted(id, round);
+    expect(there(id, round)).toBe(false);
   });
 });

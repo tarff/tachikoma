@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import { recordFolder, roundFolder, roundLockFolder, waitForRound } from "./loopLock.js";
-import { addRow, createRecord, type HandedRow, readRound, recordFile, type RecordHooks, type RoundState } from "./loopRecord.js";
+import type { RoundMessage } from "./loopOwner.js";
+import {
+  addRow, createRecord, type HandedRow, type LoopState, readLoop, readRound, recordFile, type RecordHooks, type RoundState,
+  type TotalsRow,
+} from "./loopRecord.js";
 import { errorText } from "./types.js";
 
-// The rounds of a timer loop, made and closed by the loop's process (release 13a plan, part 2a; its R3 and C3). Everything
+// The rounds of a timer loop, made, closed and counted by the loop's process (release 13a plan, part 2a; its R3 and C3). Everything
 // here is for the holder of the loop's lock. `loops` is the project's folder of loops (loopsDir), `id` the loop's.
 
 // Makes the next round and gives its id: named in the loop's record, then its lock's folder, then its own record with what
@@ -67,6 +71,83 @@ function readClosing(folder: string, round: string): RoundState | "missing" {
     if (inside.some((e) => e.name !== temp || !e.isFile())) statSync(file); // throws, as it is not there
   } else if (state.handed.id !== round) throw new Error(`${file}, line 1: id is not valid`);
   return state;
+}
+
+// What counting a round came to. `counted` is its totals row as the loop's record holds it, `reason` the model's when it
+// was stuck, and `loop` that record as read back, from which alone the caller takes the loop's time (C2). `notWritten`: the
+// row is not in the record, with the write's error, and the loop's time is unchanged. `unreadable`: why the loop's record
+// cannot be read. With either of these nothing is removed.
+export type Counted =
+  | { counted: TotalsRow; reason: string | null; loop: LoopState } | { notWritten: string } | { unreadable: string };
+
+// Counts a round the loop's record names, once however often it is called: its totals row, unless there already, and only
+// once a read of the record shows that row, its folder removed. `closed` is closeRound's answer, whose lock is let go here.
+// `message`: what the round sent when its record could not be written. `time`: the loop's time now in real clock time;
+// "working" adds the round's own to the record's. On its way out it does nothing but let the lock go.
+export function countRound(
+  loops: string, id: string, round: string, closed: Exclude<Closed, "stopped" | { unreadable: string }>,
+  { time, message }: { time: number | "working"; message?: RoundMessage }, hooks: RecordHooks = {},
+): Counted {
+  const folder = recordFolder(loops, id);
+  const own = closed === "notThere" || closed.state === "missing" ? undefined : closed.state;
+  const inRecord = (loop: LoopState) => loop.totals.find((row) => row.id === round);
+  try {
+    let loop = readCounting(folder);
+    if ("unreadable" in loop) return loop;
+    if (!inRecord(loop)) {
+      const used = own?.used ?? { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
+      const now = time === "working" ? loop.used.time + used.time : Math.max(loop.used.time, time);
+      const row: TotalsRow = {
+        row: "totals", id: round, used, how: howEnded(own, message),
+        wait: own?.wait?.wait ?? null, note: own?.wait?.note ?? null, time: now,
+      };
+      let error: unknown;
+      try {
+        addRow(folder, row, { write: hooks.write });
+      } catch (err) {
+        error = err; // the row can be there all the same, as when only its flush failed
+      }
+      if (error === undefined) hooks.written?.(row); // outside the try, so a test's cut is not taken for a failed write
+      loop = readCounting(folder);
+      if ("unreadable" in loop) return loop;
+      if (!inRecord(loop)) return { notWritten: errorText(error) };
+    }
+    const counted = inRecord(loop)!;
+    if (closed !== "notThere") removeRound(roundFolder(loops, id, round));
+    return { counted, reason: counted.how === "stuck" ? own?.ended?.reason ?? null : null, loop };
+  } finally {
+    if (closed !== "notThere") closed.lock.release();
+  }
+}
+
+// How a round ended, for its totals row (C3's table). A message goes first: the round has then said why itself.
+function howEnded(own: RoundState | undefined, message: RoundMessage | undefined): TotalsRow["how"] {
+  if (message) return "notWritten";
+  if (!own || own.pid === null) return "notStarted";
+  if (!own.ended) return "noResult";
+  const { how } = own.ended;
+  const sentNothing = own.used.requests === 0 && (how === "finished" || how === "failed" || how === "stuck" || how === "stopped");
+  return sentNothing ? "noRequest" : how;
+}
+
+// The loop's record, or why it cannot be read; one that is not there cannot be either.
+function readCounting(folder: string): LoopState | { unreadable: string } {
+  try {
+    const loop = readLoop(folder);
+    if (loop === "missing") statSync(recordFile(folder)); // throws, as it is not there
+    return loop as LoopState;
+  } catch (err) {
+    return { unreadable: errorText(err) };
+  }
+}
+
+// Removes a counted round's folder. One that cannot be removed goes with the loop's record: the round is counted already.
+function removeRound(folder: string): void {
+  try {
+    rmSync(folder, { recursive: true, force: true });
+  } catch {
+    // nothing is lost
+  }
 }
 
 // The names of everything in this folder, of any kind; none when it is not there.
