@@ -318,7 +318,7 @@ export function loopClock(
   }
   const end = limit === null ? null : launched + (limit - held);
   return {
-    time: () => held + Math.max(0, now() - launched), // never less than the record's, though the clock was set back
+    time: () => held + Math.max(0, now() - launched), // never less than `held`, though the clock was set back
     read: () => {},
     deadline: Number.isSafeInteger(end) ? end : null,
   };

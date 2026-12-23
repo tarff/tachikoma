@@ -11,7 +11,7 @@ import { makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from ".
 import { ownNewLoop } from "../../src/core/loopOwner.js";
 import {
   addRow, createRecord, type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, readRound, recordFile,
-  type RecordHooks, type RoundHow, type Row, type StartRow, type TotalsRow,
+  type RecordHooks, type RoundHow, type Row, type SafetyOptions, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import {
   anyFailed, beforeRound, type Closed, closeRound, countLeft, countRound, type Counted, endsNow, loopClock, makeRound,
@@ -1217,16 +1217,17 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
     limits: Partial<LoopLimits>;
     counts?: TimeCounts;
     longest?: number;
+    safety?: Omit<SafetyOptions, "timeCounts">; // the test loop's usual ones unless given
     saved?: number; // the time in its last row before the rounds
   }
   type Ran = Partial<Pick<TotalsRow, "how" | "note">> & Partial<TotalsRow["used"]>;
   // A timer loop's record with these rounds counted, as read. Each adds its own time to the loop's.
-  function record({ limits, counts = "working", longest, saved = 0 }: Given, ...rounds: Ran[]): LoopState {
+  function record({ limits, counts = "working", longest, safety, saved = 0 }: Given, ...rounds: Ran[]): LoopState {
     const id = `loop-${++made}`;
     const folder = recordFolder(LOOPS, id);
     createRecord(LOOPS, id, {
       ...start(id), repeat: { every: { shortest: 10 * MIN, longest: longest ?? null }, typed: [] },
-      limits: { ...NONE, ...limits }, options: { ...OPTIONS, timeCounts: counts },
+      limits: { ...NONE, ...limits }, options: { ...OPTIONS, ...safety, timeCounts: counts },
     });
     let time = saved;
     addRow(folder, { row: "running", time });
@@ -1306,6 +1307,22 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
       });
     });
 
+    // Neither has a value the test loop has; the first has no launch's default either.
+    it.each<Omit<SafetyOptions, "timeCounts">>([
+      {
+        mode: "project", sandbox: "live", network: "sites", allowedSites: [{ name: "a.test", port: 8443 }],
+        sandboxLimits: { memory: "3g", cpus: 1.5, pids: 70 },
+        dangerousCommands: { add: ["deploy"], off: ["deleting whole folders"] },
+      },
+      {
+        mode: "auto", sandbox: "off", network: "on", allowedSites: [{ name: "b.test", port: 444 }, { name: "c.test", port: 80 }],
+        sandboxLimits: { memory: null, cpus: 2, pids: null }, dangerousCommands: { add: [], off: ["wiping or formatting disks"] },
+      },
+    ])("hands on each safety option as the loop has it: $mode, $sandbox", (safety) => {
+      const got = handed(record({ limits: { rounds: 3 }, counts: "wall", safety }));
+      expect(got.options).toEqual({ ...safety, timeCounts: "wall" });
+    });
+
     it("hands the second round what the first left, and nothing used", () => {
       const loop = record({ limits: { time: 60 * MIN, requests: 5, cost: 100 } }, { requests: 2, units: 30, time: 20 * MIN });
       const got = handed(loop);
@@ -1368,10 +1385,38 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
     });
   });
 
+  // Resumed with the request limit raised from 3 to 8, after one round that finished and one that gave no result.
+  describe("a loop resumed after a round that gave no result", () => {
+    function resumed(note: string | null) {
+      const limits = { rounds: 2, requests: 3 };
+      const { start: { id } } = record({ limits }, { note: "one" }, { how: "noResult", requests: 2, note });
+      const folder = recordFolder(LOOPS, id);
+      addRow(folder, { row: "running again", limits: { ...NONE, rounds: 2, requests: 8 }, time: 0 });
+      return { folder, loop: readLoop(folder) as LoopState };
+    }
+
+    it.each(["two", null])("goes on, as that round is not used, and hands on that round's note: %s", (note) => {
+      const { loop } = resumed(note);
+      expect(endsNow(loop, 0)).toBeUndefined();
+      expect(handed(loop)).toMatchObject({ limits: { requests: 5 }, note });
+    });
+
+    it("names the raised limit when that runs out", () => {
+      const { folder } = resumed(null);
+      const used = { requests: 5, units: 0, unknown: 0, time: 0, counted: [] };
+      addRow(folder, { row: "round", n: 2, id: "last", time: 0 });
+      addRow(folder, { row: "totals", id: "last", used, how: "requests", wait: null, note: null, time: 0 });
+      const loop = readLoop(folder) as LoopState;
+      expect(endsNow(loop, 0)).toEqual({ line: "The request limit ran out: 8 of 8 requests.", how: "requests" });
+    });
+  });
+
   describe("whether it goes on", () => {
     const DOLLAR = UNITS_PER_DOLLAR;
     it.each<[string, Given, Ran[], string]>([
       ["the rounds are used up", { limits: { rounds: 2 } }, [{ how: "failed" }, {}], "The loop finished: 2 of 2 rounds."],
+      ["the rounds, one more having given no result", { limits: { rounds: 2 } }, [{}, { how: "noResult" }, {}],
+        "The loop finished: 2 of 2 rounds."],
       ["the rounds and the requests both", { limits: { rounds: 1, requests: 1 } }, [{}], "The loop finished: 1 of 1 rounds."],
       ["the requests ran out", { limits: { rounds: 3, requests: 2 } }, [{ requests: 2 }], "The request limit ran out: 2 of 2 requests."],
       ["the money", { limits: { cost: 2 * DOLLAR } }, [{ units: 2.5 * DOLLAR }], "The cost limit ran out: $2.50 of $2.00."],
@@ -1402,6 +1447,9 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
       ["a charge that was not reported, with the rounds limited too", { limits: { cost: 2 * DOLLAR, rounds: 3 } },
         [{ units: DOLLAR / 2, unknown: 1 }], 0,
         "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.50 of $2.00 confirmed, 1 request unknown. Run again with --max-time or --max-requests as well.",
+        "unknown"],
+      ["two charges that were not reported", { limits: { cost: 2 * DOLLAR } }, [{ unknown: 1 }, { unknown: 1 }], 0,
+        "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.00 of $2.00 confirmed, 2 requests unknown. Run again with --max-time or --max-requests as well.",
         "unknown"],
     ])("stops unfinished: %s", (_name, given, rounds, time, line, how) => {
       const loop = record(given, ...rounds);
