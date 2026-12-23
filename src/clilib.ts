@@ -13,12 +13,12 @@ import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
-import type { LoopEnd, LoopOwner } from "./core/loopOwner.js";
-import type { LoopHow, LoopOptions } from "./core/loopRecord.js";
+import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
+import type { HandedRow, LoopHow, LoopOptions, RoundHow, Row as LoopRow, SafetyOptions } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
-  costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, notFinished, ONLY_WITH_PRINT, parseEvery, parseRounds,
-  recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
+  costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT, parseEvery,
+  parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -31,7 +31,7 @@ import { type Known, sameSetup } from "./core/setup.js";
 import type { CommandTask, Tasks } from "./core/tasks.js";
 import { clearLeftovers } from "./core/restore.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "./core/transcript.js";
-import { errorText, madeUnder, type Message, type Setup, type ToolSpec } from "./core/types.js";
+import { errorText, madeUnder, type Message, type Part, type Setup, type ToolSpec } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
 import type { Executor } from "./exec/executor.js";
 import { headCommand } from "./exec/log.js";
@@ -296,6 +296,62 @@ export function loopEnd(o: {
   return headlessExit({ aborted: o.pressed, failed, declined: false, loop: how });
 }
 
+// How a timer loop's round ended, the first that applies (release 13a plan, part 2a; its C4), once everything that can
+// spend has closed. `limit`: one that stopped or refused something, never one that only stands at nothing; money set
+// aside is the cost limit's (answers.md item 28). A round's own refusal of a local model is not known here.
+export function roundEnding(o: {
+  blocked: BlockedFor | undefined; // the round's ledger's reason
+  pressed: boolean; // the stop's, as loopEnd's
+  limit: Reason | undefined;
+  failed: boolean; // whether a request failed
+  stuck: string | undefined; // the model's reason
+}): { how: RoundHow; reason?: string } {
+  const { blocked, limit } = o;
+  if (blocked === "notWritten" || blocked === "loopGone") return { how: blocked };
+  if (o.pressed) return { how: "stopped" };
+  if (limit !== undefined) return { how: limit === "aside" ? "cost" : limit };
+  if (blocked === "free") return { how: "free" };
+  if (o.failed) return { how: "failed" };
+  return o.stuck === undefined ? { how: "finished" } : { how: "stuck", reason: o.stuck };
+}
+
+// The end of a timer loop's round, the last thing its launch does (part 2a, C4 and C5): gives the owner the ending, says
+// the ledger's line where that is the ending, and finishes the owner. The loop's process says every other line. A record
+// that failed is said once, with the first error.
+export async function roundEnd(o: Omit<Parameters<typeof roundEnding>[0], "blocked"> & {
+  ledger: Pick<Ledger, "blocked" | "mayStart">;
+  owner: Pick<Round, "ended" | "finish">;
+  lines: LoopLines;
+  leaving: () => void; // from here the channel closing is the round's own letting go, not its loop's process ending
+}): Promise<void> {
+  const { ledger, owner, lines } = o;
+  const { blocked } = ledger;
+  const { how, reason } = roundEnding({ ...o, blocked });
+  owner.ended(how, reason);
+  if (how === blocked) {
+    try {
+      ledger.mayStart(); // refuses with the line of what blocked it
+    } catch (err) {
+      lines.say(errorText(err));
+    }
+  }
+  o.leaving();
+  const end = await owner.finish();
+  if (end !== "written" && blocked !== "notWritten") lines.say(recordNotWritten(end.notWritten));
+}
+
+// Stores the wait a round's model chose, for nextWaitTool (part 2a, C5). `add` writes one row to the round's record and
+// flushes it, or throws; the ledger is then blocked, as for a row of its own, and the tool is told nothing.
+export const storeWait =
+  (ledger: Pick<Ledger, "block" | "time">, add: (row: Extract<LoopRow, { row: "wait" }>) => void) =>
+  ({ wait, note }: { wait: number; note: string | null }): void => {
+    try {
+      add({ row: "wait", wait, note, time: ledger.time() });
+    } catch (err) {
+      ledger.block("notWritten", errorText(err));
+    }
+  };
+
 // Eight Claude Haiku 5.5 subagents ran at once on the user's account with none refused; eight was the
 // most tried (release 4 design, "Before the build", 2026-10-26).
 export const MAX_TASKS = 8;
@@ -517,14 +573,54 @@ export function loopRefusal(
 }
 
 // W16 where the cost limit is a -p loop's only one and a model taking part runs on this computer, naming the first of
-// `models`: the lead, fallback, worker and judge, in that order (release 13a plan, step 17, point 4; its R7, rule 2).
+// `models`: the lead, fallback, worker and judge, in that order (release 13a plan, step 17, point 4; its R7, rule 2). A
+// round knows only whether its loop has a rounds limit (roundLimits).
 export function costAloneRefusal(
   limits: LimitsSet,
-  maxRounds: number | undefined,
+  maxRounds: LimitsSet["rounds"],
   models: readonly (string | undefined)[],
 ): string | undefined {
   const model = localUnderCostAlone({ ...limits, rounds: maxRounds }, models);
   return model === undefined ? undefined : costAlone("--max-cost", model);
+}
+
+// The settings a timer loop's round runs under (release 13a plan, part 2a; its C2 and R9): the file's as they are now, with
+// the seven safety options handed over laid over them, so all that reads the settings gets the loop's. A null, also one of
+// the sandbox's three limits, takes the file's entry away. savedOptions wrote them; this is the one place that reads them.
+export function roundSettings(settings: Settings, options: SafetyOptions): Settings {
+  const { mode, sandbox, network, allowedSites, sandboxLimits: limits, dangerousCommands, timeCounts } = options;
+  const { sandboxLimits: _limits, dangerousCommands: _rules, ...rest } = settings;
+  return {
+    ...rest,
+    mode, sandbox, network, allowedSites,
+    ...(limits && {
+      sandboxLimits: {
+        ...(limits.memory !== null && { memory: limits.memory }),
+        ...(limits.cpus !== null && { cpus: limits.cpus }),
+        ...(limits.pids !== null && { pids: limits.pids }),
+      },
+    }),
+    ...(dangerousCommands && { dangerousCommands }),
+    timeLimitCounts: timeCounts,
+  };
+}
+
+// The limits a round is handed, in the budget's units, a null left out; and `rounds`, for costAloneRefusal: there or not, as
+// a "no" given as a value would count as a limit (C7).
+export function roundLimits(
+  { limits: { time, requests, cost }, rounds }: Pick<HandedRow, "limits" | "rounds">,
+): { limits: Partial<Record<LimitKind, number>>; rounds: true | undefined } {
+  return {
+    limits: { ...(time !== null && { time }), ...(requests !== null && { requests }), ...(cost !== null && { cost }) },
+    rounds: rounds || undefined,
+  };
+}
+
+// A round's prompt: the user's as it is, and after it the note of the round before, when there is one, as a part marked as
+// Tachikoma's, never as the user's words (answers.md item 57; W45).
+export function roundPrompt(prompt: string, note: string | null): string | Part[] {
+  if (note === null) return prompt;
+  return [{ type: "text", text: prompt }, { type: "text", text: noteBefore(visible(note)), from: "note" }];
 }
 
 // The signals that end Tachikoma through process.exit, so `exit` handlers run: the executor's, which stops running

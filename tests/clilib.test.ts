@@ -11,12 +11,13 @@ import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
 import { readInstructions } from "../src/core/instructions.js";
-import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, take, writeHolder } from "../src/core/loopLock.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, roundFolder, take, writeHolder } from "../src/core/loopLock.js";
 import { type BlockedFor, Ledger } from "../src/core/loopLedger.js";
 import type { LoopEnd } from "../src/core/loopOwner.js";
-import { recordFile } from "../src/core/loopRecord.js";
+import { addRow, createRecord, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  conversationNotSaved, FREE_REQUEST, type Holder, noRequest, notFinished, recordNotRead, recordNotWritten, STILL_FAILS, stuckLine,
+  conversationNotSaved, costAlone, FREE_REQUEST, type Holder, noRequest, noteBefore, notFinished, recordNotRead, recordNotWritten,
+  STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
@@ -72,6 +73,11 @@ import {
   resolve,
   resumed,
   resumeArgs,
+  roundEnd,
+  roundEnding,
+  roundLimits,
+  roundPrompt,
+  roundSettings,
   type Ready,
   type Sandbox,
   sandboxReady,
@@ -84,6 +90,7 @@ import {
   setupOf,
   statusSegments,
   stopSoon,
+  storeWait,
   turnAnswer,
   systemAgain,
   tidyOpened,
@@ -95,10 +102,11 @@ import {
 } from "../src/clilib.js";
 import { type Ended, Session } from "../src/core/session.js";
 import { setupNote } from "../src/core/setup.js";
+import type { Settings } from "../src/settings.js";
 import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
-import { reportStuckTool } from "../src/tools/loop.js";
+import { nextWaitTool, reportStuckTool } from "../src/tools/loop.js";
 import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
 import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { startClaudeBox } from "../src/sandbox/claudeBox.js";
@@ -2640,10 +2648,356 @@ describe("a loop's cost limit alone", () => {
     expect(costAloneRefusal({ cost: 5 }, 3, ["ollama:x"])).toBeUndefined();
   });
 
+  // A timer loop's round is told only that its loop has a rounds limit, or has none.
+  it("takes a rounds limit as there or absent: there it says nothing, absent it refuses a local model", () => {
+    expect(costAloneRefusal({ cost: 5 }, true, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({ cost: 5 }, null, ["ollama:x"])).toBe(line("ollama:x"));
+    expect(costAloneRefusal({ cost: 5 }, undefined, ["ollama:x"])).toBe(line("ollama:x"));
+  });
+
   it("says nothing with no local model, or with no cost limit", () => {
     expect(costAloneRefusal({ cost: 5 }, undefined, PAID)).toBeUndefined();
     expect(costAloneRefusal({}, undefined, ["ollama:x"])).toBeUndefined();
     expect(costAloneRefusal({}, 3, ["ollama:x"])).toBeUndefined();
+  });
+});
+
+// Release 13a plan, part 2a, piece 10 (its C2 to C5): what a timer loop's round decides for itself. The seven safety options,
+// as a loop's start row saves them, are the hand-over's.
+const HANDED: SafetyOptions = {
+  mode: "never",
+  sandbox: "copy",
+  network: "sites",
+  allowedSites: [{ name: "example.com", port: 443 }],
+  sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+  dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+  timeCounts: "wall",
+};
+
+describe("a round's settings", () => {
+  // What the file says now, each of the seven another way, with entries that are not the loop's.
+  const FILE: Settings = {
+    lead: "openai:a",
+    worker: "openai:b",
+    maxTasks: 3,
+    memory: false,
+    mode: "ask",
+    sandbox: "off",
+    network: "on",
+    allowedSites: [{ name: "example.org", port: 8443 }],
+    sandboxLimits: { memory: "1g", cpus: 1, pids: 50 },
+    dangerousCommands: { add: ["npm publish"], off: [] },
+    timeLimitCounts: "working",
+  };
+
+  it("has the loop's seven safety options over the file's, and everything else as the file has it", () => {
+    expect(roundSettings(FILE, HANDED)).toStrictEqual({
+      lead: "openai:a",
+      worker: "openai:b",
+      maxTasks: 3,
+      memory: false,
+      mode: "never",
+      sandbox: "copy",
+      network: "sites",
+      allowedSites: [{ name: "example.com", port: 443 }],
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+      timeLimitCounts: "wall",
+    });
+  });
+
+  it.each([
+    ["mode", { mode: "project" }, { mode: "project" }],
+    ["sandbox", { sandbox: "live" }, { sandbox: "live" }],
+    ["network", { network: "off" }, { network: "off" }],
+    ["allowed sites", { allowedSites: [{ name: "example.net", port: 80 }] }, { allowedSites: [{ name: "example.net", port: 80 }] }],
+    ["sandbox limits", { sandboxLimits: { memory: null, cpus: 4, pids: null } }, { sandboxLimits: { cpus: 4 } }],
+    ["dangerous-command rules", { dangerousCommands: { add: ["rm"], off: [] } }, { dangerousCommands: { add: ["rm"], off: [] } }],
+    ["how time counts", { timeCounts: "working" }, { timeLimitCounts: "working" }],
+  ] as const)("goes by the hand-over for each of the seven alone: %s", (_, handed, settings) => {
+    const given = { ...HANDED, ...handed } as SafetyOptions;
+    expect(roundSettings(FILE, given)).toStrictEqual({ ...roundSettings(FILE, HANDED), ...settings });
+  });
+
+  it("gives them where the file names none of them", () => {
+    expect(roundSettings({}, HANDED)).toStrictEqual({
+      mode: "never",
+      sandbox: "copy",
+      network: "sites",
+      allowedSites: HANDED.allowedSites,
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: HANDED.dangerousCommands,
+      timeLimitCounts: "wall",
+    });
+  });
+
+  it("takes the file's entry away where the loop had none, and leaves the file's settings themselves as they were", () => {
+    const file = structuredClone(FILE);
+    const settings = roundSettings(file, { ...HANDED, sandboxLimits: null, dangerousCommands: null });
+    expect(settings).not.toHaveProperty("sandboxLimits");
+    expect(settings).not.toHaveProperty("dangerousCommands");
+    expect(settings.lead).toBe("openai:a");
+    expect(file).toStrictEqual(FILE);
+  });
+
+  // The whole way: what the loop's launch saved, read by a round over today's file, by the code every launch reads it with.
+  const saved = (settings: Settings) => {
+    const flags = { print: "fix it", every: "30m" };
+    return savedOptions(resolve(flags, {}, { lead: "openai:a", ...settings }), "openai:a", { lead: "openai:a", ...settings });
+  };
+
+  it("has the memory limit alone where the loop had only that, though the file now sets all three", () => {
+    expect(roundSettings(FILE, saved({ sandboxLimits: { memory: "4g" } })).sandboxLimits).toStrictEqual({ memory: "4g" });
+    expect(roundSettings(FILE, saved({ sandboxLimits: { cpus: 2 } })).sandboxLimits).toStrictEqual({ cpus: 2 });
+    expect(roundSettings(FILE, saved({ sandboxLimits: { pids: 100 } })).sandboxLimits).toStrictEqual({ pids: 100 });
+  });
+
+  it("keeps an empty list of allowed sites and dangerous-command rules switched off as they were", () => {
+    const settings = roundSettings(FILE, saved({ allowedSites: [], dangerousCommands: { add: [], off: ["installing software"] } }));
+    expect(settings.allowedSites).toStrictEqual([]);
+    expect(settings.dangerousCommands).toStrictEqual({ add: [], off: ["installing software"] });
+  });
+
+  it("comes out of an ordinary launch's reading as the loop had it, the round passing no flag for it", () => {
+    for (const loop of [saved({}), saved({ mode: "project", sandbox: "live", network: "on", timeLimitCounts: "working" })]) {
+      const settings = roundSettings(FILE, loop);
+      const options = resolve({ print: "fix it" }, {}, settings);
+      const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = loop;
+      expect(savedOptions(options, "openai:a", settings)).toMatchObject({
+        mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts,
+      });
+    }
+  });
+});
+
+describe("a round's limits", () => {
+  it("are the three handed over, one that is none left out", () => {
+    expect(roundLimits({ limits: { time: 60_000, requests: 5, cost: 200 }, rounds: false }).limits).toStrictEqual({ time: 60_000, requests: 5, cost: 200 });
+    expect(roundLimits({ limits: { time: null, requests: 5, cost: null }, rounds: true }).limits).toStrictEqual({ requests: 5 });
+    expect(roundLimits({ limits: { time: 60_000, requests: null, cost: 200 }, rounds: true }).limits).toStrictEqual({ time: 60_000, cost: 200 });
+    expect(roundLimits({ limits: { time: null, requests: null, cost: null }, rounds: true }).limits).toStrictEqual({});
+  });
+
+  // A "no" passed on as a value would count as a limit (loopRules.ts).
+  it("refuse a local model under the cost limit alone, and not when the loop has a rounds limit", () => {
+    const limits = { time: null, requests: null, cost: 200 };
+    const refusal = (rounds: boolean) => {
+      const round = roundLimits({ limits, rounds });
+      return costAloneRefusal(round.limits, round.rounds, ["openai:a", undefined, "ollama:x"]);
+    };
+    expect(refusal(false)).toBe(costAlone("--max-cost", "ollama:x"));
+    expect(refusal(true)).toBeUndefined();
+  });
+});
+
+describe("a round's prompt", () => {
+  it("is the user's text alone when no note was left", () => {
+    expect(roundPrompt("check the issues", null)).toBe("check the issues");
+  });
+
+  it("has the note as a second part marked as Tachikoma's, the user's left as it is", () => {
+    expect(roundPrompt("/triage new\nones ", "issue 12 is open")).toStrictEqual([
+      { type: "text", text: "/triage new\nones " },
+      { type: "text", text: noteBefore("issue 12 is open"), from: "note" },
+    ]);
+  });
+
+  it("escapes the note", () => {
+    const [, note] = roundPrompt("go", "a\u001b[2J\u202eb") as { text: string }[];
+    expect(note!.text).toBe(noteBefore(visible("a\u001b[2J\u202eb")));
+    expect(note!.text).not.toMatch(/[\u001b\u202e]/);
+  });
+});
+
+describe("a round's ending", () => {
+  type Given = Parameters<typeof roundEnding>[0];
+  const NOTHING: Given = { blocked: undefined, pressed: false, limit: undefined, failed: false, stuck: undefined };
+
+  // C4's order: what each step is known by, and the ending it gives.
+  const STEPS: [string, Partial<Given>, ReturnType<typeof roundEnding>][] = [
+    ["its record could not be written", { blocked: "notWritten" }, { how: "notWritten" }],
+    ["its loop's process went away", { blocked: "loopGone" }, { how: "loopGone" }],
+    ["the user stopped it", { pressed: true }, { how: "stopped" }],
+    ["a limit", { limit: "requests" }, { how: "requests" }],
+    ["a free request", { blocked: "free" }, { how: "free" }],
+    ["a request failed", { failed: true }, { how: "failed" }],
+    ["stuck", { stuck: "no network" }, { how: "stuck", reason: "no network" }],
+    ["none of these", {}, { how: "finished" }],
+  ];
+
+  it.each(STEPS)("is by itself: %s", (_, given, ending) => {
+    expect(roundEnding({ ...NOTHING, ...given })).toStrictEqual(ending);
+  });
+
+  // The ledger holds one reason, so of two that are both its own the pair cannot be met.
+  const pairs = STEPS.flatMap((first, i) =>
+    STEPS.slice(i + 1, -1)
+      .filter(([, given]) => !("blocked" in first[1] && "blocked" in given))
+      .map((then) => [first[0], then[0], { ...then[1], ...first[1] }, first[2]] as const),
+  );
+  it.each(pairs)("is the first of two: %s, before %s", (_, _then, given, ending) => {
+    expect(roundEnding({ ...NOTHING, ...given })).toStrictEqual(ending);
+  });
+
+  it("names the limit, money set aside being the cost limit and an unreported charge no free request", () => {
+    const of = (limit: Given["limit"]) => roundEnding({ ...NOTHING, limit }).how;
+    expect(of("time")).toBe("time");
+    expect(of("cost")).toBe("cost");
+    expect(of("aside")).toBe("cost");
+    expect(of("unknown")).toBe("unknown");
+  });
+
+  // A real budget and ledger, and the limit known as the launch knows it: from the budget's own report.
+  const spending = (limits: { requests?: number; cost?: number }) => {
+    const budget = new Budget({ limits });
+    let limit: Given["limit"];
+    budget.onHit((reason) => (limit ??= reason));
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => limits });
+    ledger.ready();
+    return { budget, ledger, how: () => roundEnding({ ...NOTHING, blocked: ledger.blocked, limit }).how };
+  };
+
+  it("is finished when its last allowed request was answered and nothing refused, and that limit once one was", () => {
+    const { budget, how } = spending({ requests: 1 });
+    budget.takeRequest();
+    expect(budget.snapshot().blocked).toBe("requests"); // it stands at nothing
+    expect(how()).toBe("finished");
+    expect(() => budget.takeRequest()).toThrow(); // as it shut down
+    expect(how()).toBe("requests");
+  });
+
+  it("is a free request when one cost nothing as it shut down", () => {
+    const { ledger, how } = spending({ cost: 200 });
+    ledger.settled(ledger.sent(false), [{ units: 3 }]);
+    expect(how()).toBe("finished");
+    ledger.settled(ledger.sent(false), [{ units: 0 }]);
+    expect(how()).toBe("free");
+  });
+});
+
+// The owner is a stand-in, as a real one keeps its lock until the process ends; the ledger, the stop and the lines are real.
+describe("a round's end", () => {
+  type Given = Partial<Pick<Parameters<typeof roundEnd>[0], "pressed" | "limit" | "failed" | "stuck">> & {
+    blocked?: Exclude<BlockedFor, "notReady" | "notSaved">;
+    refused?: boolean; // a request the ledger refused was printed
+    lost?: string; // why its last row could not be written
+  };
+  // Ends a round. `did`: all that was done, in order.
+  const ending = async (given: Given = {}) => {
+    const { blocked, refused, lost, ...rest } = given;
+    const did: unknown[] = [];
+    const lines = loopLines((line) => did.push(line));
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    if (blocked) ledger.block(blocked, "disk full");
+    if (refused) {
+      try {
+        ledger.mayStart();
+      } catch (err) {
+        lines.heard((err as Error).message);
+      }
+    }
+    await roundEnd({
+      pressed: false, limit: undefined, failed: false, stuck: undefined, ...rest,
+      ledger,
+      lines,
+      leaving: () => did.push("leaving"),
+      owner: {
+        ended: (how, reason) => did.push(reason === undefined ? { told: how } : { told: how, reason }),
+        async finish() {
+          did.push("finish");
+          return lost === undefined ? "written" : { notWritten: lost };
+        },
+      },
+    });
+    return did;
+  };
+  const W21 = recordNotWritten("disk full");
+  const GONE = "The round stopped: the process running its loop has ended. Nothing more is spent.";
+
+  it("says nothing for a round that finished, failed, was stuck, was stopped or met a limit", async () => {
+    expect(await ending()).toEqual([{ told: "finished" }, "leaving", "finish"]);
+    expect(await ending({ failed: true })).toEqual([{ told: "failed" }, "leaving", "finish"]);
+    expect(await ending({ stuck: "no network" })).toEqual([{ told: "stuck", reason: "no network" }, "leaving", "finish"]);
+    expect(await ending({ pressed: true })).toEqual([{ told: "stopped" }, "leaving", "finish"]);
+    expect(await ending({ limit: "aside" })).toEqual([{ told: "cost" }, "leaving", "finish"]);
+  });
+
+  it("gives the ending, says the ledger's line, marks that it is leaving, then finishes", async () => {
+    expect(await ending({ blocked: "free" })).toEqual([{ told: "free" }, FREE_REQUEST, "leaving", "finish"]);
+    expect(await ending({ blocked: "loopGone" })).toEqual([{ told: "loopGone" }, GONE, "leaving", "finish"]);
+  });
+
+  it("does not say the ledger's line again after a refused request said it", async () => {
+    expect(await ending({ blocked: "free", refused: true })).toEqual([{ told: "free" }, "leaving", "finish"]);
+    expect(await ending({ blocked: "loopGone", refused: true })).toEqual([{ told: "loopGone" }, "leaving", "finish"]);
+    expect(await ending({ blocked: "notWritten", refused: true })).toEqual([{ told: "notWritten" }, "leaving", "finish"]);
+  });
+
+  it("does not say the ledger's line when something else decided the ending", async () => {
+    expect(await ending({ blocked: "free", pressed: true })).toEqual([{ told: "stopped" }, "leaving", "finish"]);
+  });
+
+  it("ends as not written after a row that failed once, though its last row is written, W21 with that error", async () => {
+    expect(await ending({ blocked: "notWritten" })).toEqual([{ told: "notWritten" }, W21, "leaving", "finish"]);
+    expect(await ending({ blocked: "notWritten", pressed: true })).toEqual([{ told: "notWritten" }, W21, "leaving", "finish"]);
+  });
+
+  it("says W21 when only its last row could not be written, whatever the ending was", async () => {
+    expect(await ending({ lost: "disk full" })).toEqual([{ told: "finished" }, "leaving", "finish", W21]);
+    expect(await ending({ blocked: "free", lost: "disk full" })).toEqual([{ told: "free" }, FREE_REQUEST, "leaving", "finish", W21]);
+  });
+
+  it("says W21 once, with the first error, when the ledger and the last row both failed, with one error or two", async () => {
+    for (const lost of ["disk full", "no such file"]) {
+      expect(await ending({ blocked: "notWritten", lost })).toEqual([{ told: "notWritten" }, W21, "leaving", "finish"]);
+      expect(await ending({ blocked: "notWritten", refused: true, lost })).toEqual([{ told: "notWritten" }, "leaving", "finish"]);
+    }
+  });
+});
+
+describe("a round's chosen wait", () => {
+  const ledgerAt = (time: number, stop = () => {}) => {
+    const ledger = new Ledger({ add: () => {}, time: () => time, stop, limits: () => ({}) });
+    ledger.ready();
+    return ledger;
+  };
+  const MINUTE = 60_000;
+
+  it("is written to the round's record with its note, the last one chosen standing", async () => {
+    const loops = tempDir("tachi-round-wait-");
+    createRecord(loops, "loop-1", {
+      row: "handed", id: "round-1", prompt: "go", range: { shortest: 10 * MINUTE, longest: 120 * MINUTE }, rounds: true,
+      limits: { time: null, requests: null, cost: null }, deadline: null, note: null, options: HANDED,
+    });
+    const folder = roundFolder(loops, "loop-1", "round-1");
+    addRow(folder, { row: "began", pid: 1, time: 0 });
+    const tool = nextWaitTool(10 * MINUTE, 120 * MINUTE, storeWait(ledgerAt(5000), (row) => addRow(folder, row)));
+    await tool.run({ wait: "45m", note: "issue 12 is open" }, await tempContext());
+    expect(readRound(folder)).toMatchObject({ wait: { wait: 45 * MINUTE, note: "issue 12 is open" }, used: { time: 5000 } });
+    await tool.run({ wait: "1h" }, await tempContext());
+    expect(readRound(folder)).toMatchObject({ wait: { wait: 60 * MINUTE, note: null } });
+  });
+
+  it("that cannot be written once blocks the ledger with the error, throws nothing, and ends the round as not written", async () => {
+    const stop = vi.fn();
+    const ledger = ledgerAt(0, stop);
+    let fails = 1;
+    const add = vi.fn(() => {
+      if (fails-- > 0) throw new Error("disk full");
+    });
+    const store = storeWait(ledger, add);
+    expect(() => store({ wait: MINUTE, note: null })).not.toThrow();
+    expect(ledger.blocked).toBe("notWritten");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(() => ledger.mayStart()).toThrow(recordNotWritten("disk full"));
+    const did: unknown[] = [];
+    await roundEnd({
+      pressed: false, limit: undefined, failed: false, stuck: undefined, ledger, leaving: () => {},
+      lines: loopLines((line) => did.push(line)),
+      owner: { ended: (how) => did.push({ told: how }), finish: async () => "written" },
+    });
+    expect(did).toEqual([{ told: "notWritten" }, recordNotWritten("disk full")]);
   });
 });
 
