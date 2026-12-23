@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { type Dirent, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import { recordFolder, roundFolder, roundLockFolder, waitForRound } from "./loopLock.js";
@@ -148,6 +148,58 @@ function removeRound(folder: string): void {
   } catch {
     // nothing is lost
   }
+}
+
+// What counting every round left behind came to: the loop's record as last read; "stopped" when the wait for a round's
+// lock was; or, as countRound has them, why something was not written or why the loop cannot go on.
+export type Left = { loop: LoopState } | "stopped" | { notWritten: string } | { unreadable: string };
+
+// Closes and counts every round the loop's record names without a totals row, in its order, up to the first that cannot be
+// read or written. The rounds' folder is looked over first: with anything unexpected in it nothing is written or removed.
+// `time` gives countRound's time as each round is counted; `signal` is closeRound's, so never the run's own stop signal.
+export async function countLeft(
+  loops: string, id: string, time: () => number | "working", signal: AbortSignal, hooks: RecordHooks = {},
+): Promise<Left> {
+  let loop = readCounting(recordFolder(loops, id));
+  if ("unreadable" in loop) return loop;
+  try {
+    lookOver(recordFolder(loops, id), [...loop.uncounted, ...loop.totals.map((row) => row.id)]);
+  } catch (err) {
+    return { unreadable: errorText(err) };
+  }
+  for (const round of loop.uncounted) {
+    let closed: Closed;
+    try {
+      closed = await closeRound(loops, id, round, signal, hooks);
+    } catch (err) {
+      return { notWritten: errorText(err) };
+    }
+    if (closed === "stopped" || (closed !== "notThere" && "unreadable" in closed)) return closed;
+    const got = countRound(loops, id, round, closed, { time: time() }, hooks);
+    if (!("counted" in got)) return got;
+    loop = got.loop;
+  }
+  return { loop };
+}
+
+// Throws unless `rounds` in this loop's folder is a real folder, or not there, and holds nothing but real folders with the
+// names of rounds its record names; one counted already can still be there (removeRound). Kinds are read from the listing
+// of the folder above: lstat follows a junction that names its drive by ID (src/core/sessions.ts).
+function lookOver(folder: string, named: string[]): void {
+  const rounds = readdirSync(folder, { withFileTypes: true }).find((e) => e.name === "rounds");
+  if (!rounds) return;
+  const dir = path.join(folder, "rounds");
+  realFolder(rounds, dir);
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const at = path.join(dir, e.name);
+    realFolder(e, at);
+    if (!named.includes(e.name)) throw new Error(`${at} is not a round of this loop`);
+  }
+}
+
+function realFolder(e: Dirent, at: string): void {
+  if (e.isSymbolicLink()) throw new Error(`${at} is a link`);
+  if (!e.isDirectory()) throw new Error(`${at} is not a folder`);
 }
 
 // The names of everything in this folder, of any kind; none when it is not there.

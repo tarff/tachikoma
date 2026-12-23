@@ -1,18 +1,21 @@
-import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import {
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync, writeSync,
+} from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import { ownNewLoop } from "../../src/core/loopOwner.js";
 import {
   addRow, createRecord, type HandedRow, type LoopOptions, type LoopState, readLoop, readRound, recordFile, type RecordHooks,
   type RoundHow, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
-import { type Closed, closeRound, countRound, type Counted, makeRound } from "../../src/core/timerLoop.js";
+import { type Closed, closeRound, countLeft, countRound, type Counted, makeRound } from "../../src/core/timerLoop.js";
+import { system32 } from "../../src/exec/env.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { fileTempDir, tempDir } from "../helpers.js";
 
-// Release 13a plan, part 2a, pieces 3 and 4 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a product
+// Release 13a plan, part 2a, pieces 3 to 5 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a product
 // setting.
 
 const CHILD = path.resolve("tests/core/loopOwner-child.ts");
@@ -561,5 +564,205 @@ describe("counting a timer loop's round", () => {
     expect(lockIs(id, round)).toBe("free");
     await counted(id, round);
     expect(there(id, round)).toBe(false);
+  });
+
+  describe("counting every round left behind", () => {
+    const left = (
+      id: string, time: () => number | "working" = () => "working", hooks?: RecordHooks, signal = new AbortController().signal,
+    ) => countLeft(LOOPS, id, time, signal, hooks);
+    const roundsOf = (id: string) => path.join(recordFolder(LOOPS, id), "rounds");
+    // Every file and folder under this one, links not followed, with what each file holds.
+    const under = (dir: string) =>
+      readdirSync(dir, { recursive: true, withFileTypes: true })
+        .map((e) => [path.join(e.parentPath, e.name), e.isFile() ? readFileSync(path.join(e.parentPath, e.name), "utf8") : ""])
+        .sort();
+    // A link at `at` to `to`, both in folders of the test's own; the link itself is removed after the test.
+    function link(to: string, at: string, kind: "junction" | "file" = "junction") {
+      symlinkSync(to, at, kind);
+      onTestFinished(() => unlinkSync(at));
+    }
+    // What a round that ran leaves, in a folder outside the loop's, for a link to lead to.
+    function outside(round: string): string {
+      const folder = path.join(tempDir("tachi-timerloop-out-"), round);
+      mkdirSync(folder);
+      const own = [{ row: "handed", id: round, ...HANDED }, BEGAN, ...ONE, end("finished")];
+      writeFileSync(recordFile(folder), own.map(line).join(""));
+      return folder;
+    }
+    // Asked to count, reports this fault, with nothing in the loop's folder or in its locks' changed.
+    async function refused(id: string, fault: string) {
+      const before = [under(recordFolder(LOOPS, id)), existsSync(path.join(LOOPS, "locks", id))];
+      expect(await left(id)).toEqual({ unreadable: fault });
+      expect([under(recordFolder(LOOPS, id)), existsSync(path.join(LOOPS, "locks", id))]).toEqual(before);
+    }
+
+    it("counts one that was closed and one that was only named, both once, in the record's order", async () => {
+      const id = loop();
+      const first = ran(id, BEGAN, ...ONE, end("finished"), { row: "closed" });
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 2, id: "a-round", time: 5 });
+      const got = await left(id);
+      expect(got).toEqual({ loop: state(id) });
+      expect(got).toMatchObject({ loop: { uncounted: [], roundsUsed: 1, used: { requests: 1, units: 7, time: 15 } } });
+      expect(totals(id).map((row) => [row.id, row.how])).toEqual([[first, "finished"], ["a-round", "notStarted"]]);
+      expect(readdirSync(roundsOf(id))).toEqual([]);
+    });
+
+    it("changes nothing when it is run again", async () => {
+      const id = loop();
+      ran(id, BEGAN, ...ONE, end("finished"));
+      const first = await left(id);
+      const before = under(recordFolder(LOOPS, id));
+      expect(await left(id)).toEqual(first);
+      expect(under(recordFolder(LOOPS, id))).toEqual(before);
+    });
+
+    it("gives the loop's record of a loop with no round yet", async () => {
+      const id = loop();
+      expect(await left(id)).toEqual({ loop: state(id) });
+    });
+
+    it("reads the loop's time anew for each round in real clock time", async () => {
+      const id = loop();
+      ran(id, BEGAN, ...ONE, end("finished"));
+      ran(id, BEGAN, end("failed"));
+      let now = 100;
+      await left(id, () => (now += 10));
+      expect(totals(id).map((row) => row.time)).toEqual([110, 120]);
+    });
+
+    it("accepts the folder of a round that is counted already", async () => {
+      const id = loop();
+      const counted = ran(id, BEGAN, ...ONE, end("finished"));
+      await expect(count(id, counted, undefined, cutAfter("totals"))).rejects.toThrow("cut");
+      const next = ran(id, BEGAN, ...ONE, end("finished"));
+      expect(there(id, counted)).toBe(true);
+      expect(await left(id)).toMatchObject({ loop: { uncounted: [], used: { requests: 2 } } });
+      expect(totals(id).map((row) => row.id)).toEqual([counted, next]);
+    });
+
+    it("reports a folder nobody named, and counts no named round beside it either", async () => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      const stray = path.join(roundsOf(id), "stray");
+      mkdirSync(stray, { recursive: true });
+      await refused(id, `${stray} is not a round of this loop`);
+    });
+
+    it("reports a link in a named round's place, without following it", async () => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 2, id: "b-round", time: 5 });
+      const target = outside("b-round");
+      const before = under(target);
+      mkdirSync(roundsOf(id));
+      const at = path.join(roundsOf(id), "b-round");
+      link(target, at);
+      await refused(id, `${at} is a link`);
+      expect(under(target)).toEqual(before);
+    });
+
+    it("reports a link to a file in a named round's place", async (ctx) => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      mkdirSync(roundsOf(id));
+      const at = path.join(roundsOf(id), "a-round");
+      try {
+        link(recordFile(outside("a-round")), at, "file");
+      } catch {
+        return ctx.skip("this machine cannot make a link to a file without more rights");
+      }
+      await refused(id, `${at} is a link`);
+    });
+
+    it("reports a file in a named round's place", async () => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      mkdirSync(roundsOf(id));
+      const at = path.join(roundsOf(id), "a-round");
+      writeFileSync(at, "mine");
+      await refused(id, `${at} is not a folder`);
+    });
+
+    it("reports a link in place of the rounds, with nothing behind it read or changed", async () => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      const target = path.dirname(outside("a-round"));
+      writeFileSync(path.join(target, "stray"), "mine"); // what a look behind the link would report instead
+      const before = under(target);
+      link(target, roundsOf(id));
+      await refused(id, `${roundsOf(id)} is a link`);
+      expect(under(target)).toEqual(before);
+    });
+
+    // lstat does not see such a junction as a link, and follows it; made as tests/tools/files.test.ts makes one.
+    it.runIf(process.platform === "win32")("reports a junction that names its drive by ID in place of the rounds", async () => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      const target = realpathSync.native(path.dirname(outside("a-round")));
+      const before = under(target);
+      const volume = execFileSync(system32("mountvol.exe"), [target.slice(0, 2), "/L"], { encoding: "utf8" }).trim();
+      execFileSync(system32("cmd.exe"), ["/c", "mklink", "/J", roundsOf(id), volume + target.slice(3)]);
+      onTestFinished(() => void execFileSync(system32("cmd.exe"), ["/c", "rmdir", roundsOf(id)]));
+      await refused(id, `${roundsOf(id)} is a link`);
+      expect(under(target)).toEqual(before);
+    });
+
+    it("reports a file in place of the rounds", async () => {
+      const id = loop();
+      addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+      writeFileSync(roundsOf(id), "mine");
+      await refused(id, `${roundsOf(id)} is not a folder`);
+    });
+
+    it("reports a loop's record that cannot be read", async () => {
+      const id = loop();
+      const file = recordFile(recordFolder(LOOPS, id));
+      writeFileSync(file, "damaged\n");
+      await refused(id, `${file}, line 1: not a row of this record`);
+    });
+
+    it("never looks at the locks beside the records", async () => {
+      const id = loop();
+      ran(id, BEGAN, ...ONE, end("finished"));
+      const target = outside("a-round");
+      const locksOf = path.join(LOOPS, "locks", id, "rounds");
+      mkdirSync(path.join(locksOf, "stray"));
+      link(target, path.join(locksOf, "a-link"));
+      expect(await left(id)).toMatchObject({ loop: { uncounted: [] } });
+      expect(readdirSync(locksOf)).toEqual(expect.arrayContaining(["stray", "a-link"]));
+    });
+
+    it("stops at the first round that cannot be read, those before it counted and it left as it was", async () => {
+      const id = loop();
+      const first = ran(id, BEGAN, ...ONE, end("finished"));
+      const damaged = make(id);
+      const last = ran(id, BEGAN, ...ONE, end("finished"));
+      const file = recordFile(roundFolder(LOOPS, id, damaged));
+      writeFileSync(file, "damaged\n");
+      expect(await left(id)).toEqual({ unreadable: `${file}, line 1: not a row of this record` });
+      expect(totals(id).map((row) => row.id)).toEqual([first]);
+      expect(readFileSync(file, "utf8")).toBe("damaged\n");
+      expect(rows(roundFolder(LOOPS, id, last)).at(-1)).toBe("round ended"); // not closed
+    });
+
+    it.each(["closed", "totals"])("stops when a round's %s row cannot be written", async (kind) => {
+      const id = loop();
+      const both = [ran(id, BEGAN, ...ONE, end("finished")), ran(id, BEGAN, ...ONE, end("finished"))];
+      const write: RecordHooks["write"] = (fd, bytes, from, length, at) => {
+        if (bytes.includes(`{"row":"${kind}"`)) throw new Error("disk full");
+        return writeSync(fd, bytes, from, length, at);
+      };
+      expect(await left(id, undefined, { write })).toEqual({ notWritten: "disk full" });
+      expect(state(id)).toMatchObject({ uncounted: both, used: { requests: 0 } });
+      expect(rows(roundFolder(LOOPS, id, both[1]!)).at(-1)).toBe("round ended"); // not closed
+      expect(await left(id)).toMatchObject({ loop: { uncounted: [], used: { requests: 2, units: 14 } } });
+    });
+
+    it("says it was stopped when the signal it is given fires, nothing counted", async () => {
+      const id = loop();
+      const round = ran(id, BEGAN, ...ONE, end("finished"));
+      expect(await left(id, undefined, undefined, AbortSignal.abort())).toBe("stopped");
+      expect(state(id).uncounted).toEqual([round]);
+    });
   });
 });
