@@ -2663,8 +2663,12 @@ describe("a loop's cost limit alone", () => {
 });
 
 // Release 13a plan, part 2a, piece 10 (its C2 to C5): what a timer loop's round decides for itself. The seven safety options,
-// as a loop's start row saves them, are the hand-over's.
-const HANDED: SafetyOptions = {
+// as a loop's start row saves them, are the hand-over's. `locked`: what would change a value given in throws.
+const locked = <T>(value: T): T => {
+  if (typeof value === "object" && value !== null) Object.values(value).forEach(locked);
+  return Object.freeze(value);
+};
+const HANDED: SafetyOptions = locked({
   mode: "never",
   sandbox: "copy",
   network: "sites",
@@ -2672,11 +2676,11 @@ const HANDED: SafetyOptions = {
   sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
   dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
   timeCounts: "wall",
-};
+});
 
 describe("a round's settings", () => {
   // What the file says now, each of the seven another way, with entries that are not the loop's.
-  const FILE: Settings = {
+  const FILE: Settings = locked({
     lead: "openai:a",
     worker: "openai:b",
     maxTasks: 3,
@@ -2686,9 +2690,9 @@ describe("a round's settings", () => {
     network: "on",
     allowedSites: [{ name: "example.org", port: 8443 }],
     sandboxLimits: { memory: "1g", cpus: 1, pids: 50 },
-    dangerousCommands: { add: ["npm publish"], off: [] },
+    dangerousCommands: { add: ["npm publish"], off: ["sending files out"] },
     timeLimitCounts: "working",
-  };
+  });
 
   it("has the loop's seven safety options over the file's, and everything else as the file has it", () => {
     expect(roundSettings(FILE, HANDED)).toStrictEqual({
@@ -2733,7 +2737,7 @@ describe("a round's settings", () => {
 
   it("takes the file's entry away where the loop had none, and leaves the file's settings themselves as they were", () => {
     const file = structuredClone(FILE);
-    const settings = roundSettings(file, { ...HANDED, sandboxLimits: null, dangerousCommands: null });
+    const settings = roundSettings(file, locked({ ...HANDED, sandboxLimits: null, dangerousCommands: null }));
     expect(settings).not.toHaveProperty("sandboxLimits");
     expect(settings).not.toHaveProperty("dangerousCommands");
     expect(settings.lead).toBe("openai:a");
@@ -2946,6 +2950,8 @@ describe("a round's end", () => {
   it("says W21 when only its last row could not be written, whatever the ending was", async () => {
     expect(await ending({ lost: "disk full" })).toEqual([{ told: "finished" }, "leaving", "finish", W21]);
     expect(await ending({ blocked: "free", lost: "disk full" })).toEqual([{ told: "free" }, FREE_REQUEST, "leaving", "finish", W21]);
+    expect(await ending({ pressed: true, lost: "disk full" })).toEqual([{ told: "stopped" }, "leaving", "finish", W21]);
+    expect(await ending({ blocked: "loopGone", lost: "disk full" })).toEqual([{ told: "loopGone" }, GONE, "leaving", "finish", W21]);
   });
 
   it("says W21 once, with the first error, when the ledger and the last row both failed, with one error or two", async () => {

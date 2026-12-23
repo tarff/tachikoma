@@ -316,8 +316,8 @@ export function roundEnding(o: {
 }
 
 // The end of a timer loop's round, the last thing its launch does (part 2a, C4 and C5): gives the owner the ending, says
-// the ledger's line where that is the ending, and finishes the owner. The loop's process says every other line. A record
-// that failed is said once, with the first error.
+// the ledger's line where that is the ending, and finishes the owner. A record that failed is said once, with the first
+// error.
 export async function roundEnd(o: Omit<Parameters<typeof roundEnding>[0], "blocked"> & {
   ledger: Pick<Ledger, "blocked" | "mayStart">;
   owner: Pick<Round, "ended" | "finish">;
