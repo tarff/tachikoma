@@ -13,6 +13,7 @@ import {
   type LoopLimits,
   type LoopOptions,
   type LoopState,
+  type ReadAfresh,
   readLoop,
   readRound,
   recordFile,
@@ -80,7 +81,7 @@ const start = (limits: Partial<LoopLimits> = {}, more: Partial<StartRow> = {}): 
   options: BARE,
   ...more,
 });
-const timer = (limits: Partial<LoopLimits> = {}) => start(limits, { repeat: { every: { shortest: 60_000, longest: null } } });
+const timer = (limits: Partial<LoopLimits> = {}) => start(limits, { repeat: { every: { shortest: 60_000, longest: null }, typed: [] } });
 const handed = (more: Partial<HandedRow> = {}): HandedRow => {
   const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = FULL;
   return {
@@ -90,6 +91,7 @@ const handed = (more: Partial<HandedRow> = {}): HandedRow => {
     range: { shortest: 600_000, longest: 7_200_000 },
     rounds: true,
     limits: { time: 1000, requests: 2, cost: D },
+    deadline: null,
     note: "start with the oldest",
     options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },
     ...more,
@@ -151,7 +153,7 @@ describe("a loop's record: its rows", () => {
       { row: "running again", limits: { ...NO_LIMITS, rounds: 8 }, time: 9 }, begun(2), CHECK, checked(1), { row: "expiring" },
     ];
     const every: Row[] = [
-      start({}, { repeat: { every: { shortest: 600_000, longest: 7_200_000 } } }), RUNNING, begun(1, "r1"),
+      start({}, { repeat: { every: { shortest: 600_000, longest: 7_200_000 }, typed: ["lead", "memory"] } }), RUNNING, begun(1, "r1"),
       totals("r1", "finished", { used: { requests: 2, units: 3, unknown: 1, time: 4, counted: [{ id: "t1", units: 3 }] }, wait: 700_000, note: "n" }),
     ];
     const ofRound: Row[] = [
@@ -373,7 +375,7 @@ describe("a loop's record: the saved options", () => {
     for (const part of ["memory", "cpus", "pids"]) {
       expect(changed((row) => delete row.options.sandboxLimits[part])).toThrow(`options.sandboxLimits.${part} is missing`);
     }
-    expect(changed((row) => (row.repeat = { every: { shortest: 5 } }))).toThrow("repeat.every.longest is missing");
+    expect(changed((row) => (row.repeat = { every: { shortest: 5 }, typed: [] }))).toThrow("repeat.every.longest is missing");
     expect(changed((row) => (row.options.sandboxLimits.cpus = "2"))).toThrow("options.sandboxLimits.cpus is not valid");
     for (const value of [0, -1, 1.5, "5"]) expect(changed((row) => (row.limits.rounds = value))).toThrow("limits.rounds is not valid");
   });
@@ -385,7 +387,7 @@ describe("a loop's record: the saved options", () => {
       [{ options: { ...FULL, memory: { use: "/opt/m", env: secret } } }, "options.memory.env is not known"],
       [{ options: { ...FULL, sandboxLimits: { memory: "4g", cpus: null } } }, "options.sandboxLimits.pids is missing"],
       [{ options: { ...FULL, sandboxLimits: { memory: undefined, cpus: null, pids: null } } }, "options.sandboxLimits.memory is not valid"],
-      [{ repeat: { every: { shortest: 5 } } }, "repeat.every.longest is missing"],
+      [{ repeat: { every: { shortest: 5 }, typed: [] } }, "repeat.every.longest is missing"],
       [{ options: { ...FULL, sandboxLimits: { memory: "4g", cpus: null, pids: null, token: secret } } }, "options.sandboxLimits.token is not known"],
       [{ options: { ...FULL, allowedSites: [{ name: "a.example", port: 443, key: secret }] } }, "options.allowedSites[0].key is not known"],
       [{ apiKey: secret }, "apiKey is not known"],
@@ -406,6 +408,37 @@ describe("a loop's record: the saved options", () => {
       expect(add).not.toThrow(secret);
     }
     expect(text(folder)).toBe(before);
+  });
+
+  // Release 13a, part 2a: a timer loop's start row also names the read-afresh options that were typed as a flag.
+  it("gives back which options were typed for a timer loop: all eight, one, and none", () => {
+    for (const typed of [["lead", "fallback", "worker", "judge", "workers", "effort", "maxTasks", "memory"], ["fallback"], []] as ReadAfresh[][]) {
+      const first = start({}, { repeat: { every: { shortest: 60_000, longest: null }, typed } });
+      expect(loop(record(first)).start).toEqual(first);
+    }
+  });
+
+  it("fails to read a timer loop's start row without that list, or with a name in it that is none of the eight", () => {
+    const every = { shortest: 60_000, longest: null };
+    expect(changed((row) => (row.repeat = { every }))).toThrow("line 1: repeat.typed is missing");
+    expect(changed((row) => (row.repeat = { every, typed: null }))).toThrow("line 1: repeat.typed is not valid");
+    for (const name of ["search", "mode", "json", "toString", "", 7]) {
+      const read = changed((row) => (row.repeat = { every, typed: ["lead", name] }));
+      expect(read, `${name}`).toThrow("line 1: repeat.typed[1] is not valid");
+    }
+  });
+
+  it("writes and reads an until-done loop's start row as stage 1 did, and refuses one that holds the list", () => {
+    // Written by the code of commit 9780afcb.
+    const line =
+      '{"row":"start","id":"loop-1","name":null,"prompt":"fix the tests","repeat":{"until":"npm test"},' +
+      '"limits":{"rounds":null,"time":null,"requests":null,"cost":null},"options":{"lead":"openai:a","fallback":null,"worker":null,"judge":null,"workers":[],"effort":null,"mode":"never","sandbox":"copy","network":"sites",' +
+      '"allowedSites":[],"sandboxLimits":null,"dangerousCommands":null,"maxTasks":3,"memory":"own","search":false,"timeCounts":"wall"}}';
+    const { id, folder } = place(start());
+    createRecord(LOOPS, id, start());
+    expect(text(folder)).toBe(`${line}\n`);
+    expect(loop(folder).start).toEqual(JSON.parse(line));
+    expect(changed((row) => (row.repeat.typed = []))).toThrow("line 1: repeat.typed is not known");
   });
 
   it("holds a server entry added to the file by hand to be a record that cannot be read", () => {
@@ -618,6 +651,34 @@ describe("a round's record", () => {
     const { network: _, ...rest } = handed().options;
     expect(made({ options: rest })).toThrow("options.network is missing");
     expect(made({ range: null, note: null, limits: { time: null, requests: null, cost: null } })).not.toThrow();
+  });
+});
+
+// Release 13a, part 2a: the moment the loop's time limit ends, a clock reading, handed over with real clock time.
+describe("a round's record: the deadline it is handed", () => {
+  const WORKING = { ...handed().options, timeCounts: "working" as const };
+  const NO_TIME = { time: null, requests: 2, cost: null };
+
+  it("reads back, and as none, also beside a time limit in real clock time", () => {
+    for (const more of [
+      { deadline: 1_800_000_000_000 }, { deadline: null }, { deadline: null, options: WORKING }, { deadline: null, limits: NO_TIME },
+    ]) {
+      const first = handed(more);
+      expect(round(record(first)).handed).toEqual(first);
+    }
+  });
+
+  it.each<[string, object, string]>([
+    ["left out", { deadline: undefined }, "missing"],
+    ["no clock reading", { deadline: 1.5 }, "not valid"],
+    ["there with no time limit", { deadline: 1_800_000_000_000, limits: NO_TIME }, "not valid"],
+    ["there with time counted as working time", { deadline: 1_800_000_000_000, options: WORKING }, "not valid"],
+  ])("cannot be read when it is %s, nor be written", (_, more, why) => {
+    const folder = record(handed());
+    const bad = { ...handed(), ...more } as HandedRow;
+    put(folder, `${JSON.stringify(bad)}\n`); // which leaves out an undefined field
+    expect(() => readRound(folder)).toThrow(`line 1: deadline is ${why}`);
+    expect(() => record(bad)).toThrow("cannot be written: deadline is not valid");
   });
 });
 

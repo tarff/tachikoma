@@ -3,8 +3,8 @@
 // "resume" or "round"; <given> is a first launch's start row as JSON, a round's id, or "-". It does the steps in order,
 // then lets Node end by itself, so what keeps it running shows. A step is one of:
 // - make: makes the owner, printing "made", the answer it got in its place, or "threw <message>".
-// - running, again=<limits as JSON>, ended=<how>[,<reason>], finish: the owner's own calls; finish prints what it gives,
-//   and one of the first two that throws prints "threw <message>".
+// - running, again=<limits as JSON>, ended=<how>[,<reason>], keep, finish: the owner's own calls; finish prints what it
+//   gives, an object as JSON, and one of the first two that throws prints "threw <message>".
 // - row=<a row as JSON>: adds a row to the record, as the loop's runner does.
 // - spend=<charge>: a request with this charge, printing what then blocks the ledger, or what refused it.
 // - time=<ms>, time=throws; stop=throws; fail=<row>: what the owner's clock, its stop and the writing of one row do next.
@@ -92,7 +92,11 @@ for (const step of steps) {
   else if (verb === "running") begin(() => (owner as NewLoop).running());
   else if (verb === "again") begin(() => (owner as ResumedLoop).runningAgain(JSON.parse(value)));
   else if (verb === "ended") owner.ended(...(value.split(",") as [LoopHow & RoundHow, string?]));
-  else if (verb === "finish") console.log(await owner.finish());
+  else if (verb === "keep") (owner as NewLoop | ResumedLoop).keep();
+  else if (verb === "finish") {
+    const end = await owner.finish();
+    console.log(typeof end === "string" ? end : JSON.stringify(end));
+  }
   else if (verb === "row") addRow(owner.folder, JSON.parse(value));
   else if (verb === "spend") console.log(spend(value === "unknown" ? value : Number(value)));
   else if (verb === "time") time = value === "throws" ? value : Number(value);

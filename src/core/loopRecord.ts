@@ -49,6 +49,8 @@ export type SafetyOptions = Pick<
   LoopOptions,
   "mode" | "sandbox" | "network" | "allowedSites" | "sandboxLimits" | "dangerousCommands" | "timeCounts"
 >;
+// The ones a timer loop's rounds read afresh, unless they were typed as a flag (R9). Search is saved but not one of them.
+export type ReadAfresh = Exclude<keyof LoopOptions, keyof SafetyOptions | "search">;
 
 // Each limit in the budget's units (BudgetOptions), rounds as a count; null where there is none.
 export type LoopLimits = Record<LoopLimit, number | null>;
@@ -60,18 +62,20 @@ export type LoopHow = Exclude<keyof typeof HOW, "cutOff">;
 export type RoundHow =
   | "finished" | "failed" | "stuck" | LimitKind | "unknown" | "free" | "local" | "noRequest" | "stopped" | "loopGone" | "notWritten";
 
-// `name`: the -n name. `repeat`: the kind of loop, with its check command, or its interval (`longest` null) or range.
+// `name`: the -n name. `repeat`: the kind of loop, with its check command, or its interval (`longest` null) or range
+// and the read-afresh options typed as a flag, whose values are in `options`; an empty list when none was.
 export interface StartRow {
   row: "start";
   id: string;
   name: string | null;
   prompt: string;
-  repeat: { until: string } | { every: { shortest: number; longest: number | null } };
+  repeat: { until: string } | { every: { shortest: number; longest: number | null }; typed: ReadAfresh[] };
   limits: LoopLimits;
   options: LoopOptions;
 }
 // What a round is handed (R5): the range when the model may choose the wait, whether the loop has a rounds limit, the
-// limits that are left, and the note of the round before.
+// limits that are left, the moment the loop's time limit ends, and the note of the round before. `deadline` is a clock
+// reading, only ever there with a time limit counted in real clock time.
 export interface HandedRow {
   row: "handed";
   id: string;
@@ -79,6 +83,7 @@ export interface HandedRow {
   range: { shortest: number; longest: number } | null;
   rounds: boolean;
   limits: Record<LimitKind, number | null>;
+  deadline: number | null;
   note: string | null;
   options: SafetyOptions;
 }
@@ -185,6 +190,8 @@ const OPTIONS: Checks<LoopOptions> = {
   search: flag,
 };
 
+const TYPED = among<ReadAfresh>({ lead: 1, fallback: 1, worker: 1, judge: 1, workers: 1, effort: 1, maxTasks: 1, memory: 1 });
+
 const BUDGET_LIMITS: Checks<Record<LimitKind, number>> = { time: orNone(positive), requests: orNone(positive), cost: orNone(positive) };
 const LIMITS = object({ rounds: orNone(positive), ...BUDGET_LIMITS });
 const COUNTED = object({ id: text, units: count });
@@ -207,7 +214,11 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
     id: named,
     name: orNone(text),
     prompt: text,
-    repeat: either("until", object({ until: text }), object({ every: object({ shortest: positive, longest: orNone(positive) }) })),
+    repeat: either(
+      "until",
+      object({ until: text }),
+      object({ every: object({ shortest: positive, longest: orNone(positive) }), typed: list(TYPED) }),
+    ),
     limits: LIMITS,
     options: object(OPTIONS),
   },
@@ -234,6 +245,7 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
     range: orNone(object({ shortest: positive, longest: positive })),
     rounds: flag,
     limits: object(BUDGET_LIMITS),
+    deadline: orNone(count),
     note: orNone(text),
     options: object(SAFETY),
   },
@@ -243,11 +255,16 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
   closed: {},
 };
 
+// A deadline is only for a time limit in real clock time: working time does not run between a loop's rounds.
+const deadlineFits = ({ deadline, limits, options }: HandedRow) =>
+  deadline === null || (limits.time !== null && options.timeCounts === "wall");
+
 // What keeps a value from being a row, or undefined when it is one.
 function wrongWith(value: unknown): string | undefined {
   const kind = (value as Partial<Row> | null | undefined)?.row;
   if (typeof kind !== "string" || !Object.hasOwn(ROWS, kind)) return "not a row of this record";
-  return object({ row: named, ...ROWS[kind] })(value)?.slice(1);
+  const wrong = object({ row: named, ...ROWS[kind] })(value)?.slice(1);
+  return wrong ?? (kind === "handed" && !deadlineFits(value as HandedRow) ? "deadline is not valid" : undefined);
 }
 
 export const recordFile = (folder: string) => path.join(folder, "record.jsonl");

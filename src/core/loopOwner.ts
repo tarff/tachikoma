@@ -26,8 +26,8 @@ export interface OwnerOptions {
 }
 
 // How finish() left the record. A loop's: "finished", its record removed (one that could not be is removed by the next
-// process to look, tidyLoop); "unfinished", its ending or its time written; "neverRan", which leaves none for a first launch, and a
-// resume's as it was; "notWritten", which the owner has said. W20 is for "unfinished" and "notWritten".
+// process to look, tidyLoop); "unfinished", its ending or its time written, or its record kept as it is (keep);
+// "neverRan", which leaves none for a first launch, and a resume's as it was; "notWritten", which the owner has said. W20 is for "unfinished" and "notWritten".
 export type LoopEnd = "finished" | "unfinished" | "neverRan" | "notWritten";
 
 interface Owner<How, End> {
@@ -40,15 +40,19 @@ interface Owner<How, End> {
 }
 export interface LoopOwner extends Owner<LoopHow, LoopEnd> {
   lock: OsLock; // for removeRecord and tidyLoop, which ask for it; never let go
+  // Told when a record of the loop cannot be read or gone on with, a round's included: from then on the finalizer reads,
+  // writes, removes and says nothing, and gives "unfinished". The ledger is left as it is.
+  keep(): void;
 }
 // Each writes its row and readies the ledger, or throws with the ledger not ready: the loop has then not run.
 export type NewLoop = LoopOwner & { running(): void };
 export type ResumedLoop = LoopOwner & { runningAgain(limits: LoopLimits): void };
-export interface Round extends Owner<RoundHow, Promise<"written" | "notWritten">> {
+export interface Round extends Owner<RoundHow, Promise<"written" | RoundMessage>> {
   handed: HandedRow;
 }
 
-// What a round tells its loop's process over their channel when its record cannot be written, with the error.
+// What a round tells its loop's process over their channel, and its own caller, when its record cannot be written, with
+// the error.
 export type RoundMessage = { notWritten: string };
 
 // A first launch's owner, its start row written and its ledger not ready. Throws when it cannot be made, and then leaves no
@@ -82,14 +86,14 @@ export function ownLoop(loops: string, id: string, o: OwnerOptions): ResumedLoop
 }
 
 // A round's owner, "began" written and its ledger ready; or why the round must not run: its lock's or its record's folder
-// is "missing", another process holds the lock, or the loop's process closed the record. Throws when "began" cannot be
-// written.
+// is "missing", as is a record handed to a round with another id, another process holds the lock, or the loop's process
+// closed the record. Throws when "began" cannot be written.
 export function ownRound(loops: string, id: string, round: string, o: Omit<OwnerOptions, "say">): Round | "busy" | "missing" | "closed" {
   const lock = take(roundLockFolder(loops, id, round));
   if (typeof lock === "string") return lock;
   const folder = roundFolder(loops, id, round);
   const state = readRound(folder);
-  if (state === "missing") return state;
+  if (state === "missing" || state.handed.id !== round) return "missing";
   if (state.closed) return "closed";
   const { handed } = state;
   const ledger = ledgerOn(folder, () => ({ ...handed.limits, rounds: handed.rounds || null }), o, 0);
@@ -115,7 +119,7 @@ export function ownRound(loops: string, id: string, round: string, o: Omit<Owner
       const error = end();
       if (error !== undefined) await tellLoop(error);
       if (process.connected) process.disconnect();
-      return error === undefined ? "written" : "notWritten";
+      return error === undefined ? "written" : { notWritten: error };
     },
   };
 }
@@ -157,9 +161,11 @@ function removeLeftover(folder: string): boolean {
 // What a first launch's owner and a resume's share. `neverRan`: what the finalizer does when `run` was never reached.
 function ownerOf(folder: string, lock: OsLock, limits: LimitsSet, neverRan: () => void, o: OwnerOptions) {
   let ran = false;
+  let kept = false;
   let how: LoopHow | undefined;
   const ledger = ledgerOn(folder, () => limits, o);
   const finish = once((): LoopEnd => {
+    if (kept) return "unfinished";
     if (!ran) {
       neverRan();
       return "neverRan";
@@ -191,6 +197,7 @@ function ownerOf(folder: string, lock: OsLock, limits: LimitsSet, neverRan: () =
     lock,
     ledger,
     ended: (now: LoopHow) => void (how = now),
+    keep: () => void (kept = true),
     finish,
     run(row: "running" | "running again", now: LoopLimits) {
       const time = ledger.time();

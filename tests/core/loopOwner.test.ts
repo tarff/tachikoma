@@ -22,7 +22,7 @@ const OPTIONS: LoopOptions = {
   timeCounts: "working",
 };
 const NO_LIMITS: LoopLimits = { rounds: null, time: null, requests: null, cost: null };
-const TIMER: StartRow["repeat"] = { every: { shortest: 60_000, longest: null } };
+const TIMER: StartRow["repeat"] = { every: { shortest: 60_000, longest: null }, typed: [] };
 const NOTHING = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
 
 // Everything a test started or took, stopped or let go after it, whether it passed or not.
@@ -79,7 +79,7 @@ function round(id: string, more: Partial<HandedRow> = {}, withLock = true): stri
   const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = OPTIONS;
   if (withLock) mkdirSync(roundLockFolder(LOOPS, id, "r1"), { recursive: true });
   createRecord(LOOPS, id, {
-    row: "handed", id: "r1", prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: 100 }, note: null,
+    row: "handed", id: "r1", prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: 100 }, deadline: null, note: null,
     options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts }, ...more,
   });
   return roundFolder(LOOPS, id, "r1");
@@ -303,6 +303,52 @@ describe("how a loop's owner ends", () => {
   });
 });
 
+// Release 13a, part 2a (C3): what the loop's process asks for once it has found a record it cannot read or go on with.
+describe("a loop's owner told to keep the record as it is", () => {
+  const counted: Later[] = [
+    { row: "round", n: 1, id: "r1", time: 0 }, { row: "totals", id: "r1", used: NOTHING, how: "finished", wait: null, note: null, time: 500 },
+  ];
+  const all = (folder: string) =>
+    readdirSync(folder, { recursive: true, withFileTypes: true })
+      .map((e) => [path.join(e.parentPath, e.name), e.isFile() && readFileSync(path.join(e.parentPath, e.name), "utf8")])
+      .sort();
+  const FAULTS: Record<string, (folder: string) => void> = {
+    "a record that reads finished, with a folder nobody named under rounds": (folder) => {
+      mkdirSync(path.join(folder, "rounds", "other"), { recursive: true });
+      writeFileSync(path.join(folder, "rounds", "other", "kept"), "kept");
+      expect(readLoop(folder)).toMatchObject({ state: "finished" });
+    },
+    "a record whose middle line is damaged": (folder) => {
+      const lines = text(folder).split("\n");
+      writeFileSync(recordFile(folder), [lines[0], "damaged", ...lines.slice(2)].join("\n"));
+      expect(() => readLoop(folder)).toThrow("line 2: not a row of this record");
+    },
+  };
+
+  it.each(Object.keys(FAULTS).flatMap((fault) => [[fault, "at finish()", "finish"], [fault, "only as the process exits", "exit=0"]]))(
+    "leaves %s, with every file as it was, %s",
+    async (fault, _, last) => {
+      const [given, go] = [start(newId(), { rounds: 1, time: 1000 }, TIMER), goFile()];
+      const folder = recordFolder(LOOPS, given.id);
+      const owner = first(given, "make", "running", ...counted.map(row), `wait=${go}`, "keep", "ended=failed", "time=1000", last!);
+      await owner.said("waiting");
+      FAULTS[fault!]!(folder);
+      const before = all(folder);
+      writeFileSync(go, "");
+      expect(await owner.ended).toEqual({
+        code: 0, errors: "", messages: [], lines: ["wrote start", "made", "wrote running", "waiting", ...(last === "finish" ? ["unfinished"] : [])],
+      });
+      expect(all(folder)).toEqual(before);
+    },
+  );
+
+  it("leaves a first launch's record too when told so before it ran", async () => {
+    const given = start(newId());
+    expect((await first(given, "make", "keep", "finish").ended).lines).toEqual(["wrote start", "made", "unfinished"]);
+    expect(rows(recordFolder(LOOPS, given.id))).toEqual([given]);
+  });
+});
+
 describe("a resume's owner", () => {
   it("leaves the record byte for byte as it was when it exits before running again", async () => {
     const [id, go] = [newId(), goFile()];
@@ -390,11 +436,11 @@ describe("a round's owner", () => {
     expect(rows(folder)[1]).toMatchObject({ row: "began", time: 0 });
   });
 
-  it("tells its loop's process first when its ending cannot be written, and still ends by itself", async () => {
+  it("tells its loop's process first when its ending cannot be written, gives the error, and still ends by itself", async () => {
     const id = newId();
     const folder = round(id);
     const owner = await startRound(id, "make", "fail=round ended", "ended=finished", "finish").ended;
-    expect(owner).toEqual({ code: 0, lines: ["wrote began", "made", "notWritten"], errors: "", messages: [{ notWritten: "disk full" }] });
+    expect(owner).toEqual({ code: 0, lines: ["wrote began", "made", '{"notWritten":"disk full"}'], errors: "", messages: [{ notWritten: "disk full" }] });
     expect(readRound(folder)).toMatchObject({ pid: expect.any(Number), ended: null });
   });
 
@@ -421,6 +467,16 @@ describe("a round's owner", () => {
     expect(said).toEqual([["missing"], ["missing"], ["closed"]]);
     expect(folders.map(text)).toEqual(before);
     expect(existsSync(roundLockFolder(LOOPS, noLock, "r1"))).toBe(false);
+  });
+
+  it("does not run, and writes nothing, when its record was handed to a round with another id", async () => {
+    const id = newId();
+    const folder = round(id);
+    writeFileSync(recordFile(folder), text(folder).replace('"id":"r1"', '"id":"r2"'));
+    const before = text(folder);
+    expect(readRound(folder)).toMatchObject({ handed: { id: "r2" } });
+    expect((await startRound(id, "make", "exit=0").ended).lines).toEqual(["missing"]);
+    expect(text(folder)).toBe(before);
   });
 
   it("does not run while another process holds its lock", async () => {
