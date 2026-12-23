@@ -1070,14 +1070,17 @@ describe("a timer loop's end", () => {
     failed?: boolean; // a counted round failed or was stuck
     pressed?: boolean;
     before?: string[]; // what the loop's rounds said already
+    blocked?: boolean; // the ledger, for the record
   };
   // Ends a loop whose rounds came to `candidate`. `did`: what the owner was given, then the lines, then the event, in order.
-  const ending = (candidate: LoopResult, { end = "unfinished", failed = false, pressed = false, before = [] }: Given = {}) => {
+  const ending = (candidate: LoopResult, given: Given = {}) => {
+    const { end = "unfinished", failed = false, pressed = false, before = [], blocked = false } = given;
     const did: unknown[] = [];
     const lines = loopLines((line) => did.push(line));
     for (const line of before) lines.say(line);
     const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => ({}) });
     ledger.ready();
+    if (blocked) ledger.block("notWritten", "disk full");
     const code = loopEnd({
       candidate, pressed, ledger, limit: undefined, id: ID, lines, timer: { failed },
       emit: (data) => did.push(data),
@@ -1104,6 +1107,10 @@ describe("a timer loop's end", () => {
   it("stays finished when finish() then fails, and does not say W21", () => {
     expect(ending("finished", { end: "notWritten" })).toEqual({ code: 0, did: [{ ended: "finished" }] });
     expect(ending("finished", { end: "notWritten", failed: true })).toEqual({ code: 1, did: [{ ended: "finished" }] });
+  });
+
+  it("stays finished, 0, and says nothing when the ledger is blocked for the record", () => {
+    expect(ending("finished", { end: "finished", blocked: true })).toEqual({ code: 0, did: [{ ended: "finished" }] });
   });
 
   it.each([
