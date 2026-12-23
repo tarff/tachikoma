@@ -11,6 +11,7 @@ import {
   type RoundHow, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import { type Closed, closeRound, countLeft, countRound, type Counted, makeRound } from "../../src/core/timerLoop.js";
+import { errorText } from "../../src/core/types.js";
 import { system32 } from "../../src/exec/env.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { fileTempDir, tempDir } from "../helpers.js";
@@ -630,14 +631,49 @@ describe("counting a timer loop's round", () => {
       expect(totals(id).map((row) => row.time)).toEqual([110, 120]);
     });
 
-    it("accepts the folder of a round that is counted already", async () => {
+    // A round whose totals row is there and whose folder is too, as a cut before its removal leaves it.
+    async function countedOnly(id: string): Promise<string> {
+      const round = ran(id, BEGAN, ...ONE, end("finished"));
+      await expect(count(id, round, undefined, cutAfter("totals"))).rejects.toThrow("cut");
+      return round;
+    }
+
+    it("removes the folder of a round that is counted already, adding nothing for it", async () => {
       const id = loop();
-      const counted = ran(id, BEGAN, ...ONE, end("finished"));
-      await expect(count(id, counted, undefined, cutAfter("totals"))).rejects.toThrow("cut");
+      const counted = await countedOnly(id);
       const next = ran(id, BEGAN, ...ONE, end("finished"));
       expect(there(id, counted)).toBe(true);
-      expect(await left(id)).toMatchObject({ loop: { uncounted: [], used: { requests: 2 } } });
+      const first = await left(id);
+      expect(first).toMatchObject({ loop: { uncounted: [], used: { requests: 2 } } });
       expect(totals(id).map((row) => row.id)).toEqual([counted, next]);
+      expect(readdirSync(roundsOf(id))).toEqual([]);
+      const before = under(recordFolder(LOOPS, id));
+      expect(await left(id)).toEqual(first);
+      expect(under(recordFolder(LOOPS, id))).toEqual(before);
+    });
+
+    it("keeps the folder of a round that is counted already when there is a fault", async () => {
+      const id = loop();
+      await countedOnly(id);
+      const stray = path.join(roundsOf(id), "stray"); // listed after the round where a listing goes by name
+      mkdirSync(stray);
+      await refused(id, `${stray} is not a round of this loop`);
+    });
+
+    // Windows keeps a folder that is some process's current one; elsewhere it goes.
+    it.runIf(process.platform === "win32")("goes on when the folder of a round counted already cannot be removed", async () => {
+      const id = loop();
+      const counted = await countedOnly(id);
+      const cwd = process.cwd();
+      process.chdir(roundFolder(LOOPS, id, counted));
+      try {
+        expect(await left(id)).toEqual({ loop: state(id) });
+        expect(there(id, counted)).toBe(true);
+      } finally {
+        process.chdir(cwd);
+      }
+      await left(id);
+      expect(there(id, counted)).toBe(false);
     });
 
     it("reports a folder nobody named, and counts no named round beside it either", async () => {
@@ -646,6 +682,15 @@ describe("counting a timer loop's round", () => {
       const stray = path.join(roundsOf(id), "stray");
       mkdirSync(stray, { recursive: true });
       await refused(id, `${stray} is not a round of this loop`);
+    });
+
+    it("counts no real round that is listed before a folder nobody named", async () => {
+      const id = loop();
+      const round = ran(id, BEGAN, ...ONE, end("finished"));
+      const stray = path.join(roundsOf(id), "stray"); // after any round's id where a listing goes by name, as on Windows
+      mkdirSync(stray);
+      await refused(id, `${stray} is not a round of this loop`);
+      expect(state(id).uncounted).toEqual([round]);
     });
 
     it("reports a link in a named round's place, without following it", async () => {
@@ -712,6 +757,38 @@ describe("counting a timer loop's round", () => {
       addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
       writeFileSync(roundsOf(id), "mine");
       await refused(id, `${roundsOf(id)} is not a folder`);
+    });
+
+    describe("with `rounds` in another letter case", () => {
+      // A loop with one round named, and `Rounds` in its folder, which the test makes.
+      function other(ctx: { skip: (note: string) => void }) {
+        const id = loop();
+        addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: "a-round", time: 5 });
+        if (!existsSync(path.join(LOOPS, id.toUpperCase()))) ctx.skip("letter case counts in this machine's temporary folder");
+        return { id, at: path.join(recordFolder(LOOPS, id), "Rounds") };
+      }
+
+      it("reports a link, with nothing behind it read or changed", async (ctx) => {
+        const { id, at } = other(ctx);
+        const target = path.dirname(outside("a-round"));
+        const before = under(target);
+        link(target, at);
+        await refused(id, `${at} is a link`);
+        expect(under(target)).toEqual(before);
+      });
+
+      it("reports a file", async (ctx) => {
+        const { id, at } = other(ctx);
+        writeFileSync(at, "mine");
+        await refused(id, `${at} is not a folder`);
+      });
+
+      it("reports a folder nobody named inside", async (ctx) => {
+        const { id, at } = other(ctx);
+        const stray = path.join(at, "stray");
+        mkdirSync(stray, { recursive: true });
+        await refused(id, `${stray} is not a round of this loop`);
+      });
     });
 
     it("reports a loop's record that cannot be read", async () => {
@@ -793,6 +870,40 @@ describe("counting a timer loop's round", () => {
       const round = ran(id, BEGAN, ...ONE, end("finished"));
       expect(await left(id, undefined, undefined, AbortSignal.abort())).toEqual({ loop: state(id), cut: "stopped" });
       expect(state(id).uncounted).toEqual([round]);
+    });
+
+    it("gives the loop's record with a round counted before the wait for the next one's lock was stopped", async () => {
+      const id = loop();
+      ran(id, BEGAN, ...ONE, end("finished"));
+      const second = ran(id, BEGAN, ...ONE, end("finished"));
+      const lock = makeAndTake(roundLockFolder(LOOPS, id, second));
+      if (lock === "busy") throw new Error("the lock is held");
+      locks.push(lock);
+      const own = new AbortController();
+      const written: RecordHooks["written"] = (row) => {
+        if (row.row === "totals") setImmediate(() => own.abort()); // by then the second round's lock is waited for
+      };
+      const got = await left(id, undefined, { written }, own.signal);
+      expect(got).toEqual({ loop: state(id), cut: "stopped" });
+      expect(got).toMatchObject({ loop: { uncounted: [second], used: { requests: 1, time: 15 } } });
+    });
+
+    it("gives the system's error when the next round's lock cannot be taken, the one before it counted", async () => {
+      const id = loop();
+      ran(id, BEGAN, ...ONE, end("finished"));
+      const second = ran(id, BEGAN, ...ONE, end("finished"));
+      mkdirSync(path.join(roundLockFolder(LOOPS, id, second), "use.lock"));
+      let error = "";
+      try {
+        lockIs(id, second);
+      } catch (err) {
+        error = errorText(err);
+      }
+      expect(error).not.toBe("");
+      const got = await left(id);
+      expect(got).toEqual({ loop: state(id), cut: { notWritten: error } });
+      expect(got).toMatchObject({ loop: { uncounted: [second], used: { requests: 1, time: 15 } } });
+      expect(rows(roundFolder(LOOPS, id, second)).at(-1)).toBe("round ended"); // not closed
     });
   });
 });

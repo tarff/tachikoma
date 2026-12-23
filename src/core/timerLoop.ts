@@ -141,7 +141,8 @@ function readCounting(folder: string): LoopState | { unreadable: string } {
   }
 }
 
-// Removes a counted round's folder. One that cannot be removed goes with the loop's record: the round is counted already.
+// Removes a counted round's folder. One that cannot be removed is tried again by the next countLeft, and goes with the loop's
+// record at the latest: the round is counted already.
 function removeRound(folder: string): void {
   try {
     rmSync(folder, { recursive: true, force: true });
@@ -157,17 +158,20 @@ export type Left = { loop: LoopState; cut?: "stopped" | { notWritten: string } }
 
 // Closes and counts every round the loop's record names without a totals row, in its order, up to the first that cannot be
 // read or written. The rounds' folder is looked over first: with anything unexpected in it nothing is written or removed.
+// Then the folders still there of rounds counted already are removed (R3).
 // `time` gives countRound's time as each round is counted; `signal` is closeRound's, so never the run's own stop signal.
 export async function countLeft(
   loops: string, id: string, time: () => number | "working", signal: AbortSignal, hooks: RecordHooks = {},
 ): Promise<Left> {
   let loop = readCounting(recordFolder(loops, id));
   if ("unreadable" in loop) return loop;
+  let found: string[];
   try {
-    lookOver(recordFolder(loops, id), [...loop.uncounted, ...loop.totals.map((row) => row.id)]);
+    found = lookOver(recordFolder(loops, id), [...loop.uncounted, ...loop.totals.map((row) => row.id)]);
   } catch (err) {
     return { unreadable: errorText(err) };
   }
+  for (const { id: round } of loop.totals) if (found.includes(round)) removeRound(roundFolder(loops, id, round));
   for (const round of loop.uncounted) {
     let closed: Closed;
     try {
@@ -185,19 +189,24 @@ export async function countLeft(
   return { loop };
 }
 
-// Throws unless `rounds` in this loop's folder is a real folder, or not there, and holds nothing but real folders with the
-// names of rounds its record names; one counted already can still be there (removeRound). Kinds are read from the listing
-// of the folder above: lstat follows a junction that names its drive by ID (src/core/sessions.ts).
-function lookOver(folder: string, named: string[]): void {
-  const rounds = readdirSync(folder, { withFileTypes: true }).find((e) => e.name === "rounds");
-  if (!rounds) return;
-  const dir = path.join(folder, "rounds");
-  realFolder(rounds, dir);
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const at = path.join(dir, e.name);
-    realFolder(e, at);
-    if (!named.includes(e.name)) throw new Error(`${at} is not a round of this loop`);
+// The names of the round folders found. Throws unless `rounds` in this loop's folder is a real folder, or not there, and holds
+// nothing but real folders with the names of rounds its record names; one counted already can still be there (removeRound).
+// `rounds` in any letter case is looked at, as on Windows each leads there. Kinds are read from the listing of the folder
+// above: lstat follows a junction that names its drive by ID (src/core/sessions.ts).
+function lookOver(folder: string, named: string[]): string[] {
+  const found: string[] = [];
+  for (const rounds of readdirSync(folder, { withFileTypes: true })) {
+    if (rounds.name.toLowerCase() !== "rounds") continue;
+    const dir = path.join(folder, rounds.name);
+    realFolder(rounds, dir);
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const at = path.join(dir, e.name);
+      realFolder(e, at);
+      if (!named.includes(e.name)) throw new Error(`${at} is not a round of this loop`);
+      found.push(e.name);
+    }
   }
+  return found;
 }
 
 function realFolder(e: Dirent, at: string): void {
