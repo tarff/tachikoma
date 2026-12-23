@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { type Dirent, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
+import { type BudgetOptions, LONGEST_TIMER } from "./budget.js";
 import { recordFolder, roundFolder, roundLockFolder, waitForRound } from "./loopLock.js";
 import type { RoundMessage } from "./loopOwner.js";
 import {
@@ -222,4 +223,62 @@ function namesIn(dir: string): string[] {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
+}
+
+// What ended a wait for the next round: its start time, the deadline, which wins at the same moment, or the stop signal.
+export type Waited = "start" | "deadline" | "stopped";
+
+// When a timer loop's rounds start, by the clock given (part 2a, piece 6). With one interval (`longest` null): at the first
+// round's start plus whole intervals, one that passes while a round runs being skipped. With a range: at the last round's
+// start plus the wait its model chose, or the longest. One that has passed already is taken at once.
+// The default timer keeps the process alive, unlike the budget's: between rounds nothing else does.
+export function timerSchedule(
+  every: { shortest: number; longest: number | null },
+  {
+    now = () => Date.now(),
+    setTimer = (fn, ms) => setTimeout(fn, ms),
+    clearTimer = (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+  }: Pick<BudgetOptions, "now" | "setTimer" | "clearTimer"> = {},
+) {
+  let first: number | undefined;
+  let last = 0;
+  const next = (chosen: number | null) => {
+    if (first === undefined) return now();
+    if (every.longest !== null) return last + (chosen ?? every.longest);
+    const passed = Math.floor((last - first) / every.shortest); // so never the last round's own start time again
+    return first + Math.max(Math.ceil((now() - first) / every.shortest), passed + 1) * every.shortest;
+  };
+  return {
+    // Says that a round starts now.
+    begin(): void {
+      last = now();
+      first ??= last;
+    },
+    // Waits for the next round's start; with no round begun yet that is now. `chosen`: the wait the last round's model
+    // chose, null for none; `deadline`: a reading of the clock, null for none. The clock is read again each time the timer
+    // fires, so one set forward or back, or a computer that slept, is gone by as it then stands.
+    wait(chosen: number | null, deadline: number | null, signal: AbortSignal): Promise<Waited> {
+      const start = next(chosen);
+      return new Promise((resolve) => {
+        let timer: unknown;
+        const end = (how: Waited) => {
+          signal.removeEventListener("abort", stop);
+          resolve(how);
+        };
+        const stop = () => {
+          clearTimer(timer);
+          end("stopped");
+        };
+        const look = () => {
+          const time = now();
+          if (deadline !== null && time >= deadline) return end("deadline");
+          if (time >= start) return end("start");
+          timer = setTimer(look, Math.min(start - time, (deadline ?? Infinity) - time, LONGEST_TIMER));
+        };
+        if (signal.aborted) return resolve("stopped");
+        signal.addEventListener("abort", stop);
+        look();
+      });
+    },
+  };
 }
