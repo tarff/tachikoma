@@ -5,24 +5,27 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { type TimeCounts, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { loopEnd, loopLines } from "../../src/clilib.js";
+import { type LimitKind, type TimeCounts, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { parseTime } from "../../src/core/budgetText.js";
+import { Ledger } from "../../src/core/loopLedger.js";
 import { makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
-import { ownNewLoop } from "../../src/core/loopOwner.js";
+import { type LoopOwner, ownLoop, ownNewLoop } from "../../src/core/loopOwner.js";
 import {
-  addRow, createRecord, type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, readRound, recordFile,
-  type RecordHooks, type RoundHow, type Row, type SafetyOptions, type StartRow, type TotalsRow,
+  addRow, createRecord, type HandedRow, type LoopHow, type LoopLimits, type LoopOptions, type LoopState, readLoop, readRound,
+  recordFile, type RecordHooks, type RoundHow, type RoundState, type Row, type SafetyOptions, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
+import { costAlone, noRequest, noResult, notFinished, recordNotRead, recordNotWritten } from "../../src/core/loopText.js";
 import {
   anyFailed, beforeRound, type Closed, closeRound, countLeft, countRound, type Counted, endsNow, loopClock, makeRound,
-  timerSchedule, type Waited,
+  type RoundProcess, runTimer, timerSchedule, type Waited,
 } from "../../src/core/timerLoop.js";
 import { errorText } from "../../src/core/types.js";
 import { system32 } from "../../src/exec/env.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { fileTempDir, tempDir } from "../helpers.js";
 
-// Release 13a plan, part 2a, pieces 3 to 6 and 8 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a
+// Release 13a plan, part 2a, pieces 3 to 6, 8 and 9 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a
 // product setting.
 
 const CHILD = path.resolve("tests/core/loopOwner-child.ts");
@@ -1487,5 +1490,581 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
     [["noResult", "stopped", "cost"], false],
   ])("says whether a counted round failed or was stuck: %j", (hows, failed) => {
     expect(anyFailed(record({ limits: { rounds: 9 } }, ...hows.map((how) => ({ how }))).totals)).toBe(failed);
+  });
+});
+
+// Piece 9: the rounds run as the loop's process runs them, on real records. A round is a stand-in: it writes what a real one
+// would into the record it is handed, and says that its process has exited. The clock moves only when a round or a wait does.
+describe("a timer loop's rounds", () => {
+  const MIN = 60_000;
+  const LAUNCHED = 1000 * MIN; // the clock's reading at the launch
+  const NONE = { rounds: null, time: null, requests: null, cost: null };
+  const PAID = ["openai:a", null, undefined, null];
+
+  type RoundRow = Exclude<Row, StartRow | HandedRow>;
+  type Charge = number | "unknown";
+  const BEGAN: RoundRow = { row: "began", pid: 1, time: 0 };
+  // One settled request for each of these charges.
+  const requests = (...charges: Charge[]) =>
+    charges.flatMap((charge, i): RoundRow[] => [
+      { row: "sent", id: `q${i}`, free: false, time: 0 }, { row: "settled", id: `q${i}`, charges: [charge], time: 0 },
+    ]);
+  // A whole round, one request of 7 unless given, ended so after 5 minutes of its own time.
+  const ran = (how: RoundHow, { charges = [7] as Charge[], time = 5 * MIN, reason = null as string | null } = {}): RoundRow[] =>
+    [BEGAN, ...requests(...charges), { row: "round ended", how, reason, time }];
+  const GOOD = ran("finished");
+
+  // What one round does. `takes`: how far the clock goes meanwhile; `act`: done with the round's folder once its rows are
+  // written; `held`: it exits only when its channel is let go, and then writes these rows.
+  interface Step {
+    rows?: RoundRow[];
+    takes?: number;
+    act?: (folder: string) => void;
+    held?: RoundRow[];
+    message?: string;
+    error?: unknown;
+  }
+  const good: Step = { rows: GOOD };
+
+  interface Given {
+    limits?: Partial<LoopLimits>;
+    counts?: TimeCounts;
+    every?: { shortest: number; longest: number | null };
+    owned?: boolean; // a real owner, else the lists `told` and `trail` alone
+    on?: string; // a record there already, whose limits and options go before these
+    models?: () => (string | null | undefined)[];
+    waiting?: () => void; // done as each wait begins
+    waited?: () => void; // done as each wait has ended, before the loop hears of it
+    hooks?: RecordHooks; // the loop's process's own writes
+    ownerHooks?: RecordHooks;
+  }
+  function timer(given: Given, ...steps: Step[]) {
+    const { limits = { rounds: 3 }, counts = "working", every = { shortest: 30 * MIN, longest: null }, hooks } = given;
+    const id = given.on ?? `loop-${++made}`;
+    const folder = recordFolder(LOOPS, id);
+    let time = LAUNCHED;
+    const now = () => time;
+    const said: string[] = [];
+    const events: unknown[] = [];
+    const told: string[] = [];
+    const trail: string[] = []; // what the loop did, in order
+    const handed: HandedRow[] = [];
+    const begun: number[] = []; // when each round started, in minutes since the launch
+    const chosen: (number | null)[] = []; // the wait asked for each time
+    const say = (one: string) => void (said.push(one), trail.push(`say ${one}`));
+    const stop = new AbortController();
+
+    const first: StartRow = {
+      ...start(id), repeat: { every, typed: [] }, limits: { ...NONE, ...limits }, options: { ...OPTIONS, timeCounts: counts },
+    };
+    const there = given.on === undefined ? undefined : (readLoop(folder) as LoopState);
+    const force = there?.limits ?? first.limits;
+    const clock = loopClock({ counts, held: there?.used.time ?? 0, limit: force.time, launched: LAUNCHED, now });
+    const o = { time: clock.time, stop: () => stop.abort(), say, hooks: given.ownerHooks };
+    let owner: LoopOwner | undefined;
+    if (given.owned && there) {
+      const own = ownLoop(LOOPS, id, o);
+      if (own === "busy") throw new Error("the loop's lock is held");
+      own.runningAgain(force);
+      owner = own;
+    } else if (given.owned) {
+      const own = ownNewLoop(LOOPS, first, o);
+      own.running();
+      owner = own;
+    } else if (!there) {
+      createRecord(LOOPS, id, first);
+      addRow(folder, { row: "running", time: 0 });
+    }
+    if (owner) locks.push(owner.lock);
+    const ledger = owner?.ledger ?? new Ledger({ add: () => {}, time: clock.time, stop: o.stop, limits: () => force });
+    ledger.ready();
+
+    const schedule = timerSchedule(every, {
+      now,
+      setTimer: (fn, ms) => setImmediate(() => {
+        time += ms;
+        fn();
+      }),
+      clearTimer: (t) => clearImmediate(t as NodeJS.Immediate),
+    });
+    const startRound = (at: string): RoundProcess => {
+      const step = steps[begun.length];
+      if (!step) throw new Error("a round too many was started");
+      begun.push((time - LAUNCHED) / MIN);
+      handed.push((readRound(at) as RoundState).handed);
+      const write = (rows: RoundRow[]) => rows.forEach((row) => addRow(at, row));
+      write(step.rows ?? []);
+      time += step.takes ?? 5 * MIN;
+      const end = { message: step.message === undefined ? undefined : { notWritten: step.message }, error: step.error };
+      let exit = () => {};
+      const exited = new Promise<typeof end>((resolve) => {
+        exit = () => resolve(end);
+        if (!step.held) exit();
+      });
+      step.act?.(at);
+      return {
+        exited,
+        letGo() {
+          trail.push("let go");
+          setImmediate(() => { // a real round takes a moment to end
+            write(step.held ?? []);
+            trail.push("exited");
+            exit();
+          });
+        },
+      };
+    };
+    const run = () =>
+      runTimer({
+        loops: LOOPS, id, clock, ledger, counts, hooks, say, signal: stop.signal, start: startRound,
+        schedule: {
+          begin: schedule.begin,
+          async wait(chose, deadline, signal) {
+            chosen.push(chose);
+            const wait = schedule.wait(chose, deadline, signal);
+            given.waiting?.();
+            const how = await wait;
+            given.waited?.();
+            return how;
+          },
+        },
+        models: given.models ?? (() => PAID),
+        emit: (data) => void events.push(data),
+        ended: (how) => {
+          told.push(how);
+          trail.push(`told ${how}`);
+          owner?.ended(how);
+        },
+        keep: () => {
+          trail.push("keep");
+          owner?.keep();
+        },
+      });
+    const state = () => readLoop(folder) as LoopState;
+    const uncountedRows = () => state().uncounted.map((round) => rows(roundFolder(LOOPS, id, round)));
+    const minutes = () => (time - LAUNCHED) / MIN; // on the clock, since the launch
+    return { id, folder, said, events, told, trail, handed, begun, chosen, stop, ledger, owner, run, state, uncountedRows, minutes };
+  }
+
+  const failsOn = (kind: Row["row"], error = "disk full"): RecordHooks => ({
+    write(fd, bytes, from, length, at) {
+      if (bytes.includes(`{"row":"${kind}"`)) throw new Error(error);
+      return writeSync(fd, bytes, from, length, at);
+    },
+  });
+  const damage = (folder: string) => writeFileSync(recordFile(folder), "damaged\n");
+  // Every file and folder under this one, links not followed, with what each file holds.
+  const tree = (dir: string) =>
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .map((e) => [path.join(e.parentPath, e.name), e.isFile() ? readFileSync(path.join(e.parentPath, e.name), "utf8") : ""])
+      .sort();
+  const limit = (kind: LimitKind, used: string, max: string) => `The ${kind === "requests" ? "request" : kind} limit ran out: ${used} of ${max}.`;
+
+  it("timer: ten rounds, each at its time, and no wait after the last", async () => {
+    const t = timer({ limits: { rounds: 10 } }, ...Array<Step>(10).fill(good));
+    expect(await t.run()).toEqual({ how: "finished", failed: false });
+    const lines = Array.from({ length: 10 }, (_, i) => `Round ${i + 1} of 10: finished.`);
+    expect(t.said).toEqual([...lines, "The loop finished: 10 of 10 rounds."]);
+    expect(t.events).toEqual(Array.from({ length: 10 }, (_, i) => ({ round: i + 1, of: 10, ended: "finished" })));
+    expect(t.begun).toEqual([0, 30, 60, 90, 120, 150, 180, 210, 240, 270]);
+    expect(t.chosen).toHaveLength(9);
+    expect(t.state()).toMatchObject({ state: "finished", roundsUsed: 10 });
+    expect(t.told).toEqual([]); // the record's rows say it; there is no ending to give the owner
+  });
+
+  it("timer: cut right after the last round's totals row, the record reads finished", async () => {
+    let totals = 0;
+    const written: RecordHooks["written"] = (row) => {
+      if (row.row === "totals" && ++totals === 2) throw new Error("cut");
+    };
+    const t = timer({ limits: { rounds: 2 }, hooks: { written } }, good, good);
+    await expect(t.run()).rejects.toThrow("cut");
+    expect(t.state().state).toBe("finished");
+    expect(t.told).toEqual([]);
+    expect(getEventListeners(t.stop.signal, "abort")).toEqual([]);
+  });
+
+  it("timer: a failed round and then two good ones finish the loop, marked as failed", async () => {
+    const t = timer({}, { rows: ran("failed") }, good, good);
+    expect(await t.run()).toEqual({ how: "finished", failed: true });
+    expect(t.said[0]).toBe("Round 1 of 3: a request failed.");
+    expect(t.events[0]).toEqual({ round: 1, of: 3, ended: "failed" });
+    expect(t.state().roundsUsed).toBe(3);
+  });
+
+  it("timer: without a rounds limit neither the line nor the event has one", async () => {
+    const t = timer({ limits: { requests: 1 } }, good);
+    expect(await t.run()).toEqual({ how: "finished", failed: false });
+    expect(t.said).toEqual(["Round 1: finished.", limit("requests", "1", "1 requests")]);
+    expect(t.events).toEqual([{ round: 1, of: undefined, ended: "finished" }]);
+  });
+
+  it("timer: the time limit ends the loop in the wait, at its moment", async () => {
+    const t = timer({ limits: { time: 60 * MIN }, counts: "wall", every: { shortest: 40 * MIN, longest: null } }, good, good);
+    expect(await t.run()).toEqual({ how: "time", failed: false });
+    expect(t.said).toEqual(["Round 1: finished.", "Round 2: finished.", "The time limit ran out: 1h of 1h (wall-clock time)."]);
+    expect(t.begun).toEqual([0, 40]);
+    expect(t.handed.map((h) => [h.limits.time, h.deadline])).toEqual([[60 * MIN, LAUNCHED + 60 * MIN], [20 * MIN, LAUNCHED + 60 * MIN]]);
+    expect(t.told).toEqual(["time"]);
+  });
+
+  it("timer: the same limit running out in a round ends the loop with the round not used, and no line but the round's", async () => {
+    const t = timer({ limits: { time: 60 * MIN }, counts: "wall" }, { rows: ran("time"), takes: 60 * MIN });
+    expect(await t.run()).toEqual({ how: "time", failed: false });
+    expect(t.said).toEqual(["Round 1: stopped by a limit."]);
+    expect(t.state()).toMatchObject({ roundsUsed: 0, used: { time: 60 * MIN } });
+  });
+
+  const NO_RESULT = noResult(1);
+  it.each<[string, Step, LoopHow, string[], string | undefined]>([
+    ["a request limit", { rows: ran("requests") }, "requests", ["Round 1 of 3: stopped by a limit."], "limit"],
+    ["the cost limit", { rows: ran("cost") }, "cost", ["Round 1 of 3: stopped by a limit."], "limit"],
+    ["a charge that was not reported", { rows: ran("unknown") }, "unknown", ["Round 1 of 3: stopped by a limit."], "limit"],
+    ["a request that cost nothing", { rows: ran("free") }, "free", [], "limit"],
+    ["a model that costs nothing", { rows: ran("local", { charges: [] }) }, "local", [], "limit"],
+    ["its own stop, with a request sent", { rows: ran("stopped") }, "stopped", ["Round 1 of 3: stopped."], "stopped"],
+    ["no ending, with a request settled", { rows: [BEGAN, ...requests(7)] }, "noResult", [NO_RESULT], "no result"],
+    ["nothing written at all", {}, "noResult", [NO_RESULT], "no result"],
+    ["its loop's process taken as gone", { rows: ran("loopGone") }, "noResult", [NO_RESULT], "no result"],
+    ["a row it could not write", { rows: ran("notWritten") }, "notWritten", [], undefined],
+    ["a failure message and no ending", { rows: [BEGAN, ...requests(7)], message: "disk full" }, "notWritten", [], undefined],
+  ])("timer: a round ending with %s is the last", async (_name, step, how, said, event) => {
+    const t = timer({}, step);
+    expect(await t.run()).toEqual({ how, failed: false });
+    expect([t.said, t.begun, t.chosen, t.told]).toEqual([said, [0], [], [how]]);
+    expect(t.events).toEqual(event === undefined ? [] : [{ round: 1, of: 3, ended: event }]);
+    const sent = (step.rows ?? []).filter((row) => row.row === "sent").length;
+    expect(t.state()).toMatchObject({ uncounted: [], roundsUsed: 0, used: { requests: sent, units: 7 * sent } });
+    expect(t.ledger.blocked).toBeUndefined(); // never for a round's own failed record
+  });
+
+  it("timer: a round that sent no request ends the loop with W24, naming the loop", async () => {
+    const t = timer({}, { rows: ran("finished", { charges: [] }) });
+    expect(await t.run()).toEqual({ how: "noRequest", failed: false });
+    expect(t.said).toEqual([noRequest(1, t.id)]);
+    expect(t.events).toEqual([{ round: 1, of: 3, ended: "no request" }]);
+    expect([t.begun, t.told]).toEqual([[0], ["noRequest"]]);
+  });
+
+  it("timer: a failure message in round 2 stops the loop before round 3, with nothing said of it", async () => {
+    const t = timer({}, good, { rows: [BEGAN], message: "disk full" });
+    expect(await t.run()).toEqual({ how: "notWritten", failed: false });
+    expect(t.said).toEqual(["Round 1 of 3: finished."]);
+    expect(t.events).toHaveLength(1);
+  });
+
+  it("timer: a round that could not be started gives the system's error, then W24", async () => {
+    const t = timer({}, { error: new Error("spawn EACCES\nx"), takes: 0 });
+    expect(await t.run()).toEqual({ how: "noRequest", failed: false });
+    expect(t.said).toEqual(["spawn EACCES\u23cex", noRequest(1, t.id)]);
+    expect(t.events).toEqual([{ round: 1, of: 3, ended: "no request" }]);
+    expect(t.state()).toMatchObject({ uncounted: [], roundsUsed: 0 });
+  });
+
+  it("timer: a stuck round's reason is shown escaped", async () => {
+    const t = timer({ limits: { rounds: 1 } }, { rows: ran("stuck", { reason: "no\naccess" }) });
+    expect(await t.run()).toEqual({ how: "finished", failed: true });
+    expect(t.said[0]).toBe("Round 1 of 1: the model reported it was stuck: no\u23ceaccess");
+    expect(t.events).toEqual([{ round: 1, of: 1, ended: "stuck" }]);
+  });
+
+  it("timer: the models are asked for before each round, and one that costs nothing now stops the loop", async () => {
+    let asked = 0;
+    const models = () => (++asked === 2 ? ["openai:a", null, "ollama:x", null] : PAID);
+    const t = timer({ limits: { cost: 100 }, models }, good);
+    expect(await t.run()).toEqual({ how: "local", failed: false });
+    expect(t.said).toEqual(["Round 1: finished.", costAlone("--max-cost", "ollama:x")]);
+    expect([t.begun, t.chosen.length, asked, t.told]).toEqual([[0], 1, 2, ["local"]]);
+  });
+
+  it("timer: the wait and note a round's model chose go to the next, the wait counted from that round's start", async () => {
+    const chose = { row: "wait", wait: 45 * MIN, note: "look again", time: 0 } as const;
+    const every = { shortest: 10 * MIN, longest: 120 * MIN };
+    const t = timer({ every }, { rows: [BEGAN, chose, ...GOOD.slice(1)] }, good, good);
+    await t.run();
+    expect(t.begun).toEqual([0, 45, 165]);
+    expect(t.chosen).toEqual([45 * MIN, null]);
+    expect(t.handed.map((h) => h.note)).toEqual([null, "look again", null]);
+  });
+
+  it("timer: in working time each totals row has the sum of the rounds' own times, whatever the clock says", async () => {
+    const own = [2, 3, 4].map((n) => ({ rows: ran("finished", { time: n * MIN }), takes: 20 * MIN }));
+    const t = timer({ limits: { rounds: 3, time: 60 * MIN } }, ...own);
+    await t.run();
+    expect(t.state().totals.map((row) => row.time / MIN)).toEqual([2, 5, 9]);
+    expect(t.handed.map((h) => [h.limits.time! / MIN, h.deadline])).toEqual([[60, null], [58, null], [55, null]]);
+  });
+
+  it("timer: in real clock time each totals row has the time since the launch", async () => {
+    const t = timer({ limits: { rounds: 2 }, counts: "wall" }, good, good);
+    await t.run();
+    expect(t.state().totals.map((row) => row.time / MIN)).toEqual([5, 35]);
+  });
+
+  it("timer: started with a round left behind, counts it before the first hand-over, and runs its number again", async () => {
+    const before = timer({ limits: { rounds: 2, requests: 5, time: 60 * MIN } });
+    const left = makeRound(LOOPS, before.id, { n: 1, time: 0 }, HANDED);
+    for (const row of [BEGAN, ...requests(7, 7)]) addRow(roundFolder(LOOPS, before.id, left), row);
+    addRow(roundFolder(LOOPS, before.id, left), { row: "aside", id: "k", task: "t", cap: 1, time: 10 * MIN });
+    const t = timer({ on: before.id }, good, good);
+    expect(await t.run()).toEqual({ how: "finished", failed: false });
+    expect(t.handed[0]!.limits).toEqual({ time: 50 * MIN, requests: 3, cost: null });
+    expect(t.said).toEqual(["Round 1 of 2: finished.", "Round 2 of 2: finished.", "The loop finished: 2 of 2 rounds."]);
+    expect(t.state().totals.map((row) => row.how)).toEqual(["noResult", "finished", "finished"]);
+  });
+
+  it("timer: nothing left after a round left behind is counted: no round is made", async () => {
+    const before = timer({ limits: { requests: 2 } });
+    const left = makeRound(LOOPS, before.id, { n: 1, time: 0 }, HANDED);
+    for (const row of [BEGAN, ...requests(7, 7)]) addRow(roundFolder(LOOPS, before.id, left), row);
+    const t = timer({ on: before.id });
+    expect(await t.run()).toEqual({ how: "requests", failed: false });
+    expect([t.said, t.begun, t.told]).toEqual([[limit("requests", "2", "2 requests")], [], ["requests"]]);
+  });
+
+  it.each<[string, Given, Step, string, string, boolean]>([
+    ["one round allowed", { limits: { rounds: 1 } }, good, "finished", "The loop finished: 1 of 1 rounds.", false],
+    ["the last request used", { limits: { requests: 1, rounds: 9 } }, good, "finished", limit("requests", "1", "1 requests"), false],
+    ["a failed last round", { limits: { rounds: 1 } }, { rows: ran("failed") }, "finished",
+      "The loop finished: 1 of 1 rounds.", true],
+    ["a stuck last round", { limits: { rounds: 1 } }, { rows: ran("stuck", { reason: "x" }) }, "finished",
+      "The loop finished: 1 of 1 rounds.", true],
+    ["the working time used up", { limits: { time: 5 * MIN } }, good, "finished",
+      "The time limit ran out: 5m of 5m (working time).", false],
+    ["the time by the clock used up", { limits: { time: 5 * MIN }, counts: "wall" }, good, "finished",
+      "The time limit ran out: 5m of 5m (wall-clock time).", false],
+    ["a charge that was not reported", { limits: { cost: UNITS_PER_DOLLAR, rounds: 9 } },
+      { rows: ran("finished", { charges: ["unknown"] }) }, "unknown",
+      "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.00 of $1.00 confirmed, 1 request unknown. Run again with --max-time or --max-requests as well.", false],
+  ])("timer: no wait after the last round, a day being the interval: %s", async (_name, given, step, how, last, failed) => {
+    const t = timer({ ...given, every: { shortest: 1440 * MIN, longest: null } }, step);
+    expect(await t.run()).toEqual({ how, failed });
+    expect(t.said).toHaveLength(2);
+    expect(t.said[1]).toBe(last);
+    expect([t.begun, t.chosen]).toEqual([[0], []]);
+  });
+
+  describe("a write of the loop's own that fails", () => {
+    it.each<[Row["row"], number, string[][]]>([
+      ["round", 0, []],
+      ["handed", 0, []],
+      ["closed", 1, [["handed", "began", "sent", "settled", "round ended"]]],
+      ["totals", 1, [["handed", "began", "sent", "settled", "round ended", "closed"]]],
+    ])("timer: its %s row: W21, the loop not stopped by the user, nothing removed", async (kind, started, left) => {
+      const t = timer({ hooks: failsOn(kind) }, good);
+      expect(await t.run()).toEqual({ how: "notWritten", failed: false });
+      expect(t.said).toEqual([recordNotWritten("disk full")]);
+      expect(t.events).toEqual([]);
+      expect(t.begun).toHaveLength(started);
+      expect(new Set(t.told)).toEqual(new Set(["notWritten"]));
+      expect(t.ledger.blocked).toBe("notWritten");
+      if (kind === "handed") expect(t.state().uncounted).toHaveLength(1);
+      else expect(t.uncountedRows()).toEqual(left);
+      expect(t.state().used).toMatchObject({ requests: 0, time: 0 });
+    });
+
+    it("timer: the row of a round left behind: W21, and no round is made", async () => {
+      const before = timer({});
+      makeRound(LOOPS, before.id, { n: 1, time: 0 }, HANDED);
+      const t = timer({ on: before.id, hooks: failsOn("totals") });
+      expect(await t.run()).toEqual({ how: "notWritten", failed: false });
+      expect([t.said, t.begun, t.ledger.blocked]).toEqual([[recordNotWritten("disk full")], [], "notWritten"]);
+    });
+
+    it("timer: W21 is said once, with the first error, though the owner's last row then fails with another", async () => {
+      const printed: string[] = [];
+      const lines = loopLines((one) => void printed.push(one));
+      const t = timer({ owned: true, hooks: failsOn("totals", "first error"), ownerHooks: failsOn("ended", "second error") }, good);
+      const { how, failed } = await t.run();
+      const exitCode = process.exitCode;
+      onTestFinished(() => void (process.exitCode = exitCode)); // the owner sets one
+      for (const one of t.said.splice(0)) lines.say(one);
+      const owner = {
+        ended: t.owner!.ended,
+        finish() {
+          const end = t.owner!.finish();
+          for (const one of t.said.splice(0)) lines.say(one); // the owner's `say` goes through the same lines
+          return end;
+        },
+      };
+      const code = loopEnd({
+        candidate: how, pressed: false, ledger: t.ledger, limit: undefined, owner, id: t.id, lines, timer: { failed }, emit: () => {},
+      });
+      expect(code).toBe(1);
+      expect(printed).toEqual([recordNotWritten("first error"), notFinished(t.id)]);
+    });
+  });
+
+  describe("the user's stop", () => {
+    // The channel is let go, the exit waited for, the round counted, and only then is the loop over.
+    const inARound = (...held: RoundRow[]): Step => ({ held, act: () => setImmediate(() => stopping.abort()) });
+    let stopping: AbortController;
+
+    it.each<[string, RoundRow[], string[], string]>([
+      ["stopped", ran("stopped"), ["Round 1 of 3: stopped."], "stopped"],
+      ["with no request sent", ran("stopped", { charges: [] }), ["Round 1 of 3: stopped."], "stopped"],
+      ["as its loop having gone", ran("loopGone"), ["Round 1 of 3: stopped."], "stopped"],
+      ["without a result", [BEGAN, ...requests(7)], ["Round 1 of 3: stopped."], "stopped"],
+      ["finished all the same", GOOD, ["Round 1 of 3: finished."], "finished"],
+    ])("timer: in a round, which then ends %s: it is counted, and the loop is stopped", async (_name, held, said, event) => {
+      const t = timer({}, inARound(...held));
+      stopping = t.stop;
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect(t.trail.slice(0, 3)).toEqual(["told stopped", "let go", "exited"]);
+      expect(t.said).toEqual(said);
+      expect(t.events).toEqual([{ round: 1, of: 3, ended: event }]);
+      expect(t.begun).toEqual([0]);
+      const sent = held.filter((row) => row.row === "sent").length;
+      expect(t.state()).toMatchObject({ uncounted: [], used: { requests: sent } });
+      expect(t.told.at(-1)).toBe("stopped");
+    });
+
+    it("timer: in the last round, which finishes: only its own line, and stopped", async () => {
+      const t = timer({ limits: { rounds: 1 } }, inARound(...GOOD));
+      stopping = t.stop;
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect(t.said).toEqual(["Round 1 of 1: finished."]);
+    });
+
+    it("timer: in a round whose totals row then fails: W21, and stopped", async () => {
+      const t = timer({ hooks: failsOn("totals") }, inARound(...GOOD));
+      stopping = t.stop;
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect([t.said, t.told.at(-1)]).toEqual([[recordNotWritten("disk full")], "stopped"]);
+    });
+
+    it("timer: in the wait: the owner is told at once, and no round follows", async () => {
+      const during: string[][] = [];
+      const t = timer({
+        waiting: () => {
+          t.stop.abort();
+          during.push([...t.told]);
+        },
+      }, good);
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect(during).toEqual([["stopped"]]);
+      expect([t.said, t.begun]).toEqual([["Round 1 of 3: finished."], [0]]);
+      expect(t.minutes()).toBe(5); // the wait was not sat out
+    });
+
+    it("timer: just after the wait ended for the next round: no round follows", async () => {
+      const t = timer({ waited: () => t.stop.abort() }, good);
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect(t.begun).toEqual([0]);
+      expect(t.state().uncounted).toEqual([]);
+    });
+
+    it("timer: before the first round: nothing is made, and a round left behind is left for the next process", async () => {
+      const before = timer({});
+      makeRound(LOOPS, before.id, { n: 1, time: 0 }, HANDED);
+      const t = timer({ on: before.id });
+      t.stop.abort();
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect([t.said, t.told, rows(t.folder)]).toEqual([[], ["stopped"], ["start", "running", "round"]]);
+      expect(t.uncountedRows()).toEqual([["handed"]]);
+    });
+
+    it("timer: while a round left behind still holds its lock: stopped at once, that round left for the next process", async () => {
+      const before = timer({});
+      const left = makeRound(LOOPS, before.id, { n: 1, time: 0 }, HANDED);
+      const lock = makeAndTake(roundLockFolder(LOOPS, before.id, left));
+      if (lock === "busy") throw new Error("the lock is held");
+      locks.push(lock);
+      const t = timer({ on: before.id });
+      setImmediate(() => t.stop.abort());
+      expect(await t.run()).toEqual({ how: "stopped", failed: false });
+      expect([t.said, t.begun, t.state().uncounted]).toEqual([[], [], [left]]);
+    });
+  });
+
+  describe("a record that cannot be read", () => {
+    it("timer: a round's: the owner keeps the record before W79 is said, and nothing is removed", async () => {
+      const t = timer({}, { rows: GOOD, act: damage });
+      expect(await t.run()).toEqual({ how: "notRead", failed: false });
+      const [round] = t.state().uncounted;
+      const file = recordFile(roundFolder(LOOPS, t.id, round!));
+      const line79 = recordNotRead(t.id, `${file}, line 1: not a row of this record`);
+      expect(t.trail).toEqual(["keep", `say ${line79}`, "told notRead"]);
+      expect(readFileSync(file, "utf8")).toBe("damaged\n");
+      expect([t.events, t.begun]).toEqual([[], [0]]);
+    });
+
+    it.each<[string, (folder: string) => Given, number]>([
+      ["in a round", () => ({}), 1],
+      ["in the wait", (folder) => ({ waited: () => damage(folder) }), 1],
+    ])("timer: the loop's own, damaged %s: the same", async (when, given, started) => {
+      const folder = recordFolder(LOOPS, `loop-${made + 1}`); // the next one's
+      const t = timer(given(folder), { rows: GOOD, act: when === "in a round" ? () => damage(folder) : undefined });
+      expect(t.folder).toBe(folder);
+      expect(await t.run()).toEqual({ how: "notRead", failed: false });
+      expect(t.trail.slice(-3)).toEqual(
+        ["keep", `say ${recordNotRead(t.id, `${recordFile(folder)}, line 1: not a row of this record`)}`, "told notRead"],
+      );
+      expect(readFileSync(recordFile(folder), "utf8")).toBe("damaged\n");
+      expect([t.begun.length, t.events.length]).toEqual([started, when === "in a round" ? 0 : 1]);
+    });
+  });
+
+  describe("with the loop's real owner", () => {
+    // The loop stops for its record at this path, and after the owner's end everything in its folder is as it was.
+    async function kept(t: ReturnType<typeof timer>, fault: string) {
+      const before = tree(t.folder);
+      expect(await t.run()).toEqual({ how: "notRead", failed: false });
+      expect(t.owner!.finish()).toBe("unfinished");
+      expect(t.said).toEqual([recordNotRead(t.id, fault)]);
+      expect(tree(t.folder)).toEqual(before);
+    }
+
+    it("timer: a round's folder nobody named, beside a record that reads finished, is kept with it", async () => {
+      const t = timer({ owned: true, limits: { rounds: 1 } });
+      addRow(t.folder, { row: "round", n: 1, id: "r1", time: 0 });
+      const used = { requests: 1, units: 7, unknown: 0, time: 0, counted: [] };
+      addRow(t.folder, { row: "totals", id: "r1", used, how: "finished", wait: null, note: null, time: 0 });
+      expect(t.state().state).toBe("finished");
+      const stray = roundFolder(LOOPS, t.id, "stray");
+      mkdirSync(stray, { recursive: true });
+      writeFileSync(path.join(stray, "mine.txt"), "mine");
+      await kept(t, `${stray} is not a round of this loop`);
+    });
+
+    it.each(["a named round", "rounds"])("timer: a link in place of %s is kept, and not followed", async (which) => {
+      const t = timer({ owned: true });
+      addRow(t.folder, { row: "round", n: 1, id: "r1", time: 0 });
+      const out = tempDir("tachi-timerloop-out-");
+      writeFileSync(path.join(out, "mine.txt"), "mine");
+      const at = which === "rounds" ? path.join(t.folder, "rounds") : roundFolder(LOOPS, t.id, "r1");
+      mkdirSync(path.dirname(at), { recursive: true });
+      symlinkSync(out, at, "junction");
+      onTestFinished(() => unlinkSync(at));
+      await kept(t, `${at} is a link`);
+      expect(readFileSync(path.join(out, "mine.txt"), "utf8")).toBe("mine");
+    });
+
+    it("timer: the time limit ran out in the wait: the owner writes the time, and the loop is finished and gone", async () => {
+      const written: Row[] = [];
+      const t = timer({
+        owned: true, limits: { time: 20 * MIN }, counts: "wall", ownerHooks: { written: (row) => void written.push(row) },
+      }, good);
+      expect(await t.run()).toEqual({ how: "time", failed: false });
+      expect(t.owner!.finish()).toBe("finished");
+      expect(written.at(-1)).toEqual({ row: "time", time: 20 * MIN });
+      expect(existsSync(t.folder)).toBe(false);
+      expect(t.said).toEqual(["Round 1: finished.", "The time limit ran out: 20m of 20m (wall-clock time)."]);
+    });
+
+    it("timer: a round whose totals row failed is in the totals once after the loop is started again", async () => {
+      const t = timer({ owned: true, limits: { rounds: 2, requests: 9 }, hooks: failsOn("totals") }, good);
+      expect((await t.run()).how).toBe("notWritten");
+      expect(t.owner!.finish()).toBe("unfinished");
+      t.owner!.lock.release();
+      expect(t.state().used).toMatchObject({ requests: 0, time: 0 });
+      const again = timer({ owned: true, on: t.id }, good);
+      expect((await again.run()).how).toBe("finished");
+      expect(again.begun).toHaveLength(1);
+      expect(again.handed[0]!.limits.requests).toBe(8);
+      expect(again.state()).toMatchObject({ roundsUsed: 2, used: { requests: 2, units: 14, time: 10 * MIN } });
+      expect(again.state().totals).toHaveLength(2);
+      expect(again.owner!.finish()).toBe("finished");
+    });
   });
 });

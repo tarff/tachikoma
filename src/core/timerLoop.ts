@@ -4,6 +4,7 @@ import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import type { BudgetOptions, LimitKind, TimeCounts } from "./budget.js";
 import { limitLine } from "./budgetText.js";
+import type { Ledger } from "./loopLedger.js";
 import { recordFolder, roundFolder, roundLockFolder, waitForRound } from "./loopLock.js";
 import type { RoundMessage } from "./loopOwner.js";
 import {
@@ -11,7 +12,10 @@ import {
   type RoundState, type StartRow, type TotalsRow,
 } from "./loopRecord.js";
 import { localUnderCostAlone, usedUp } from "./loopRules.js";
-import { costAlone, loopFinished } from "./loopText.js";
+import {
+  costAlone, loopFinished, noRequest, noResult, recordNotRead, recordNotWritten, type RoundEnded, roundEvent, roundLine,
+} from "./loopText.js";
+import { visible } from "./permissions.js";
 import { errorText } from "./types.js";
 
 // The rounds of a timer loop, made, closed and counted by the loop's process (release 13a plan, part 2a; its R3 and C3). Everything
@@ -177,20 +181,30 @@ export async function countLeft(
   }
   for (const { id: round } of loop.totals) if (found.includes(round)) removeRound(roundFolder(loops, id, round));
   for (const round of loop.uncounted) {
-    let closed: Closed;
-    try {
-      closed = await closeRound(loops, id, round, signal, hooks);
-    } catch (err) {
-      return { loop, cut: { notWritten: errorText(err) } };
-    }
-    if (closed === "stopped") return { loop, cut: closed };
-    if (closed !== "notThere" && "unreadable" in closed) return closed;
-    const got = countRound(loops, id, round, closed, { time: time() }, hooks);
+    const got = await closeAndCount(loops, id, round, { time }, signal, hooks);
+    if (got === "stopped") return { loop, cut: got };
     if ("unreadable" in got) return got;
     if ("notWritten" in got) return { loop, cut: got };
     loop = got.loop;
   }
   return { loop };
+}
+
+// closeRound, then countRound with the time as it is once the round's lock is held. What closeRound throws is given as "not
+// written", as nothing is counted then.
+async function closeAndCount(
+  loops: string, id: string, round: string, { time, message }: { time: () => number | "working"; message?: RoundMessage },
+  signal: AbortSignal, hooks?: RecordHooks,
+): Promise<Counted | "stopped"> {
+  let closed: Closed;
+  try {
+    closed = await closeRound(loops, id, round, signal, hooks);
+  } catch (err) {
+    return { notWritten: errorText(err) };
+  }
+  if (closed === "stopped") return closed;
+  if (closed !== "notThere" && "unreadable" in closed) return closed;
+  return countRound(loops, id, round, closed, { time: time(), message }, hooks);
 }
 
 // The names of the round folders found. Throws unless `rounds` in this loop's folder is a real folder, or not there, and holds
@@ -377,3 +391,170 @@ export function beforeRound(
 
 // Whether any round counted failed or was stuck, earlier launches' too: a finished loop's exit code goes by it (C6).
 export const anyFailed = (totals: TotalsRow[]) => totals.some(({ how }) => how === "failed" || how === "stuck");
+
+// A round's process, started. `exited`: once it has exited (its "exit", never "close"), or could not be started, with the
+// system's error; `message`: what it sent when its record could not be written. `letGo` lets go of its channel, which stops
+// it. Neither may throw or reject.
+export interface RoundProcess {
+  exited: Promise<{ message?: RoundMessage; error?: unknown }>;
+  letGo: () => void;
+}
+
+export interface TimerOptions {
+  loops: string;
+  id: string; // the loop's, whose lock the caller holds and whose "running" row is written
+  counts: TimeCounts;
+  clock: LoopClock;
+  schedule: ReturnType<typeof timerSchedule>;
+  start: (folder: string) => RoundProcess; // starts the process of the round with this record folder; it must not throw
+  models: () => readonly (string | null | undefined)[]; // beforeRound's, as they are now
+  ledger: Pick<Ledger, "block" | "blocked">; // the loop's, blocked when a row of its own cannot be written
+  signal: AbortSignal; // the caller's stop, which the ledger's own stop aborts too
+  // None of these may throw. `say` escapes a line (loopLines). `ended` is told how the loop ends as soon as it is known, a
+  // stop at the moment it comes; the last one told counts, and "finished" is not told, as the record's rows say it.
+  say: (line: string) => void;
+  emit: (data: ReturnType<typeof roundEvent>) => void; // --json's "loop" event
+  ended: (how: LoopHow) => void;
+  keep: () => void; // the owner's (LoopOwner)
+  hooks?: RecordHooks;
+}
+
+// What the rounds share with the stop.
+interface Running {
+  left: AbortController; // stops the wait for the lock of a round left behind, and never that for a round of this process
+  round?: RoundProcess; // the one running
+  failed: boolean; // anyFailed, of the loop's record as last read
+}
+
+// Runs a timer loop's rounds one after the other until the loop ends, the rounds a process before this one left behind
+// counted first. Gives how it ended, for loopEnd, and whether any round counted failed. The caller's stop goes before
+// everything else. It says each round's line and the loop's own, but none that the round has said itself (C5).
+export async function runTimer(o: TimerOptions): Promise<{ how: "finished" | LoopHow; failed: boolean }> {
+  const { ledger, signal } = o;
+  const run: Running = { left: new AbortController(), failed: false };
+  let stopped = false; // by the user, not the ledger
+  const onStop = () => {
+    stopped = ledger.blocked !== "notWritten";
+    o.ended(stopped ? "stopped" : "notWritten");
+    run.left.abort();
+    run.round?.letGo();
+  };
+  signal.addEventListener("abort", onStop, { once: true }); // one that has fired already ends the rounds before the first
+  try {
+    const got = await timerRounds(o, run);
+    const how = stopped ? "stopped" : got;
+    if (how !== "finished") o.ended(how);
+    return { how, failed: run.failed };
+  } finally {
+    signal.removeEventListener("abort", onStop);
+  }
+}
+
+async function timerRounds(o: TimerOptions, run: Running): Promise<"finished" | LoopHow> {
+  const { loops, id, clock, schedule, signal, hooks } = o;
+  const time = () => (o.counts === "working" ? "working" : clock.time());
+  const read = (loop: LoopState) => {
+    clock.read(loop);
+    run.failed = anyFailed(loop.totals);
+  };
+  // Blocked with the first error, the ledger has W21 said once, though finish() then fails with another.
+  const notWritten = (error: string) => {
+    o.ledger.block("notWritten", error);
+    o.say(recordNotWritten(error));
+    return "notWritten" as const;
+  };
+  const notRead = (error: string) => {
+    o.keep(); // first, as the line says that the record was kept
+    o.say(recordNotRead(id, error));
+    return "notRead" as const;
+  };
+  const ending = ({ line, how }: EndsNow) => {
+    o.say(line);
+    return how;
+  };
+  while (!signal.aborted) { // looked at again after each wait
+    const left = await countLeft(loops, id, time, run.left.signal, hooks);
+    if ("unreadable" in left) return notRead(left.unreadable);
+    read(left.loop);
+    if (typeof left.cut === "object") return notWritten(left.cut.notWritten);
+    if (signal.aborted) break;
+    const next = beforeRound(left.loop, clock, o.models());
+    if ("line" in next) return ending(next);
+    const n = left.loop.nextRound;
+    let round: string;
+    try {
+      round = makeRound(loops, id, { n, time: clock.time() }, next.handed, hooks);
+    } catch (err) {
+      return notWritten(errorText(err));
+    }
+    schedule.begin();
+    run.round = o.start(roundFolder(loops, id, round));
+    const { message, error } = await run.round.exited;
+    run.round = undefined;
+    // With a signal of its own: the caller's may have fired, and the round is counted all the same (C3).
+    const got = await closeAndCount(loops, id, round, { time, message }, new AbortController().signal, hooks);
+    if (got === "stopped") break;
+    if ("unreadable" in got) return notRead(got.unreadable);
+    if ("notWritten" in got) return notWritten(got.notWritten);
+    read(got.loop);
+    const how = roundEnded(o, n, got, error);
+    if (how !== undefined) return how;
+    if (signal.aborted) break;
+    const ends = endsNow(got.loop, clock.time()); // before any wait (C9)
+    if (ends) return ending(ends);
+    // Its answer is not needed: a stop ends the rounds, and at the deadline beforeRound finds that the time has run out.
+    await schedule.wait(got.counted.wait, clock.deadline, signal);
+  }
+  return "stopped";
+}
+
+// Says how a counted round ended, with its event, and gives the loop's ending, or undefined after a round that ended by
+// itself, the only kind another may follow. A round the caller's stop cut short is said to be stopped, whatever its record
+// lacks. `error`: why it could not be started.
+function roundEnded(
+  o: TimerOptions, n: number, { counted, reason, loop }: Extract<Counted, { loop: LoopState }>, error: unknown,
+): LoopHow | undefined {
+  const max = loop.limits.rounds ?? undefined;
+  const tell = (ended: RoundEnded, line?: string) => {
+    if (line !== undefined) o.say(line);
+    o.emit(roundEvent(n, max, ended));
+  };
+  const { how } = counted;
+  switch (how) {
+    case "finished":
+    case "failed":
+      tell(how, roundLine(n, max, how));
+      return undefined;
+    case "stuck":
+      tell(how, roundLine(n, max, { stuck: visible(reason ?? "") }));
+      return undefined;
+    case "time":
+    case "requests":
+    case "cost":
+    case "unknown":
+      tell("limit", roundLine(n, max, "limit"));
+      return how;
+    case "free":
+    case "local":
+      tell("limit"); // the round said why
+      return how;
+    case "notWritten":
+      return how; // the round said so
+    case "stopped":
+    case "noRequest":
+    case "notStarted":
+    case "noResult":
+    case "loopGone":
+      if (o.signal.aborted || how === "stopped") {
+        tell("stopped", roundLine(n, max, "stopped"));
+        return "stopped";
+      }
+      if (how === "noRequest" || (how === "notStarted" && error !== undefined)) {
+        if (how === "notStarted") o.say(visible(errorText(error)));
+        tell("no request", noRequest(n, o.id));
+        return "noRequest";
+      }
+      tell("no result", noResult(n));
+      return "noResult";
+  }
+}
