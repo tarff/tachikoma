@@ -169,6 +169,13 @@ describe("closing a timer loop's round", () => {
     expect(existsSync(roundLockFolder(LOOPS, id, "r1"))).toBe(false);
   });
 
+  it("throws when the rounds cannot be listed, making no lock's folder", async () => {
+    const id = loop();
+    writeFileSync(path.join(recordFolder(LOOPS, id), "rounds"), "a file");
+    await expect(close(id, "r1")).rejects.toThrow("ENOTDIR");
+    expect(existsSync(roundLockFolder(LOOPS, id, "r1"))).toBe(false);
+  });
+
   it.each([
     ["an empty folder", false],
     ["only the temporary file", true],

@@ -28,7 +28,8 @@ export type Closed = "notThere" | "stopped" | { unreadable: string } | { lock: O
 
 // Closes a round whose process has exited or was never started, waiting for its lock until `signal` fires. That is never
 // the run's own stop signal: one that has fired already would leave the round uncounted. The id is compared with the names
-// of what is there, never joined into a path unmatched. Throws, its lock let go, when "closed" cannot be written.
+// of what is there, never joined into a path unmatched. Throws when `rounds` cannot be listed, when the lock cannot be
+// taken for a reason other than being held, and, the lock let go, when "closed" cannot be written.
 export async function closeRound(
   loops: string, id: string, round: string, signal: AbortSignal, hooks: RecordHooks = {},
 ): Promise<Closed> {
