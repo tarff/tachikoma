@@ -5,7 +5,6 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { LONGEST_TIMER } from "../../src/core/budget.js";
 import { makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import { ownNewLoop } from "../../src/core/loopOwner.js";
 import {
@@ -940,6 +939,15 @@ describe("a timer loop's schedule", () => {
       this.time = time;
       fn();
     }
+    // Every timer armed fires in its turn until none is. The number only ends a test whose wait never would.
+    finish() {
+      for (let n = 0; this.pending && n < 1000; n++) this.fire();
+    }
+    // The computer sleeps: the clock goes on, but the timer, as on Windows and Linux, does not count that time.
+    sleep(ms: number) {
+      this.time += ms;
+      this.pending!.at += ms;
+    }
   }
 
   // What a wait came to, or "waiting" when it has not ended.
@@ -957,7 +965,7 @@ describe("a timer loop's schedule", () => {
       schedule.begin();
       clock.time += runs * MIN;
       const wait = schedule.wait(chose === undefined ? null : chose * MIN, null, never());
-      if (clock.pending) clock.fire();
+      clock.finish();
       expect(await now(wait)).toBe("start");
       at.push(clock.time / MIN);
     }
@@ -997,40 +1005,53 @@ describe("a timer loop's schedule", () => {
     expect(await starts(RANGE, ...rounds)).toEqual(at);
   });
 
-  it("starts one round when the timer fires late, and keeps to the first round's times", async () => {
+  it("starts one round within a minute of waking from a sleep, and keeps to the first round's times", async () => {
     const { clock, schedule } = after5();
     const late = schedule.wait(null, null, never());
-    clock.fire(200 * MIN);
+    clock.sleep(195 * MIN);
+    expect(clock.time).toBe(200 * MIN);
+    clock.fire();
     expect(await now(late)).toBe("start");
+    expect(clock).toMatchObject({ time: 201 * MIN, pending: undefined });
     schedule.begin();
     clock.time = 205 * MIN;
     const next = schedule.wait(null, null, never());
     expect(await now(next)).toBe("waiting");
-    clock.fire();
+    clock.finish();
     expect(await now(next)).toBe("start");
     expect(clock.time).toBe(210 * MIN);
+  });
+
+  it("finds a deadline that passed during a sleep within a minute of waking", async () => {
+    const { clock, schedule } = after5(RANGE);
+    const wait = schedule.wait(null, 100 * MIN, never());
+    clock.sleep(105 * MIN); // the next start is still ahead, at 120
+    clock.fire();
+    expect(await now(wait)).toBe("deadline");
+    expect(clock.time).toBe(111 * MIN);
   });
 
   it("counts a chosen wait from when a late round really began", async () => {
     const { clock, schedule } = after5(RANGE);
     const late = schedule.wait(45 * MIN, null, never());
-    clock.fire(200 * MIN);
+    clock.sleep(194 * MIN);
+    clock.fire();
     expect(await now(late)).toBe("start");
     schedule.begin();
-    void schedule.wait(45 * MIN, null, never());
-    expect(clock.pending!.at).toBe(245 * MIN);
+    const next = schedule.wait(45 * MIN, null, never());
+    clock.finish();
+    expect(await now(next)).toBe("start");
+    expect(clock.time).toBe(245 * MIN);
   });
 
-  it("reaches a wait longer than Node's longest timer by arming twice", async () => {
+  it("arms a long wait a minute at a time", async () => {
     const clock = new FakeClock();
-    const schedule = timerSchedule({ shortest: LONGEST_TIMER + 1000, longest: null }, clock);
+    const schedule = timerSchedule({ shortest: 2.5 * MIN, longest: null }, clock);
     schedule.begin();
     const wait = schedule.wait(null, null, never());
-    clock.fire();
-    expect(await now(wait)).toBe("waiting");
-    clock.fire();
+    clock.finish();
     expect(await now(wait)).toBe("start");
-    expect(clock.armed).toEqual([LONGEST_TIMER, 1000]);
+    expect(clock.armed).toEqual([60_000, 60_000, 30_000]);
   });
 
   it("ends at once at a stop during the wait, its timer cancelled", async () => {
@@ -1050,54 +1071,86 @@ describe("a timer loop's schedule", () => {
     expect(clock.armed).toEqual([]);
   });
 
-  it("leaves nothing listening to the stop signal once a wait has ended", async () => {
+  it.each([
+    ["start", null],
+    ["deadline", 20 * MIN],
+  ])("leaves nothing listening to the stop signal once a wait has ended at its %s", async (how, deadline) => {
     const { clock, schedule } = after5();
     const { signal } = new AbortController();
-    const wait = schedule.wait(null, null, signal);
+    const wait = schedule.wait(null, deadline, signal);
     expect(getEventListeners(signal, "abort")).toHaveLength(1);
-    clock.fire();
-    expect(await now(wait)).toBe("start");
+    clock.finish();
+    expect(await now(wait)).toBe(how);
     expect(getEventListeners(signal, "abort")).toHaveLength(0);
   });
 
   it.each([
-    ["before the next start", 20, 20, "deadline"],
+    ["before the next start", 20.5, 20.5, "deadline"],
     ["at the same moment as the next start", 30, 30, "deadline"],
     ["after the next start", 31, 30, "start"],
     ["passed already", 4, 5, "deadline"],
   ])("with a deadline %s, says what ended the wait", async (_, deadline, at, how) => {
     const { clock, schedule } = after5();
     const wait = schedule.wait(null, deadline * MIN, never());
-    if (clock.pending) clock.fire();
+    clock.finish();
     expect(await now(wait)).toBe(how);
     expect(clock.time).toBe(at * MIN);
   });
 
-  it("says the deadline when a late timer finds both it and the start passed", async () => {
+  it("says the deadline when it and the start both passed during a sleep", async () => {
     const { clock, schedule } = after5();
     const wait = schedule.wait(null, 100 * MIN, never());
-    clock.fire(200 * MIN);
+    clock.sleep(195 * MIN);
+    clock.fire();
     expect(await now(wait)).toBe("deadline");
   });
 
   it("goes by the clock when it was set forward during the wait", async () => {
     const { clock, schedule } = after5();
     const wait = schedule.wait(null, null, never());
-    clock.time = 25 * MIN; // set forward by 20 minutes; the timer still has its 25 to run
-    clock.fire(50 * MIN);
+    clock.fire(26 * MIN); // set forward by 20 minutes
+    expect(await now(wait)).toBe("waiting");
+    clock.finish();
     expect(await now(wait)).toBe("start");
-    expect(clock.armed).toEqual([25 * MIN]);
+    expect(clock.time).toBe(30 * MIN);
+    expect(clock.armed).toHaveLength(5);
   });
 
   it("arms again when the clock was set back during the wait and the start is still ahead", async () => {
     const { clock, schedule } = after5();
     const wait = schedule.wait(null, null, never());
-    clock.fire(10 * MIN); // set back by 20 minutes
+    clock.fire(2 * MIN); // set back by 4 minutes
     expect(await now(wait)).toBe("waiting");
-    clock.fire();
+    clock.finish();
     expect(await now(wait)).toBe("start");
-    expect(clock.armed).toEqual([25 * MIN, 20 * MIN]);
     expect(clock.time).toBe(30 * MIN);
+    expect(clock.armed).toHaveLength(29);
+  });
+
+  it("does not take a start time again when the clock was set back between the wait's end and the round", async () => {
+    const { clock, schedule } = after5();
+    const wait = schedule.wait(null, null, never());
+    clock.finish();
+    expect(await now(wait)).toBe("start");
+    clock.time -= 2000;
+    schedule.begin();
+    clock.time += 1000;
+    const next = schedule.wait(null, null, never());
+    clock.finish();
+    expect(await now(next)).toBe("start");
+    expect(clock.time).toBe(60 * MIN);
+  });
+
+  it("does not take a start time again when the clock was set back during the round", async () => {
+    const clock = new FakeClock();
+    clock.time = 60 * MIN;
+    const schedule = timerSchedule(EVERY_30, clock);
+    schedule.begin();
+    clock.time = 55 * MIN;
+    const wait = schedule.wait(null, null, never());
+    clock.finish();
+    expect(await now(wait)).toBe("start");
+    expect(clock.time).toBe(90 * MIN);
   });
 
   // Between rounds nothing else keeps the loop's process alive, so this timer must (the budget's does not).
