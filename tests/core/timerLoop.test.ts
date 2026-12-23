@@ -1141,6 +1141,32 @@ describe("a timer loop's schedule", () => {
     expect(clock.time).toBe(60 * MIN);
   });
 
+  it("does not hold up the second round when the clock was set back just before the first", async () => {
+    const clock = new FakeClock();
+    clock.time = 5 * MIN;
+    const schedule = timerSchedule({ shortest: 1000, longest: null }, clock);
+    expect(await now(schedule.wait(null, null, never()))).toBe("start");
+    clock.time -= 5000;
+    schedule.begin();
+    const wait = schedule.wait(null, null, never());
+    clock.finish();
+    expect(await now(wait)).toBe("start");
+    expect(clock.time).toBe(5 * MIN - 4000);
+  });
+
+  it("counts a chosen wait from the round's own start when the clock was set back between the wait's end and the round", async () => {
+    const { clock, schedule } = after5(RANGE);
+    const wait = schedule.wait(45 * MIN, null, never());
+    clock.finish();
+    expect(await now(wait)).toBe("start");
+    clock.time = 40 * MIN;
+    schedule.begin();
+    const next = schedule.wait(10 * MIN, null, never());
+    clock.finish();
+    expect(await now(next)).toBe("start");
+    expect(clock.time).toBe(50 * MIN);
+  });
+
   it("does not take a start time again when the clock was set back during the round", async () => {
     const clock = new FakeClock();
     clock.time = 60 * MIN;

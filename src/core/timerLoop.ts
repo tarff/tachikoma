@@ -246,7 +246,8 @@ export function timerSchedule(
 ) {
   let first: number | undefined;
   let last = 0;
-  let taken = 0; // the start time the last wait ended at: later than `last` if the clock was set back before the round began
+  // The start time the last wait ended at, once a round has begun: later than `last` if the clock was set back before the next.
+  let taken = 0;
   const next = (chosen: number | null) => {
     if (first === undefined) return now();
     if (every.longest !== null) return last + (chosen ?? every.longest);
@@ -278,7 +279,7 @@ export function timerSchedule(
           const time = now();
           if (deadline !== null && time >= deadline) return end("deadline");
           if (time >= start) {
-            taken = start;
+            if (first !== undefined) taken = start;
             return end("start");
           }
           timer = setTimer(look, Math.min(start - time, (deadline ?? Infinity) - time, LOOK_EVERY));
