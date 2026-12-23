@@ -752,16 +752,46 @@ describe("counting a timer loop's round", () => {
         if (bytes.includes(`{"row":"${kind}"`)) throw new Error("disk full");
         return writeSync(fd, bytes, from, length, at);
       };
-      expect(await left(id, undefined, { write })).toEqual({ notWritten: "disk full" });
+      expect(await left(id, undefined, { write })).toEqual({ loop: state(id), cut: { notWritten: "disk full" } });
       expect(state(id)).toMatchObject({ uncounted: both, used: { requests: 0 } });
       expect(rows(roundFolder(LOOPS, id, both[1]!)).at(-1)).toBe("round ended"); // not closed
       expect(await left(id)).toMatchObject({ loop: { uncounted: [], used: { requests: 2, units: 14 } } });
     });
 
+    // The loop's owner saves this time in its last row (C2), so an older one would lose the round counted here.
+    it.each(["closed", "totals"])("gives the loop's record with the rounds counted before one whose %s row fails", async (kind) => {
+      const id = loop();
+      const first = ran(id, BEGAN, ...ONE, end("finished"));
+      const second = ran(id, BEGAN, ...ONE, end("finished"));
+      let seen = 0;
+      const write: RecordHooks["write"] = (fd, bytes, from, length, at) => {
+        if (bytes.includes(`{"row":"${kind}"`) && ++seen === 2) throw new Error("disk full");
+        return writeSync(fd, bytes, from, length, at);
+      };
+      const got = await left(id, undefined, { write });
+      expect(got).toEqual({ loop: state(id), cut: { notWritten: "disk full" } });
+      expect(got).toMatchObject({ loop: { uncounted: [second], used: { requests: 1, time: 15 } } });
+      expect(totals(id).map((row) => row.id)).toEqual([first]);
+    });
+
+    it("stops when the loop's record cannot be read back after a count, the next round left as it was", async () => {
+      const id = loop();
+      const both = [ran(id, BEGAN, ...ONE, end("finished")), ran(id, BEGAN, ...ONE, end("finished"))];
+      const write: RecordHooks["write"] = (fd, bytes, from, length, at) => {
+        if (!bytes.includes('{"row":"totals"')) return writeSync(fd, bytes, from, length, at);
+        writeSync(fd, "damaged\n", at);
+        return length;
+      };
+      expect(await left(id, undefined, { write })).toEqual({
+        unreadable: expect.stringContaining("record.jsonl, line 5: not a row of this record"),
+      });
+      expect(both.map((round) => rows(roundFolder(LOOPS, id, round)).at(-1))).toEqual(["closed", "round ended"]);
+    });
+
     it("says it was stopped when the signal it is given fires, nothing counted", async () => {
       const id = loop();
       const round = ran(id, BEGAN, ...ONE, end("finished"));
-      expect(await left(id, undefined, undefined, AbortSignal.abort())).toBe("stopped");
+      expect(await left(id, undefined, undefined, AbortSignal.abort())).toEqual({ loop: state(id), cut: "stopped" });
       expect(state(id).uncounted).toEqual([round]);
     });
   });

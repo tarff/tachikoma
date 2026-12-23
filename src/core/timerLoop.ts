@@ -150,9 +150,10 @@ function removeRound(folder: string): void {
   }
 }
 
-// What counting every round left behind came to: the loop's record as last read; "stopped" when the wait for a round's
-// lock was; or, as countRound has them, why something was not written or why the loop cannot go on.
-export type Left = { loop: LoopState } | "stopped" | { notWritten: string } | { unreadable: string };
+// What counting every round left behind came to. `loop` is the loop's record as last read, from which alone the caller takes
+// the loop's time, also when it was cut short: `cut` is "stopped" when the wait for a round's lock was, or why something
+// was not written. `unreadable`: why the loop cannot go on.
+export type Left = { loop: LoopState; cut?: "stopped" | { notWritten: string } } | { unreadable: string };
 
 // Closes and counts every round the loop's record names without a totals row, in its order, up to the first that cannot be
 // read or written. The rounds' folder is looked over first: with anything unexpected in it nothing is written or removed.
@@ -172,11 +173,13 @@ export async function countLeft(
     try {
       closed = await closeRound(loops, id, round, signal, hooks);
     } catch (err) {
-      return { notWritten: errorText(err) };
+      return { loop, cut: { notWritten: errorText(err) } };
     }
-    if (closed === "stopped" || (closed !== "notThere" && "unreadable" in closed)) return closed;
+    if (closed === "stopped") return { loop, cut: closed };
+    if (closed !== "notThere" && "unreadable" in closed) return closed;
     const got = countRound(loops, id, round, closed, { time: time() }, hooks);
-    if (!("counted" in got)) return got;
+    if ("unreadable" in got) return got;
+    if ("notWritten" in got) return { loop, cut: got };
     loop = got.loop;
   }
   return { loop };
