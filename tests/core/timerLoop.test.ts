@@ -5,22 +5,25 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { type TimeCounts, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { parseTime } from "../../src/core/budgetText.js";
 import { makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import { ownNewLoop } from "../../src/core/loopOwner.js";
 import {
-  addRow, createRecord, type HandedRow, type LoopOptions, type LoopState, readLoop, readRound, recordFile, type RecordHooks,
-  type RoundHow, type Row, type StartRow, type TotalsRow,
+  addRow, createRecord, type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, readRound, recordFile,
+  type RecordHooks, type RoundHow, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import {
-  type Closed, closeRound, countLeft, countRound, type Counted, makeRound, timerSchedule, type Waited,
+  anyFailed, beforeRound, type Closed, closeRound, countLeft, countRound, type Counted, endsNow, loopClock, makeRound,
+  timerSchedule, type Waited,
 } from "../../src/core/timerLoop.js";
 import { errorText } from "../../src/core/types.js";
 import { system32 } from "../../src/exec/env.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { fileTempDir, tempDir } from "../helpers.js";
 
-// Release 13a plan, part 2a, pieces 3 to 6 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a product
-// setting.
+// Release 13a plan, part 2a, pieces 3 to 6 and 8 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a
+// product setting.
 
 const CHILD = path.resolve("tests/core/loopOwner-child.ts");
 
@@ -1199,5 +1202,242 @@ describe("a timer loop's schedule", () => {
     stop.abort();
     expect(await now(stopped)).toBe("stopped");
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+// Piece 8 (C2, C7 and C9): real records, read as the loop's process reads them, on a clock that moves only when a test says so.
+describe("whether a timer loop goes on, and what its next round is handed", () => {
+  const MIN = 60_000;
+  const LAUNCHED = 1000 * MIN; // the clock's reading at the launch
+  const NONE = { rounds: null, time: null, requests: null, cost: null };
+  const PAID = ["openai:a", null, undefined, "anthropic:b"];
+  const LOCAL = ["openai:a", null, "ollama:x", undefined];
+
+  interface Given {
+    limits: Partial<LoopLimits>;
+    counts?: TimeCounts;
+    longest?: number;
+    saved?: number; // the time in its last row before the rounds
+  }
+  type Ran = Partial<Pick<TotalsRow, "how" | "note">> & Partial<TotalsRow["used"]>;
+  // A timer loop's record with these rounds counted, as read. Each adds its own time to the loop's.
+  function record({ limits, counts = "working", longest, saved = 0 }: Given, ...rounds: Ran[]): LoopState {
+    const id = `loop-${++made}`;
+    const folder = recordFolder(LOOPS, id);
+    createRecord(LOOPS, id, {
+      ...start(id), repeat: { every: { shortest: 10 * MIN, longest: longest ?? null }, typed: [] },
+      limits: { ...NONE, ...limits }, options: { ...OPTIONS, timeCounts: counts },
+    });
+    let time = saved;
+    addRow(folder, { row: "running", time });
+    for (const [i, { how = "finished", note = null, ...used }] of rounds.entries()) {
+      addRow(folder, { row: "round", n: i + 1, id: `r${i}`, time });
+      const own = { requests: 1, units: 0, unknown: 0, time: 0, counted: [], ...used };
+      time += own.time;
+      addRow(folder, { row: "totals", id: `r${i}`, used: own, how, wait: null, note, time });
+    }
+    return readLoop(folder) as LoopState;
+  }
+  // The loop's clock for a process launched with this record, `since` the launch on the system's clock.
+  function clockOf(loop: LoopState, since = 0, launched = LAUNCHED) {
+    const { limits, used, start: { options } } = loop;
+    let now = launched + since;
+    const clock = loopClock({ counts: options.timeCounts, held: used.time, limit: limits.time, launched, now: () => now });
+    return { clock, at: (after: number) => void (now = launched + after) };
+  }
+  // The hand-over of a loop that goes on. Making the round shows that its record takes it.
+  function handed(loop: LoopState, clock = clockOf(loop).clock) {
+    const got = beforeRound(loop, clock, PAID);
+    if (!("handed" in got)) throw new Error(`no round: ${got.line}`);
+    makeRound(LOOPS, loop.start.id, { n: loop.nextRound, time: loop.used.time }, got.handed);
+    return got.handed;
+  }
+
+  describe("the loop's clock", () => {
+    it("adds the time since the launch to the time the record held, in real clock time", () => {
+      const { clock, at } = clockOf(record({ limits: { time: 60 * MIN }, counts: "wall", saved: 40 * MIN }), 5 * MIN);
+      expect(clock.time()).toBe(45 * MIN);
+      at(6 * MIN);
+      expect(clock.time()).toBe(46 * MIN);
+    });
+
+    it("gives the time the record held when the clock is set back before the launch", () => {
+      const { clock } = clockOf(record({ limits: { time: 60 * MIN }, counts: "wall", saved: 40 * MIN }), -5 * MIN);
+      expect(clock.time()).toBe(40 * MIN);
+    });
+
+    it("does not add a round's own time to real clock time", () => {
+      const { clock } = clockOf(record({ limits: { time: 60 * MIN }, counts: "wall" }), 5 * MIN);
+      clock.read(record({ limits: { time: 60 * MIN }, counts: "wall" }, { time: 20 * MIN }));
+      expect(clock.time()).toBe(5 * MIN);
+    });
+
+    it("gives the record's time in working time until it is handed a new read, and then that", () => {
+      const { clock, at } = clockOf(record({ limits: { time: 60 * MIN }, saved: 10 * MIN }));
+      at(30 * MIN);
+      expect(clock.time()).toBe(10 * MIN);
+      clock.read(record({ limits: { time: 60 * MIN }, saved: 10 * MIN }, { time: 7 * MIN }));
+      expect(clock.time()).toBe(17 * MIN);
+    });
+
+    it.each<[string, Given, number | null]>([
+      ["a first launch", { limits: { time: 60 * MIN }, counts: "wall" }, LAUNCHED + 60 * MIN],
+      ["a record with 40 minutes saved", { limits: { time: 60 * MIN }, counts: "wall", saved: 40 * MIN }, LAUNCHED + 20 * MIN],
+      ["working time", { limits: { time: 60 * MIN } }, null],
+      ["no time limit", { limits: { rounds: 3 }, counts: "wall" }, null],
+      ["a moment that is no safe whole number", { limits: { time: Number.MAX_SAFE_INTEGER }, counts: "wall" }, null],
+    ])("ends the time limit at the right moment: %s", (_name, given, deadline) => {
+      expect(clockOf(record(given), 5 * MIN).clock.deadline).toBe(deadline);
+    });
+
+    it("by default reads the system's clock", () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: LAUNCHED + 3 * MIN });
+      onTestFinished(() => void vi.useRealTimers());
+      expect(loopClock({ counts: "wall", held: 0, limit: null, launched: LAUNCHED }).time()).toBe(3 * MIN);
+    });
+  });
+
+  describe("what a round is handed", () => {
+    it("hands the first round the whole limits, the prompt and the safety options", () => {
+      const options = { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts };
+      expect(handed(record({ limits: { rounds: 3, time: 60 * MIN, requests: 5, cost: 100 } }))).toEqual({
+        prompt: "look", range: null, rounds: true, limits: { time: 60 * MIN, requests: 5, cost: 100 }, deadline: null, note: null,
+        options,
+      });
+    });
+
+    it("hands the second round what the first left, and nothing used", () => {
+      const loop = record({ limits: { time: 60 * MIN, requests: 5, cost: 100 } }, { requests: 2, units: 30, time: 20 * MIN });
+      const got = handed(loop);
+      expect(got.limits).toEqual({ time: 40 * MIN, requests: 3, cost: 70 });
+      expect(got.rounds).toBe(false);
+      expect(Object.keys(got).sort()).toEqual(["deadline", "limits", "note", "options", "prompt", "range", "rounds"]);
+    });
+
+    it("hands on the limits in force after a resume, not the first launch's", () => {
+      const { start: { id } } = record({ limits: { requests: 5 } }, { requests: 5, how: "requests" });
+      addRow(recordFolder(LOOPS, id), { row: "running again", limits: { ...NONE, rounds: 4, requests: 8 }, time: 0 });
+      const got = handed(readLoop(recordFolder(LOOPS, id)) as LoopState);
+      expect(got).toMatchObject({ rounds: true, limits: { time: null, requests: 3, cost: null } });
+    });
+
+    it("hands on the limit less the rounds' own times, and no deadline, in working time", () => {
+      const loop = record({ limits: { time: 60 * MIN } }, { time: 10 * MIN }, { time: 15 * MIN });
+      expect(handed(loop, clockOf(loop, 50 * MIN).clock)).toMatchObject({ limits: { time: 35 * MIN }, deadline: null });
+    });
+
+    it("hands every round the same deadline in real clock time, with the time left until it", () => {
+      const given: Given = { limits: { time: 60 * MIN }, counts: "wall" };
+      const { clock, at } = clockOf(record(given));
+      at(MIN);
+      const deadline = LAUNCHED + 60 * MIN;
+      expect(handed(record(given), clock)).toMatchObject({ limits: { time: 59 * MIN }, deadline });
+      at(30 * MIN);
+      const next = record(given, { time: 3 * MIN });
+      clock.read(next);
+      expect(handed(next, clock)).toMatchObject({ limits: { time: 30 * MIN }, deadline });
+    });
+
+    it("hands on what is left when the record already held 40 minutes", () => {
+      const loop = record({ limits: { time: 60 * MIN }, counts: "wall", saved: 40 * MIN });
+      expect(handed(loop, clockOf(loop, 5 * MIN).clock)).toMatchObject({ limits: { time: 15 * MIN }, deadline: LAUNCHED + 20 * MIN });
+    });
+
+    it("hands on no deadline but the time left with the longest time limit there is", () => {
+      const time = parseTime(`${Math.floor(Number.MAX_SAFE_INTEGER / 1000)}s`, "--max-time");
+      const loop = record({ limits: { time }, counts: "wall" });
+      expect(handed(loop, clockOf(loop, 5 * MIN).clock)).toMatchObject({ limits: { time: time - 5 * MIN }, deadline: null });
+    });
+
+    it("works out the time left at the moment it found that some was left", () => {
+      const loop = record({ limits: { time: 60 * MIN }, counts: "wall" });
+      let reading = LAUNCHED + 60 * MIN - 2;
+      const now = () => ++reading; // a clock that goes on at each look: 1 ms left, then none
+      const clock = loopClock({ counts: "wall", held: 0, limit: 60 * MIN, launched: LAUNCHED, now });
+      expect(handed(loop, clock).limits.time).toBe(1);
+    });
+
+    it("hands on the range when the model may choose the wait", () => {
+      expect(handed(record({ limits: { rounds: 3 }, longest: 120 * MIN })).range).toEqual({ shortest: 10 * MIN, longest: 120 * MIN });
+    });
+
+    it("hands on the last counted round's note, and none after a round that left none", () => {
+      const limits = { rounds: 5 };
+      expect(handed(record({ limits }, { note: "one" }, { note: "two" })).note).toBe("two");
+      expect(handed(record({ limits }, { note: "one" }, {})).note).toBeNull();
+    });
+  });
+
+  describe("whether it goes on", () => {
+    const DOLLAR = UNITS_PER_DOLLAR;
+    it.each<[string, Given, Ran[], string]>([
+      ["the rounds are used up", { limits: { rounds: 2 } }, [{ how: "failed" }, {}], "The loop finished: 2 of 2 rounds."],
+      ["the rounds and the requests both", { limits: { rounds: 1, requests: 1 } }, [{}], "The loop finished: 1 of 1 rounds."],
+      ["the requests ran out", { limits: { rounds: 3, requests: 2 } }, [{ requests: 2 }], "The request limit ran out: 2 of 2 requests."],
+      ["the money", { limits: { cost: 2 * DOLLAR } }, [{ units: 2.5 * DOLLAR }], "The cost limit ran out: $2.50 of $2.00."],
+      ["the working time", { limits: { time: 30 * MIN } }, [{ time: 30 * MIN }], "The time limit ran out: 30m of 30m (working time)."],
+    ])("is finished when the record says so: %s", (_name, given, rounds, line) => {
+      const loop = record(given, ...rounds);
+      expect(loop.state).toBe("finished");
+      expect(endsNow(loop, loop.used.time)).toEqual({ line, how: "finished" });
+      expect(beforeRound(loop, clockOf(loop).clock, PAID)).toEqual({ line, how: "finished" });
+    });
+
+    it("names the limit that finished the record though the time has run out since", () => {
+      const loop = record({ limits: { time: 60 * MIN, requests: 1 }, counts: "wall" }, {});
+      expect(endsNow(loop, 60 * MIN)).toEqual({ line: "The request limit ran out: 1 of 1 requests.", how: "finished" });
+    });
+
+    it.each<[string, Given, Ran[], number, string, string]>([
+      ["the time, by the clock", { limits: { time: 60 * MIN, rounds: 3 }, counts: "wall" }, [{}], 60 * MIN,
+        "The time limit ran out: 1h of 1h (wall-clock time).", "time"],
+      ["the time before the others", { limits: { time: 60 * MIN, requests: 1 }, counts: "wall" }, [{ how: "requests" }], 61 * MIN,
+        "The time limit ran out: 1h1m of 1h (wall-clock time).", "time"],
+      ["the requests", { limits: { requests: 2 } }, [{ requests: 2, how: "requests" }], 0,
+        "The request limit ran out: 2 of 2 requests.", "requests"],
+      ["the money", { limits: { cost: 2 * DOLLAR } }, [{ units: 2 * DOLLAR, how: "cost" }], 0,
+        "The cost limit ran out: $2.00 of $2.00.", "cost"],
+      ["the money before a charge that was not reported", { limits: { cost: DOLLAR } }, [{ units: DOLLAR, unknown: 1, how: "cost" }], 0,
+        "The cost limit ran out: $1.00 of $1.00.", "cost"],
+      ["a charge that was not reported, with the rounds limited too", { limits: { cost: 2 * DOLLAR, rounds: 3 } },
+        [{ units: DOLLAR / 2, unknown: 1 }], 0,
+        "A request's charge was not reported, so the cost limit cannot be counted on alone: $0.50 of $2.00 confirmed, 1 request unknown. Run again with --max-time or --max-requests as well.",
+        "unknown"],
+    ])("stops unfinished: %s", (_name, given, rounds, time, line, how) => {
+      const loop = record(given, ...rounds);
+      expect(loop.state).toBe("unfinished");
+      expect(endsNow(loop, time)).toEqual({ line, how });
+      expect(beforeRound(loop, clockOf(loop, time).clock, LOCAL)).toEqual({ line, how }); // before the models are looked at
+    });
+
+    it("goes on with a millisecond of its time left, and not with none", () => {
+      const loop = record({ limits: { time: 60 * MIN }, counts: "wall" });
+      expect(endsNow(loop, 60 * MIN - 1)).toBeUndefined();
+      expect(endsNow(loop, 60 * MIN)).toMatchObject({ how: "time" });
+    });
+
+    it("stops before a round for a model that costs nothing under the cost limit alone, and is not asked after a count", () => {
+      const loop = record({ limits: { cost: 100 } }, { units: 10 });
+      expect(beforeRound(loop, clockOf(loop).clock, LOCAL)).toEqual({
+        line: "--max-cost alone is no limit for a loop: ollama:x runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit.",
+        how: "local",
+      });
+      expect(endsNow(loop, 0)).toBeUndefined();
+    });
+
+    it("runs a model that costs nothing when there is a rounds limit too", () => {
+      const loop = record({ limits: { cost: 100, rounds: 3 } });
+      expect(beforeRound(loop, clockOf(loop).clock, LOCAL)).toHaveProperty("handed");
+    });
+  });
+
+  it.each<[TotalsRow["how"][], boolean]>([
+    [[], false],
+    [["finished", "finished"], false],
+    [["failed", "finished"], true],
+    [["finished", "stuck"], true],
+    [["noResult", "stopped", "cost"], false],
+  ])("says whether a counted round failed or was stuck: %j", (hows, failed) => {
+    expect(anyFailed(record({ limits: { rounds: 9 } }, ...hows.map((how) => ({ how }))).totals)).toBe(failed);
   });
 });

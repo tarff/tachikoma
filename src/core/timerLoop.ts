@@ -2,13 +2,16 @@ import { randomUUID } from "node:crypto";
 import { type Dirent, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
-import type { BudgetOptions } from "./budget.js";
+import type { BudgetOptions, LimitKind, TimeCounts } from "./budget.js";
+import { limitLine } from "./budgetText.js";
 import { recordFolder, roundFolder, roundLockFolder, waitForRound } from "./loopLock.js";
 import type { RoundMessage } from "./loopOwner.js";
 import {
-  addRow, createRecord, type HandedRow, type LoopState, readLoop, readRound, recordFile, type RecordHooks, type RoundState,
-  type TotalsRow,
+  addRow, createRecord, type HandedRow, type LoopHow, type LoopState, readLoop, readRound, recordFile, type RecordHooks,
+  type RoundState, type StartRow, type TotalsRow,
 } from "./loopRecord.js";
+import { localUnderCostAlone, usedUp } from "./loopRules.js";
+import { costAlone, loopFinished } from "./loopText.js";
 import { errorText } from "./types.js";
 
 // The rounds of a timer loop, made, closed and counted by the loop's process (release 13a plan, part 2a; its R3 and C3). Everything
@@ -291,3 +294,86 @@ export function timerSchedule(
     },
   };
 }
+
+// A timer loop's time used, in milliseconds (part 2a, C2), kept by the loop's process; nothing here throws. In real clock
+// time: what the record held when this process took the loop over, and the time since its launch. In working time: what
+// the loop's record says as last read, so it has nothing that adds.
+export interface LoopClock {
+  time(): number;
+  // Hands it the loop's record as read back after a count.
+  read(loop: Pick<LoopState, "used">): void;
+  // The moment the time limit ends, as a reading of the clock, the same for every round; null with no time limit, in
+  // working time, or when that moment is no safe whole number.
+  deadline: number | null;
+}
+
+// `held`: the time the record held, 0 at a first launch; `limit`: the time limit in force; `launched`: when this process was.
+export function loopClock(
+  o: { counts: TimeCounts; held: number; limit: number | null; launched: number; now?: () => number },
+): LoopClock {
+  const { counts, held, limit, launched, now = () => Date.now() } = o;
+  if (counts === "working") {
+    let time = held;
+    return { time: () => time, read: ({ used }) => void (time = used.time), deadline: null };
+  }
+  const end = limit === null ? null : launched + (limit - held);
+  return {
+    time: () => held + Math.max(0, now() - launched), // never less than the record's, though the clock was set back
+    read: () => {},
+    deadline: Number.isSafeInteger(end) ? end : null,
+  };
+}
+
+// Why a timer loop ends between two rounds: the line to say, not escaped, and how.
+export interface EndsNow {
+  line: string;
+  how: "finished" | LoopHow;
+}
+
+// Whether a timer loop ends here, asked after each count and before each round (C9), with its record as just read and the
+// clock's time: undefined when it goes on. Only the first of what applies is named, so one line alone is said. A record that
+// says finished names what finished it, even if the time has run out since.
+export function endsNow(loop: LoopState, time: number): EndsNow | undefined {
+  const { limits, used, roundsUsed: rounds } = loop;
+  const finished = loop.state === "finished";
+  const out = finished && loop.left.rounds === 0 ? "rounds" : usedUp(limits, { ...used, rounds, ...(finished ? {} : { time }) });
+  const why = out ?? (loop.onHold ? "unknown" : undefined);
+  if (why === undefined) return undefined;
+  const max = (kind: LimitKind) => limits[kind] ?? undefined;
+  const line = why === "rounds"
+    ? loopFinished(rounds, limits.rounds!)
+    : limitLine(why, {
+        time: { used: time, max: max("time") }, requests: { used: used.requests, max: max("requests") },
+        cost: { used: used.units, max: max("cost") }, unknown: used.unknown, blocked: why,
+      }, loop.start.options.timeCounts, true);
+  return { line, how: finished ? "finished" : why };
+}
+
+// The same question before a round, with the models it will use (the lead, fallback, worker and judge) for R7's rule 2; and
+// when the loop goes on, what the round is handed (R5): each limit's rest, never zero, as the time is read only once.
+export function beforeRound(
+  loop: LoopState, clock: LoopClock, models: readonly (string | null | undefined)[],
+): EndsNow | { handed: Omit<HandedRow, "row" | "id"> } {
+  const { start, limits, left } = loop;
+  const time = clock.time();
+  const ends = endsNow(loop, time);
+  if (ends) return ends;
+  const model = localUnderCostAlone(limits, models);
+  if (model !== undefined) return { line: costAlone("--max-cost", model), how: "local" };
+  const { shortest, longest } = (start.repeat as Extract<StartRow["repeat"], { every: unknown }>).every;
+  const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = start.options;
+  return {
+    handed: {
+      prompt: start.prompt,
+      range: longest === null ? null : { shortest, longest },
+      rounds: limits.rounds !== null,
+      limits: { time: limits.time === null ? null : limits.time - time, requests: left.requests, cost: left.cost },
+      deadline: clock.deadline,
+      note: loop.totals.at(-1)?.note ?? null,
+      options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },
+    },
+  };
+}
+
+// Whether any round counted failed or was stuck, earlier launches' too: a finished loop's exit code goes by it (C6).
+export const anyFailed = (totals: TotalsRow[]) => totals.some(({ how }) => how === "failed" || how === "stuck");
