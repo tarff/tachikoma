@@ -409,6 +409,8 @@ describe("counting a timer loop's round", () => {
     ["stopped, a request", [BEGAN, ...ONE, end("stopped")], "stopped", REQUEST],
     ["stopped, a request open", [BEGAN, SENT, end("stopped")], "stopped", { ...ALONE, requests: 1, unknown: 1 }],
     ["a time limit, no request", [BEGAN, end("time")], "time", ALONE],
+    ["a cost limit, no request", [BEGAN, end("cost")], "cost", ALONE],
+    ["a request limit, no request", [BEGAN, end("requests")], "requests", ALONE],
     ["a cost limit, a request", [BEGAN, ...ONE, end("cost")], "cost", REQUEST],
     ["an unreported charge, no request", [BEGAN, end("unknown")], "unknown", ALONE],
     ["a free request, no request", [BEGAN, end("free")], "free", ALONE],
