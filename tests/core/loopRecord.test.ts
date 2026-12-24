@@ -792,6 +792,16 @@ describe("a loop's record: finding and removing", () => {
     expect([findRecord("loop-1", other), findRecord("loop-2", other)]).toEqual([loops, undefined]);
   });
 
+  it("leaves out a loop's own folder that is a link, though a record is there", () => {
+    const data = tempDir("tachi-data-");
+    const loops = loopsDir(tempDir("tachi-a-"), data);
+    createRecord(loops, "loop-1", start());
+    renameSync(recordFolder(loops, "loop-1"), path.join(data, "elsewhere"));
+    symlinkSync(path.join(data, "elsewhere"), recordFolder(loops, "loop-1"), "junction");
+    expect(existsSync(recordFile(recordFolder(loops, "loop-1")))).toBe(true);
+    expect(findRecord("loop-1", data)).toBeUndefined();
+  });
+
   it("removes a record's folder with its rounds, given the held lock, and leaves the locks", () => {
     const loops = loopsDir(tempDir("tachi-a-"), tempDir("tachi-data-"));
     const lock = makeAndTake(lockFolder(loops, "loop-1"));

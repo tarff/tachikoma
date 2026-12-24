@@ -357,6 +357,16 @@ describe("sessions", { timeout: 15_000 }, () => {
       expect(existsSync(path.join(data, "loops", "locks"))).toBe(false);
     });
 
+    // As a removal of the loop cut short leaves it, for good.
+    it("deletes an old session whose loop's folder holds its rounds but no record any more", () => {
+      const { data, dir } = place();
+      age(session(dir, "old", { prompt: "hi" }), old);
+      const rounds = path.join(recordFolder(path.join(data, "loops", path.basename(dir)), "old"), "rounds");
+      mkdirSync(rounds, { recursive: true });
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect([readdirSync(dir), existsSync(rounds)]).toEqual([[], true]);
+    });
+
     // Its loop's resume may want the session's lock at that moment.
     it("never touches the lock of an old session that has a loop record", () => {
       const { data, dir } = place();
