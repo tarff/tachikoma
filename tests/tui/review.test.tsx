@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   realpathSync,
   rmdirSync,
   symlinkSync,
@@ -307,6 +308,28 @@ describe("Review of a copy whose files changed after they were applied", SLOW, (
     expect(ended).toMatchObject([{ how: "applied", removed: true, lines: ["2 applied, 0 skipped", "The copy was removed."] }]);
     expect(w.read("a.txt")).toBe("two\n");
     expect(readdirSync(w.root).sort()).toEqual([".tachikoma", "a.txt", "b.txt"]);
+  });
+});
+
+describe("Review of a copy with a file renamed only in letter case and changed after it was applied", SLOW, () => {
+  it("lists that file alone, and applies it with no question", async () => {
+    const w = world({ "Readme.md": "a\n" });
+    renameSync(path.join(w.work, "Readme.md"), path.join(w.work, "README.md"));
+    w.save();
+    const ctx = { root: w.root, base: path.join(w.folder, "base"), work: w.work, manifest: w.manifest, session: "s1" };
+    // Deletes first, as the review applies them.
+    for (const c of (await changes(w.manifest, w.work)).changes.reverse()) expect(await applyChange(c, ctx)).toEqual({ path: c.path, result: "applied" });
+    w.box("README.md", "two\n");
+    const { app, ended } = open(w);
+    await until(app, TOP);
+    expect(rowsOf(app)[0]).toBe(`${TOP}1 file. ${KEYS}`);
+    await press(app, "a");
+    await until(app, "1 applied, 0 skipped");
+    expect(app.lastFrame()).not.toContain("changed in your folder");
+    await press(app, "x");
+    expect(ended).toMatchObject([{ how: "applied", removed: true }]);
+    expect(readdirSync(w.root).sort()).toEqual([".tachikoma", "README.md"]);
+    expect(w.read("README.md")).toBe("two\n");
   });
 });
 
