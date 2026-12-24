@@ -18,7 +18,7 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
   loopFinished, loopNotStarted, NEEDS_COMMAND,
-  NEEDS_LIMIT, noRequest, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
+  NEEDS_LIMIT, noRequest, noResult, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
@@ -1503,5 +1503,77 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     h.ctrlC();
     expect(await exited).toBe(128 + constants.signals.SIGTERM);
     expect(left(h).state).toMatchObject({ ended: "stopped", totals: [] });
+  });
+
+  // The one round begun and not counted yet, and what its record says.
+  const running = (h: Harness) => {
+    const { id, state } = left(h);
+    expect(state.uncounted).toHaveLength(1);
+    const round = state.uncounted[0]!;
+    const { pid, ended } = readRound(roundFolder(loops(h), id, round)) as Exclude<ReturnType<typeof readRound>, "missing">;
+    return { id, round, pid: pid!, ended };
+  };
+  const roundsLeft = (h: Harness, id: string) => inFolder(path.join(recordFolder(loops(h), id), "rounds"));
+
+  // Both processes get the press, as from a terminal. The round may see that its loop's process let go of it before it sees the
+  // press; then it says so, and its record has that ending.
+  it("every: Ctrl-C in a round", async () => {
+    const h = await harness(() => new Promise<Reply>(() => {}));
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { round } = running(h);
+    h.ctrlC();
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([CTRL_C, "", 1]);
+    const { id, state } = left(h);
+    expect(lines(r.stderr()).filter((line) => line !== LOOP_GONE)).toEqual([roundLine(1, 2, "stopped"), notFinished(id)]);
+    expect(state).toMatchObject({ state: "unfinished", ended: "stopped", uncounted: [], totals: [{ id: round, used: { requests: 1, unknown: 1 } }] });
+    expect(["stopped", "loopGone"]).toContain(state.totals[0]!.how);
+    const last = rowsOf(h, id).at(-1)!;
+    expect([last.row, last.time >= state.totals[0]!.used.time, last.time > 0]).toEqual(["ended", true, true]);
+    expect(roundsLeft(h, id)).toEqual([]);
+  });
+
+  // Nothing but the wait's timer keeps the loop's process alive then: without it the process would end by itself, not with 130.
+  it("every: Ctrl-C in the wait", async () => {
+    const h = await harness();
+    const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-rounds", "2", "-p", "look"]);
+    const finished = roundLine(1, 2, "finished");
+    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[finished], 1]));
+    expect(r.child.exitCode).toBeNull();
+    h.ctrlC();
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([CTRL_C, "done\n", 1]);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([finished, notFinished(id)]);
+    expect(state).toMatchObject({ state: "unfinished", ended: "stopped", roundsUsed: 1, uncounted: [], totals: [{ how: "finished" }] });
+  });
+
+  it("every: a round is killed", async () => {
+    const h = await harness(() => new Promise<Reply>(() => {}));
+    const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1s", "--max-rounds", "3", "-p", "look", "--json"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id, round, pid } = running(h);
+    process.kill(pid, "SIGKILL");
+    expect([await r.closed, h.sent.length]).toEqual([1, 1]);
+    expect(lines(r.stderr())).toEqual([noResult(1), notFinished(id)]);
+    expect(loopEvents(r)).toEqual([{ round: 1, of: 3, ended: "no result" }, { ended: "no result", resume: id }]);
+    expect(left(h).state).toMatchObject({
+      state: "unfinished", ended: "noResult", uncounted: [], totals: [{ id: round, how: "noResult", used: { requests: 1, units: 0, unknown: 1 } }],
+    });
+    expect(roundsLeft(h, id)).toEqual([]);
+  });
+
+  // Windows may end the round with its loop's process, before it can write its ending (answers.md item 40).
+  it("every: the loop's process is killed in a round", async () => {
+    const h = await harness(() => new Promise<Reply>(() => {}));
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id, round, pid } = running(h);
+    const exited = new Promise((resolve) => r.child.on("exit", (_code, sig) => resolve(sig)));
+    r.child.kill("SIGKILL");
+    expect(await exited).toBe("SIGKILL");
+    await h.until(() => expect(alive(pid)).toBe(false));
+    expect([h.sent.length, underLock(h, id, () => "taken")]).toEqual([1, "taken"]);
+    expect(left(h).state).toMatchObject({ state: "unfinished", ended: "cutOff", uncounted: [round], totals: [] });
+    expect([null, { how: "loopGone", reason: null }]).toContainEqual(running(h).ended);
   });
 });
