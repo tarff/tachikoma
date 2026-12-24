@@ -10,6 +10,7 @@ import type { Budget, BudgetSnapshot, BudgetUsed, LimitKind, Reason } from "./co
 import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts, timeText } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
+import { dataDir } from "./core/datadir.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
@@ -19,8 +20,8 @@ import type {
 } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
-  costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT, parseEvery,
-  parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
+  copyDiscarded, costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT,
+  parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -51,7 +52,7 @@ import { NO_RULES, type UserRules } from "./safety/rules.js";
 import { type Shell, shellOf } from "./safety/split.js";
 import { BoxWorkspace } from "./sandbox/boxWorkspace.js";
 import type { ClaudeBoxInfo } from "./sandbox/claudeBox.js";
-import { boxCheck, dropIfNothing } from "./sandbox/copies.js";
+import { boxCheck, copyOfLoop, dropIfNothing } from "./sandbox/copies.js";
 import { docker, type DockerRun } from "./sandbox/docker.js";
 import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
@@ -998,14 +999,22 @@ export type Ready = {
   gitLine?: string;
 };
 // The copy's folder (`copies/<session>/` in the data folder), its manifest, how long the copy took, and the host's branch
-// for the box's repository, if it has one the box can take (boxBranch).
-export interface Copied { folder: string; manifest: Manifest; ms: number; branch?: string }
+// for the box's repository, if it has one the box can take (boxBranch). A loop's kept copy, `kept`, took no time now, and
+// has its repository already (release 13a, the plan of its part 2b, D4).
+export type Copied = { folder: string; manifest: Manifest } & ({ ms: number; branch?: string } | { kept: true });
 
 // With `copy`, copy mode's launch (Task 21): Task 16's order, with the snapshot (Task 17) in the mounts' place. It is not
 // refused on a folder that ignores letter case, which is live link's alone (choice 104), and it goes on when git's
 // settings cannot be read, which only add to the gate's protected paths. A copy the launch stops after is removed at
 // exit (dropOnExit), as nothing has run in it.
-export async function sandboxReady(root: string, io: SandboxIo, copy?: { session: string }): Promise<Ready | { exit: number }> {
+// With `loop`, a loop's id, in place of a session, the copy that loop left is used as it is, once the steps before the
+// snapshot are done; `loops` is the folder its record is in (loopLock.ts, loopsDir). A copy that is gone or not the loop's
+// refuses the launch as discarded; one that cannot be looked for refuses it with the system's own words.
+export async function sandboxReady(
+  root: string,
+  io: SandboxIo,
+  copy?: { session: string } | { loop: string; loops: string },
+): Promise<Ready | { exit: number }> {
   const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
   const held = heldLine(root);
   if (held) return refuse(held);
@@ -1030,6 +1039,18 @@ export async function sandboxReady(root: string, io: SandboxIo, copy?: { session
   if (copy) {
     const gitLine = failed === undefined ? undefined : gitUnread(failed);
     if (gitLine) io.err(gitLine);
+    // safe.directory, as live link's mounts give it (mounts.ts): the copy's folder is not the box's user's either.
+    const env = sessionSettings({ "safe.directory": BOX_ROOT });
+    const readyWith = (copied: Copied): Ready => ({ tag: image.tag, git, mounts: [], env, gitOutside: false, copy: copied, ...(gitLine ? { gitLine } : {}) });
+    if ("loop" in copy) {
+      let its: ReturnType<typeof copyOfLoop>;
+      try {
+        its = copyOfLoop(dataDir(), copy.loops, copy.loop);
+      } catch (err) {
+        return refuse(errorText(err));
+      }
+      return typeof its === "string" ? refuse(copyDiscarded(copy.loop)) : readyWith({ ...its, kept: true });
+    }
     (io.note ?? io.err)(visible(`Copying ${root} for the sandbox...`)); // the user's choice and words
     const from = performance.now();
     let got: Awaited<ReturnType<typeof snapshot>>;
@@ -1044,9 +1065,7 @@ export async function sandboxReady(root: string, io: SandboxIo, copy?: { session
     const copied = { folder: path.dirname(got.work), manifest: got.manifest, ms: performance.now() - from, ...(branch ? { branch } : {}) };
     // A Ctrl-C after the copy's last entry.
     if (io.signal.aborted) return { exit: 128 + constants.signals.SIGINT };
-    // safe.directory, as live link's mounts give it (mounts.ts): the copy's folder is not the box's user's either.
-    const env = sessionSettings({ "safe.directory": BOX_ROOT });
-    return { tag: image.tag, git, mounts: [], env, gitOutside: false, copy: copied, ...(gitLine ? { gitLine } : {}) };
+    return readyWith(copied);
   }
   // Without them the mounts cannot be worked out, so live link is refused, as for Task 5's problems.
   if (failed) return refuse(`Live link is refused: git's settings could not be read (${errorText(failed)}). Launch with --sandbox copy instead.`);
@@ -1182,6 +1201,7 @@ export async function sandboxStart(
 ): Promise<Started | { exit: number }> {
   const run = io.run ?? docker;
   const { copy } = ready;
+  if (copy && "kept" in copy) throw new Error("No box is started over a loop's kept copy yet (release 13a, part 2b, piece 9).");
   const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
   const waits = opts.waits ?? { setup: SETUP_LIMIT_MS, check: CHECK_LIMIT_MS };
   await sweepBoxes(run, waits.setup);

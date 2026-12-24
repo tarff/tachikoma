@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
@@ -5603,6 +5603,125 @@ describe("a named box: the launch's start", () => {
     const named = await start({ name: "tachikoma-loop-l1" });
     expect(named[named.indexOf("--name") + 1]).toBe("tachikoma-loop-l1");
     expect((await start({})).includes("--name")).toBe(false);
+  });
+});
+
+// Release 13a, the plan of its part 2b, piece 8: a launch over the copy a loop left, in place of a new one.
+describe("a kept copy", () => {
+  const ID = "4be0c1d2-6f3a-4b5c-8d7e-9fa0b1c2d3e4";
+  const DISCARDED = `Loop ${ID} cannot be carried on: its copy was discarded.`;
+  const GIT = { files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} };
+  const ok = (out = "") => ({ code: 0, out, err: "" });
+  const docker: DockerRun = async ([verb]) => ok(verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "");
+  type Said = { run?: DockerRun; gitSettings?: (stop: AbortController) => Promise<typeof GIT | undefined> };
+
+  // A project on a branch, and its loop's copy as a launch leaves it once its session has started, with an edit in it.
+  const world = async () => {
+    const top = realpathSync.native(tempDir("tachi-kept-copy-"));
+    const root = path.join(top, "project");
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    mkdirSync(path.join(root, ".git"), { recursive: true });
+    writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/made-up\n");
+    writeFileSync(path.join(root, "a.txt"), "made-up a\n");
+    const { manifest, work } = await snapshot(root, ID, data);
+    const folder = path.dirname(work);
+    renameSync(path.join(folder, "manifest.pending.json"), path.join(folder, "manifest.json"));
+    writeFileSync(path.join(work, "a.txt"), "edited\n");
+    // Everything there, each file with its bytes.
+    const all = () =>
+      readdirSync(top, { recursive: true, withFileTypes: true })
+        .map((e) => [path.join(e.parentPath, e.name), e.isFile() ? readFileSync(path.join(e.parentPath, e.name), "base64") : "no file"])
+        .sort();
+    const launch = async (copy: { session: string } | { loop: string; loops: string }, { run = docker, gitSettings = async () => GIT }: Said = {}) => {
+      const lines: string[] = [];
+      const notes: string[] = [];
+      const calls: string[][] = [];
+      const stop = new AbortController();
+      const got = await sandboxReady(root, {
+        out: (l) => lines.push(l),
+        err: (l) => lines.push(l),
+        note: (l) => notes.push(l),
+        signal: stop.signal,
+        run: (args, opts) => (calls.push(args), run(args, opts)),
+        gitSettings: () => gitSettings(stop),
+      }, copy);
+      return { got, lines, notes, calls };
+    };
+    // The launch over the kept copy, with everything on disk as before.
+    const kept = async (said?: Said) => {
+      const before = all();
+      const r = await launch({ loop: ID, loops: loopsDir(root, data) }, said);
+      expect(all()).toEqual(before);
+      return r;
+    };
+    return { root, data, folder, manifest: JSON.parse(JSON.stringify(manifest)), all, launch, kept };
+  };
+
+  it.each<[string, Said]>([
+    ["", {}],
+    [", also when git's settings cannot be read", { gitSettings: () => Promise.reject(new Error("git was ended by SIGKILL")) }],
+  ])("is used as it is, with nothing copied or said of copying, and the rest as with a new copy%s", async (_, said) => {
+    const w = await world();
+    const fresh = await w.launch({ session: "s1" }, said);
+    expect(fresh.notes).toEqual([`Copying ${w.root} for the sandbox...`]);
+    expect(fresh.got).toMatchObject({ copy: { ms: expect.any(Number), branch: "made-up" } });
+    expect(await w.kept(said)).toEqual({ ...fresh, notes: [], got: { ...fresh.got, copy: { kept: true, folder: w.folder, manifest: w.manifest } } });
+  });
+
+  // Also over a copy that is not there any more: Docker and the image come first.
+  it.each<[string, number, Said]>([
+    ["Docker is not running", 1, { run: async () => ({ code: 1, out: "", err: "Cannot connect to the Docker daemon (made up)\n" }) }],
+    ["Docker is not installed", 1, { run: async () => "missing" }],
+    ["the image is not built", 1, { run: async (args, opts) => (args[0] === "image" ? { code: 1, out: "", err: "No such image\n" } : docker(args, opts)) }],
+    ["Ctrl-C comes as git's settings are read", 130, { gitSettings: async (stop) => (stop.abort(), undefined) }],
+  ])("ends as a launch with a new copy does when %s", async (_, exit, said) => {
+    const w = await world();
+    const before = w.all();
+    const fresh = await w.launch({ session: "s1" }, said);
+    expect(fresh.got).toEqual({ exit });
+    expect(fresh.lines.length).toBe(exit === 1 ? 1 : 0);
+    expect(w.all()).toEqual(before); // stopped before anything was copied
+    expect(await w.kept(said)).toEqual(fresh);
+    renameSync(w.folder, `${w.folder}-away`);
+    expect(await w.kept(said)).toEqual(fresh);
+  });
+
+  it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void]>([
+    ["is gone", (w) => renameSync(w.folder, `${w.folder}-away`)],
+    ["names another session", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" }))],
+    ["names another project", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, root: w.data }))],
+  ])("is refused as discarded when it %s", async (_, change) => {
+    const w = await world();
+    change(w);
+    const r = await w.kept();
+    expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [DISCARDED], []]);
+  });
+
+  it("is not called discarded when it cannot be looked for: the launch ends with the system's own words", async () => {
+    const w = await world();
+    const copies = path.dirname(w.folder);
+    renameSync(copies, `${copies}-away`);
+    writeFileSync(copies, "a file in the folder's place\n");
+    let words = "";
+    try {
+      readdirSync(copies, { withFileTypes: true });
+    } catch (err) {
+      words = (err as Error).message;
+    }
+    expect(words).toMatch(/^E[A-Z]+: .*scandir/);
+    const r = await w.kept();
+    expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [words], []]);
+  });
+
+  it("starts no box yet", async () => {
+    const w = await world();
+    const { got } = await w.kept();
+    if ("exit" in got) throw new Error("the launch stopped");
+    const calls: string[][] = [];
+    const run: DockerRun = async (args) => (calls.push(args), ok());
+    await expect(sandboxStart(w.root, got, { network: "off", limits: undefined, session: ID, data: w.data }, { err: () => {}, run })).rejects.toThrow("piece 9");
+    expect(calls).toEqual([]);
   });
 });
 
