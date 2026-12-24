@@ -5,8 +5,9 @@ import {
   utimesSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { setImmediate as turn } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { loopIds } from "../../src/core/loopCommand.js";
 import { type CopyStep, copyStep, expireLoops, removeOld, type Removals } from "../../src/core/loopExpiry.js";
 import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
@@ -792,6 +793,18 @@ describe("the clean-up of old loops", () => {
       expect(has(w, id)).toEqual(REVIEW);
     });
 
+    it("is judged on its own after one whose copy is gone", async () => {
+      const w = world();
+      withCopy(w, "edited\n");
+      withCopy(w, "edited\n");
+      const [first, second] = loopIds(w.loops) as [string, string]; // in the order the clean-up takes them
+      rmSync(copyOf(w, first), { recursive: true });
+      expect(await run(w, { docker: async () => "missing" })).toEqual([removal(second)]);
+      expect([has(w, first), has(w, second)]).toEqual([GONE, WHOLE]);
+      expect(await run(w)).toEqual([removal(second)]);
+      expect(has(w, second)).toEqual(REVIEW);
+    });
+
     it.each<[string, (w: World) => object]>([
       ["project", (w) => ({ root: path.join(w.dir, "another project") })],
       ["session", () => ({ session: randomUUID() })],
@@ -901,6 +914,17 @@ describe("the clean-up of old loops", () => {
       expect(has(w, id)).toEqual(GONE);
     });
     const kill = process.kill;
+
+    // Each answer comes well inside the limit, also on a machine 3.4 times slower (vitest.config.ts), and all together after it.
+    it("goes when Docker is slow but answers each time, however long that takes in all", async () => {
+      const [slow, limit] = [300, 1_100]; // ms
+      const w = world();
+      const ids = [withCopy(w), withCopy(w), withCopy(w)];
+      await cutShort(w, ids[0]!);
+      const asked = await run(w, { docker: (_, opts) => sleep(slow, ok(), { signal: opts?.signal }), limit });
+      expect(asked.length * slow).toBeGreaterThan(limit);
+      expect(ids.map((id) => has(w, id))).toEqual([GONE, GONE, GONE]);
+    });
 
     describe("while Docker does not answer", () => {
       // A stand-in that never answers a command `hangs` says so of, until it is stopped, as the real one's run is.
