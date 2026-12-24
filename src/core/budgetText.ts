@@ -18,13 +18,13 @@ export function timeText(ms: number): string {
 // Time used is shown to the minute when the limit is a whole number of minutes, and with no limit (answers.md item 28,
 // Q2), else to the second; rounded down, as the status line's `<1m` is. Under its unit it is `<1m` or `<1s`; "left" is
 // the limit less the used figure as shown (zero used for `<1m` and `<1s`), never below zero, and a zero is written in
-// the unit shown, `0m` or `0s` (item 28, Q1).
+// the unit shown, `0m` or `0s` (item 28, Q1), as less than a second is (release 13a's answers.md, item 178 (c)).
 function timeUsed(used: number, max: number | undefined): { text: string; left: string } {
   const unit = max === undefined || max % 60_000 === 0 ? 60_000 : 1000;
   const shown = Math.floor(used / unit) * unit;
   const zero = unit === 60_000 ? "m" : "s";
   const left = max === undefined ? 0 : Math.max(0, max - shown);
-  return { text: shown === 0 ? `<1${zero}` : timeText(shown), left: left === 0 ? `0${zero}` : timeText(left) };
+  return { text: shown === 0 ? `<1${zero}` : timeText(shown), left: left < 1000 ? `0${zero}` : timeText(left) };
 }
 
 // Dollars with two decimals, as the status line writes them, rounded to the nearest cent with a half cent going up (as

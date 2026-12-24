@@ -91,6 +91,7 @@ const handed = (more: Partial<HandedRow> = {}): HandedRow => {
     range: { shortest: 600_000, longest: 7_200_000 },
     rounds: true,
     limits: { time: 1000, requests: 2, cost: D },
+    before: { requests: 3, units: 4, unknown: 1, time: 5, counted: [{ id: "t1", units: 2 }] },
     deadline: null,
     note: "start with the oldest",
     options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },
@@ -651,6 +652,17 @@ describe("a round's record", () => {
     const { network: _, ...rest } = handed().options;
     expect(made({ options: rest })).toThrow("options.network is missing");
     expect(made({ range: null, note: null, limits: { time: null, requests: null, cost: null } })).not.toThrow();
+  });
+
+  it("cannot be read without what the loop had used before the round, nor with part of it", () => {
+    const { before, ...rest } = handed();
+    const { unknown: _, ...part } = before;
+    const folder = record(handed());
+    for (const [bad, why] of [[rest, "before is missing"], [{ ...rest, before: part }, "before.unknown is missing"]] as const) {
+      put(folder, `${JSON.stringify(bad)}\n`);
+      expect(() => readRound(folder)).toThrow(`line 1: ${why}`);
+      expect(() => record(bad as HandedRow)).toThrow(`cannot be written: ${why}`);
+    }
   });
 });
 

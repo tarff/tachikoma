@@ -74,8 +74,10 @@ export interface StartRow {
   options: LoopOptions;
 }
 // What a round is handed (R5): the range when the model may choose the wait, whether the loop has a rounds limit, the
-// limits that are left, the moment the loop's time limit ends, and the note of the round before. `deadline` is a clock
-// reading, only ever there with a time limit counted in real clock time.
+// limits that are left, what the loop had used before the round, the moment the loop's time limit ends, and the note of the
+// round before. `before` is only for the lines the user reads: the round spends against `limits`, and each of the loop's own
+// limits is the two together (answers.md item 178 (b)). `deadline` is a clock reading, only ever there with a time limit
+// counted in real clock time.
 export interface HandedRow {
   row: "handed";
   id: string;
@@ -83,6 +85,7 @@ export interface HandedRow {
   range: { shortest: number; longest: number } | null;
   rounds: boolean;
   limits: Record<LimitKind, number | null>;
+  before: BudgetUsed;
   deadline: number | null;
   note: string | null;
   options: SafetyOptions;
@@ -245,6 +248,7 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
     range: orNone(object({ shortest: positive, longest: positive })),
     rounds: flag,
     limits: object(BUDGET_LIMITS),
+    before: USED,
     deadline: orNone(count),
     note: orNone(text),
     options: object(SAFETY),

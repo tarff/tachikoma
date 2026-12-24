@@ -8,7 +8,7 @@ import { constants } from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { exitSignals, NEW_SKILL_IN_PRINT } from "../src/clilib.js";
-import type { BudgetSnapshot } from "../src/core/budget.js";
+import { type BudgetSnapshot, UNITS_PER_DOLLAR } from "../src/core/budget.js";
 import { limitLine, noPriceAtLaunch } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
 import { LedgerBlocked } from "../src/core/loopLedger.js";
@@ -981,7 +981,7 @@ const SAFE: SafetyOptions = {
 };
 const ONE_MINUTE = 60_000;
 const LOOP_GONE = new LedgerBlocked("loopGone", "").message;
-interface Given extends Partial<Pick<HandedRow, "range" | "note">> { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
+interface Given extends Partial<Pick<HandedRow, "range" | "note" | "before">> { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
 function madeRound(h: Harness, given: Given, at = loops(h)) {
   const id = "loop";
   const options = { ...SAFE, ...given.options };
@@ -994,7 +994,8 @@ function madeRound(h: Harness, given: Given, at = loops(h)) {
     },
   });
   addRow(recordFolder(at, id), { row: "running", time: 0 });
-  const handed = { prompt: "look", range: null, rounds: false, deadline: null, note: null, ...given, limits, options };
+  const before = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
+  const handed = { prompt: "look", range: null, rounds: false, before, deadline: null, note: null, ...given, limits, options };
   const round = makeRound(at, id, { n: 1, time: 0 }, handed);
   const folder = roundFolder(at, id, round);
   const state = () => {
@@ -1053,6 +1054,7 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     settings(h, { mode: "ask", sandbox: "off", network: "on", allowedSites: ["file.example"], sandboxLimits: { memory: "2g", cpus: 3, pids: 77 } });
     const { folder, state } = madeRound(h, {
       limits: { requests: 1 },
+      before: { requests: 4, units: UNITS_PER_DOLLAR, unknown: 1, time: 5 * ONE_MINUTE, counted: [] },
       options: {
         mode: "never", sandbox: "copy", network: "sites", allowedSites: [{ name: "loop.example", port: 443 }],
         sandboxLimits: { memory: "1g", cpus: null, pids: null },
@@ -1070,7 +1072,11 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     expect([system.includes("loop.example"), system.includes("file.example")]).toEqual([true, false]);
     expect(h.calls().filter((c) => c[0] === "exec" && c.at(-1) === "echo hi")).toHaveLength(1);
     expect(r.stderr()).not.toContain("declined");
-    expect(lines(r.stderr()).filter((line) => line === requestsRanOut(1))).toHaveLength(1);
+    // The whole loop's figures, though the round stopped at its share, one request.
+    expect(lines(r.stderr()).filter((line) => /^(The request limit|Time:|Requests:|Cost:) /.test(line))).toEqual([
+      requestsRanOut(5), "Time: 5m, no limit (wall-clock time)", "Requests: 5 of 5, 0 left",
+      "Cost: $1.00 confirmed, no limit, and 2 requests whose charge was not reported",
+    ]);
     expect(state()).toMatchObject({ pid: r.child.pid, ended: { how: "requests" }, used: { requests: 1, unknown: 1 }, closed: false });
   });
 

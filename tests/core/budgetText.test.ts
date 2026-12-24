@@ -100,6 +100,13 @@ describe("budgetText: /budget's three lines (W9 to W13)", () => {
     expect(T.budgetLines(snap({ time: [91_000, 90_000] }), "working")[0]).toBe("Time: 1m31s of 1m30s, 0s left (working time)");
   });
 
+  // A timer loop's round can be handed a limit that is no whole number of seconds (release 13a; answers.md item 178 (c)).
+  it("writes less than a second left as 0s", () => {
+    expect(T.budgetLines(snap({ time: [5400, 5400] }), "wall")[0]).toBe("Time: 5s of 5s, 0s left (wall-clock time)");
+    expect(T.budgetLines(snap({ time: [4400, 5400] }), "wall")[0]).toBe("Time: 4s of 5s, 1s left (wall-clock time)");
+    expect(T.limitsText(snap({ time: [5400, 5400] }), "wall")).toContain("time 5s used of 5s, 0s left (");
+  });
+
   it("works left from zero used when used shows <1m", () => {
     expect(T.budgetLines(snap({ time: [30_000, 45 * MIN] }), "working")[0]).toBe("Time: <1m of 45m, 45m left (working time)");
   });

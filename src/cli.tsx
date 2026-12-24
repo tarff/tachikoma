@@ -36,6 +36,7 @@ import {
   leadOf,
   leadSession,
   loopEnd,
+  loopFigures,
   loopLines,
   loopRefusal,
   type LoopResult,
@@ -1561,11 +1562,13 @@ if (parsed.print !== undefined) {
   });
   // The first limit that stopped or refused the run's work (release 12a plan, step 19): its line (W5 to W8) said once
   // on stderr, with --json too (A8), the totals (W9) at the run's end, and exit code 3 (A7).
+  // A timer loop's round says its whole loop's figures there (release 13a; answers.md item 178 (b)).
   let limited: Reason | undefined;
+  const figures = () => (round ? loopFigures(budget.snapshot(), round.handed.before) : budget.snapshot());
   budget.onHit((reason) => {
     if (limited !== undefined) return;
     limited = reason;
-    console.error(limitLine(reason, budget.snapshot(), budget.counts, true));
+    console.error(limitLine(reason, figures(), budget.counts, true));
   });
   if (parsed.json) {
     // A hook's grey lines too, each a line of its own (release 8b plan, Task 8; the user's choice, 2026-11-09), and the MCP
@@ -1785,7 +1788,7 @@ if (parsed.print !== undefined) {
   // The run's work is done, so an async hook still running is killed, or it would keep the run going up to its limit
   // (the user's choice, 2026-11-10; final review).
   hooks.stopAsync();
-  if (limited !== undefined) for (const line of budgetLines(budget.snapshot(), budget.counts)) console.error(line);
+  if (limited !== undefined) for (const line of budgetLines(figures(), budget.counts)) console.error(line);
   // A loop's end, the last thing its process does, its lock still held (release 13a plan, step 17; R6).
   if (loop && rounds !== undefined) {
     const { owner, lines } = loop;
