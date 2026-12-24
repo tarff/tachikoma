@@ -17,7 +17,8 @@ const FLAG = /^--(until|every|max-rounds)(?:\s+|$)/;
 const QUOTED = /^(["'])((?:\\\1|(?!\\?\1)[^])*)\1(?=\s|$)/;
 
 // `line` is the whole line, its first word /loop in any letter case. The flags come first, in any order, the last of a kind
-// winning as with -p; the rest is the prompt as typed, flags and line breaks in it too (the plan's D13).
+// winning as with -p; the rest is the prompt as typed, flags and line breaks in it too (the plan's D13). A prompt that
+// begins with -- is refused, so `--max-rounds=5 fix it` is not sent as one (the user's choice, 2026-12-25, QA).
 export function loopArgs(line: string): LoopArgs {
   let rest = line.trim().replace(/^\S+\s*/, "");
   if (!rest) return "show";
@@ -40,7 +41,7 @@ export function loopArgs(line: string): LoopArgs {
     const repeat = until !== undefined ? { until } : every !== undefined ? { every: parseEvery(every) } : undefined;
     if (!repeat) return { refused: WINDOW_USAGE };
     const maxRounds = rounds === undefined ? undefined : parseRounds(rounds);
-    if (!rest) return { refused: WINDOW_USAGE };
+    if (!rest || rest.startsWith("--")) return { refused: WINDOW_USAGE };
     return { start: { repeat, maxRounds, prompt: rest, first: rest.split(/\s+/)[0]! } };
   } catch (err) {
     return { refused: errorText(err) };

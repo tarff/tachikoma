@@ -48,6 +48,11 @@ describe("loopArgs: a start", () => {
     expect(loopArgs(`/loop --every 30m\n${prompt}`)).toMatchObject({ start: { prompt } });
   });
 
+  it.each(["fix it with --force", "fix -- it", "-v is not read", "- a list item"])("takes the prompt %j as typed", (prompt) => {
+    expect(loopArgs(`/loop --until "npm test" ${prompt}`)).toMatchObject({ start: { prompt } });
+    expect(loopArgs(`/loop --every 30m ${prompt}`)).toMatchObject({ start: { prompt } });
+  });
+
   it("answers the prompt's first word as typed, a skill's or a command's too, refusing neither", () => {
     expect(loopArgs("/loop --every 30m /My-Skill\nand more")).toMatchObject({ start: { prompt: "/My-Skill\nand more", first: "/My-Skill" } });
     expect(loopArgs("/loop --until x /clear")).toMatchObject({ start: { prompt: "/clear", first: "/clear" } });
@@ -71,6 +76,10 @@ describe("loopArgs: one refusal line", () => {
     ["a quote that is never closed", '/loop --until "npm test --max-rounds 5 fix it'],
     ["a quote closed only by one a backslash keeps", String.raw`/loop --until "npm test\" fix it`],
     ["a word joined to the closing quote", '/loop --until "npm test"fix it'],
+    ["a flag with = where a space belongs", '/loop --until "npm test" --max-rounds=5 fix it'],
+    ["an unknown flag after --until", '/loop --until "npm test" --max-time 5m fix it'],
+    ["a flag with = after --every", "/loop --every 30m --max-rounds=5 look"],
+    ["an unknown flag after --every", "/loop --every 30m --max-time 5m look"],
   ])("says the usage for %s", (_, line) => {
     expect(loopArgs(line)).toEqual(usage);
   });
