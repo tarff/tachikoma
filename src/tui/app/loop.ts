@@ -1,6 +1,6 @@
 import type { Budget, LimitKind } from "../../core/budget.js";
 import type { Bus, ErrorEvent } from "../../core/bus.js";
-import { inLoop, type LoopContext, loopNow } from "../../core/loopContext.js";
+import { inLoop, type LoopContext, loopNow, outsideLoop } from "../../core/loopContext.js";
 import { Ledger } from "../../core/loopLedger.js";
 import type { LoopHow } from "../../core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "../../core/loopRules.js";
@@ -9,6 +9,7 @@ import {
 } from "../../core/loopText.js";
 import { visible } from "../../core/permissions.js";
 import type { Ended } from "../../core/session.js";
+import type { CommandTask, Tasks } from "../../core/tasks.js";
 import type { Part } from "../../core/types.js";
 import { runUntil } from "../../core/untilLoop.js";
 import type { Executor } from "../../exec/executor.js";
@@ -16,8 +17,8 @@ import type { Line } from "../describe.js";
 import type { LoopStart } from "../loopArgs.js";
 import { gray, NAMES } from "./constants.js";
 
-// /loop in the window (release 13a plan, part 2c; its D1 to D3, D7 and D19), over the few functions it is handed, so that
-// it needs no screen. An until-done loop's rounds, check, stuck rule and order of endings are runUntil's, as -p's are.
+// /loop in the window (release 13a plan, part 2c; its D1 to D3, D6, D7 and D19), over the few functions it is handed, so
+// that it needs no screen. An until-done loop's rounds, check, stuck rule and order of endings are runUntil's, as -p's are.
 // Nothing of a loop is saved.
 
 // The lines that only the window says (approved 2026-12-25, answers.md item 347).
@@ -27,16 +28,33 @@ const WORDS = {
   turn: "The loop ended: a hook stopped its turn, or its prompt could not be sent.",
   limit: "The loop ended: a limit ran out.",
   check: "The loop ended: the check did not complete.",
+  // The working line's labels, of the same item.
+  checking: "Running the check",
+  waiting: "Waiting for the loop's background commands",
 };
 
-// How a turn the loop sent went: it opened a list; it was sent and is over, `stopped` when its own stop was used, by a key or
-// by the loop's; or it could not complete, as something threw, which has been said.
+// How a turn the loop sent, or let go first, went: it opened a list; it was sent and is over, `stopped` when its own stop
+// was used, by a key or by the loop's; or it could not complete, as something threw, which has been said.
 export type TurnSent = "list" | { ended: Ended | void; stopped: boolean } | { threw: unknown };
+
+// What goes next in the window (D18), asked by the loop between its turn and its check: what waits first, in the queue or as
+// background answers, ready to be sent; nothing waiting; something held for now, as by an open question or list; or nothing
+// any more, as the window is closing. The loop's own wait does not count as something running. `send` takes it from where
+// it waits, only then, and sends it as the window does; `stop` stops it, and it is back only once that has really ended.
+// `users`: it is what the user typed, not a turn that reads background answers.
+export type GoesNext = { users: boolean; send: (stop: AbortSignal) => Promise<TurnSent> } | "nothing" | "held" | "closing";
 
 export interface LoopParts {
   // Sends one turn: the prompt as it was typed, or a later round's parts. `stop` stops it, and it is back only once it has
   // really ended.
   send: (prompt: string | Part[], stop: AbortSignal) => Promise<TurnSent>;
+  next: () => GoesNext; // a look: it changes nothing and wakes nobody
+  // Has `wake` called whenever what goes next, or a task, may have changed, until the function it gives is called.
+  listen: (wake: () => void) => () => void;
+  // The working line's label while the loop itself is at work, its check or its wait for commands, when a key's stop is
+  // stop("turn"); undefined when it no longer is, or while something is held. It must not throw.
+  doing: (label: string | undefined) => void;
+  tasks: Pick<Tasks, "all">;
   executor: Pick<Executor, "start">; // the check's, with `cwd`
   cwd: string;
   budget: Budget;
@@ -58,7 +76,9 @@ export interface RunningLoop {
 }
 
 export function windowLoops(o: LoopParts) {
-  let now: (RunningLoop & { stop: AbortController; by?: StoppedBy }) | undefined;
+  // `stop`: its own, which its ledger uses too. `cut`: for what it lets go first, which its ledger never stops, nor does
+  // /loop stop while that is the user's own (`users`; answers.md item 382).
+  let now: (RunningLoop & { stop: AbortController; cut: AbortController; users: boolean; by?: StoppedBy }) | undefined;
 
   // The limits in force now for a loop with this rounds limit.
   const limits = (rounds: number | undefined): LimitsSet => {
@@ -83,13 +103,13 @@ export function windowLoops(o: LoopParts) {
     // A command of the window's, which wins over a skill of its name, or a mistyped one, which would be a paid turn.
     if (NAMES.includes(first.toLowerCase()) || (/^\/[^\s/:]+$/.test(first) && !o.skill(first)))
       return refuse(WORDS.command(visible(first)));
-    now = { repeat, max, round: 1, sent: 0, stop: new AbortController() };
+    now = { repeat, max, round: 1, sent: 0, stop: new AbortController(), cut: new AbortController(), users: false };
     o.say(gray(untilState(visible(repeat.until), 1, max)));
     return untilDone(now, repeat.until, prompt);
   };
 
   const untilDone = async (loop: NonNullable<typeof now>, command: string, prompt: string): Promise<void> => {
-    const { max, stop: { signal } } = loop;
+    const { max, stop: { signal }, cut } = loop;
     const ledger = new Ledger({
       add: (row) => void (row.row === "sent" && loop.sent++),
       time: () => o.budget.snapshot().time.used,
@@ -101,6 +121,7 @@ export function windowLoops(o: LoopParts) {
     const context: LoopContext = { kind: "until", ledger, budget: o.budget };
     let turn: Ended | void; // how its last turn ended
     let sending = false;
+    let own: CommandTask[] = []; // the background commands that turn started, a writer's not among them
     let failed = false; // a request of its own turn's
     let freeSaid = false; // FREE_REQUEST, in the message of an error the window showed
     const onError = (e: ErrorEvent) => {
@@ -109,10 +130,53 @@ export function windowLoops(o: LoopParts) {
     };
     const send = async (what: string | Part[]): Promise<Ended | void> => {
       sending = true;
+      const before = new Set(o.tasks.all);
       const got = await inLoop(context, () => o.send(what, signal)).finally(() => (sending = false));
+      own = o.tasks.all.filter((t): t is CommandTask => t.kind === "command" && t.parent === undefined && !before.has(t));
       if (got === "list" || "threw" in got) return (turn = { unsupplied: true }); // a prompt that could not be sent
       if (got.stopped) stop("turn");
       return (turn = got.ended);
+    };
+    let label: string | undefined;
+    const doing = (to: string | undefined) => {
+      if (to !== label) o.doing((label = to));
+    };
+    // Before the check (D6): what waits goes first, none of it the loop's work, nor its ending the loop's; then the loop's own
+    // commands are waited for, with no time limit of its own. A stop or a hard limit ends the wait. A turn that did not end
+    // plainly is handed back at once, what waits left for the window to send after the loop.
+    const wait = async (first: Ended | void): Promise<Ended | void> => {
+      if (first || failed) return first;
+      let woken = false; // since the last look
+      let up = () => {};
+      const wake = () => {
+        woken = true;
+        up();
+      };
+      const deaf = [o.listen(wake), o.budget.onChange(wake)]; // the budget tells of a limit that ran out
+      signal.addEventListener("abort", wake);
+      try {
+        while (!signal.aborted && !o.budget.signal.aborted) {
+          woken = false;
+          const next = o.next();
+          if (next === "closing") stop("closing");
+          else if (typeof next === "object") {
+            doing(undefined);
+            loop.users = next.users;
+            const got = await outsideLoop(() => next.send(cut.signal)).finally(() => (loop.users = false));
+            if (got !== "list" && "ended" in got && got.stopped) stop("turn");
+          } else {
+            const running = own.some((t) => t.state === "running");
+            if (next === "nothing" && !running) break;
+            doing(running && next !== "held" ? WORDS.waiting : undefined); // what holds it may have a label of its own
+            if (!woken) await new Promise<void>((r) => (up = r));
+          }
+        }
+      } finally {
+        doing(undefined);
+        for (const off of deaf) off();
+        signal.removeEventListener("abort", wake);
+      }
+      return first;
     };
     // The ending's line, unless runUntil has said it (the rounds, a stuck model, W16).
     const ending = (how: "passed" | LoopHow): string | undefined => {
@@ -131,8 +195,9 @@ export function windowLoops(o: LoopParts) {
         executor: o.executor, cwd: o.cwd, command, budget: o.budget, ledger, signal, prompt, round: 1, max, send,
         add: (row) => {
           if (row.row === "round") loop.round = row.n;
+          else doing(row.row === "check begun" ? WORDS.checking : undefined);
         },
-        wait: async (first) => first, // nothing is waited for yet
+        wait,
         failed: () => failed,
         rules: () => {
           const line = costRule(max);
@@ -152,10 +217,11 @@ export function windowLoops(o: LoopParts) {
   };
 
   // Tells the running loop, if any, to stop; the first to do so is the one its ending names. It is over once what it stopped
-  // has ended.
+  // has ended, or, at /loop stop, the answer to the user's own message, which goes on; a key or the closing stops that too.
   const stop = (by: StoppedBy): void => {
     if (!now) return;
     now.by ??= by;
+    if (by !== "stopped" || !now.users) now.cut.abort();
     now.stop.abort();
   };
 
