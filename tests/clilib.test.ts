@@ -5361,7 +5361,7 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       const o = window.resume(id, (lead) => lead);
       if ("problem" in o) throw new Error(o.problem);
       o.release();
-      expect(o.lines.map((l) => l.text)).toEqual([RESUMED, line(id)]);
+      expect(o.lines).toEqual([{ text: RESUMED, oneLine: true }, { text: line(id) }]); // the new one never cut to one row
       expect(all()).toEqual(before);
     });
 
