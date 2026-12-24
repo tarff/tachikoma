@@ -14,7 +14,7 @@ import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
-import { keep, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
+import { keep, recoverWriters, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, shortName, tempDir } from "../helpers.js";
@@ -1010,6 +1010,101 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
         expect([r.err, d.calls]).toEqual([[], []]);
       }
       expect(tree(path.join(w.data, "copies"))).toEqual(before);
+    });
+  });
+
+  // Release 13a, piece 34 of the plan of its part 2b: as when the folder was moved to another disk by a link, and that disk is
+  // not connected for now. A copy is then never taken for one of no loop.
+  describe.each([
+    ["the folder of loops", (w: World) => path.join(w.data, "loops")],
+    ["its project's folder of loops", (w: World, c: Copy) => loopsDir(c.root, w.data)],
+  ])("while %s is a link", (_what, at) => {
+    // The link, and its place taken away and brought back.
+    const linked = (w: World, c: Copy) => {
+      const [link, there, away] = [at(w, c), path.join(w.dir, "there"), path.join(w.dir, "away")];
+      renameSync(link, there);
+      symlinkSync(there, link, "junction");
+      return {
+        why: `ENOENT: no such file or directory, scandir '${link}'`,
+        away: () => renameSync(there, away),
+        back: () => renameSync(away, there),
+      };
+    };
+
+    it("is listed without its changes, Docker not asked, while the link's place is away, and counted under the loop's lock once it is back", async () => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }, { changed: { "a.txt": "edited\n" } }));
+      const l = linked(w, loop);
+      l.away();
+      const d = dockerWith({});
+      const r = io(w.data, { run: d.run });
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out).toEqual([HEAD, row(loop, `changes unreadable (${l.why})`)]);
+      expect([r.err, d.calls]).toEqual([[], []]);
+      l.back();
+      const holder = await holding(w, loop, "a running loop");
+      const held = io(w.data);
+      expect(await reviewCommand([], held.io)).toBe(0);
+      expect(held.out).toEqual([HEAD, row(loop, "in use: a loop's copy")]);
+      await holder.end();
+      const after = io(w.data);
+      expect(await reviewCommand([], after.io)).toBe(0);
+      expect(after.out).toEqual([HEAD, row(loop, "1 change")]);
+    });
+
+    // Its manifest unread, the loop is looked for in every project's folder (findRecord).
+    it.each([
+      ["", ["lp1"], (_: Copy) => {}],
+      [", a writer's copy that merges into it neither", ["talk/t1"], (_: Copy) => {}],
+      [", nor one whose own copy's manifest cannot be read", ["talk/t1"], (c: Copy) => writeFileSync(path.join(c.folder, "manifest.json"), "{")],
+    ] as [string, string[], (c: Copy) => void][])("is neither opened nor discarded while the link's place is away%s, and is refused as in use once it is back", async (_which, names, arrange) => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      await writer(w, loop, "t1", { "a.txt": "t1's a\n" });
+      arrange(loop);
+      const l = linked(w, loop);
+      l.away();
+      const before = tree(path.join(w.data, "copies"));
+      for (const args of names.flatMap((name) => [[name], [name, "--discard"]])) {
+        const d = dockerWith({ b1: false });
+        const r = io(w.data, { answer: true, run: d.run });
+        await expect(reviewCommand(args, r.io)).rejects.toThrow(l.why);
+        nothingDone(r);
+        expect([r.err, d.calls]).toEqual([[], []]);
+      }
+      expect(tree(path.join(w.data, "copies"))).toEqual(before);
+      l.back();
+      await holding(w, loop, "a running loop");
+      const r = io(w.data, { answer: true });
+      expect(await reviewCommand(names, r.io)).toBe(1);
+      expect(r.err).toHaveLength(1);
+      expect(r.err[0]).toMatch(/ the copy of a loop that is in use by process \d+ \(a running loop\); try again when it has ended\.$/);
+    });
+
+    // A launch's repair of what writers left behind (writerCopy.ts, loopLock).
+    it.each([
+      ["", (_: Copy) => {}],
+      [", the copy's manifest unread", (c: Copy) => writeFileSync(path.join(c.folder, "manifest.json"), "{")],
+    ] as [string, (c: Copy) => void][])("has what a crashed writer of its session left kept whole, nothing said, until the link's place is back%s", async (_which, arrange) => {
+      const w = world();
+      const loop = looped(w, w.copy("lp1", { "a.txt": "made-up a\n" }));
+      const made = { session: "talk", id: "t1", description: "the t1", copy: "lp1" };
+      const got = await writerCopy(path.join(loop.folder, "work"), made, w.data, { free: async () => Number.MAX_SAFE_INTEGER });
+      if ("refused" in got) throw new Error(got.refused);
+      writeFileSync(path.join(got.work, "a.txt"), "t1's a\n");
+      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: await deadPid() }));
+      arrange(loop);
+      const l = linked(w, loop);
+      l.away();
+      const before = tree(path.join(w.data, "writers"));
+      const said: string[] = [];
+      const repair = () => recoverWriters({ data: w.data, run: async () => "missing", say: (line) => void said.push(line) });
+      expect(await repair()).toStrictEqual({ lines: [] });
+      expect(tree(path.join(w.data, "writers"))).toEqual(before);
+      l.back();
+      expect(await repair()).toStrictEqual({ lines: [] });
+      expect(existsSync(path.join(got.folder, "manifest.json"))).toBe(true); // kept, as an ended session's is
+      expect(said).toEqual([]);
     });
   });
 

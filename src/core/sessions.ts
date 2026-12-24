@@ -4,8 +4,7 @@ import path from "node:path";
 import { tryLock } from "../auth/lock.js";
 import { privateDir } from "../auth/private.js";
 import { projectFile } from "./datadir.js";
-import { recordFolder } from "./loopLock.js";
-import { recordFile } from "./loopRecord.js";
+import { hasRecord } from "./loopRecord.js";
 import { readOutline, sessionPaths, unsavedIn, wholeLines } from "./transcript.js";
 import { errorText } from "./types.js";
 
@@ -87,9 +86,9 @@ export function openSession(dir: string, id: string): { release: () => void } | 
 // folder, so whoever opens a session need not be told where the loops are (release 13a plan, step 14).
 export const loopsBeside = (dir: string) => path.join(path.dirname(path.dirname(dir)), "loops", path.basename(dir));
 
-// Whether the session belongs to a loop: a loop's record under its id is there, whatever it says.
-export const hasLoop = (dir: string, id: string) =>
-  statSync(recordFile(recordFolder(loopsBeside(dir), id)), { throwIfNoEntry: false }) !== undefined;
+// Whether the session belongs to a loop: a loop's record under its id is there, whatever it says. Throws when the folder of
+// loops cannot be reached, as nobody can then say it belongs to none (hasRecord).
+export const hasLoop = (dir: string, id: string) => hasRecord(loopsBeside(dir), id, path.dirname(path.dirname(dir)));
 
 // A copy under a new id, of everything saved so far: the transcript's whole lines, its start line naming the copy, and the
 // <id>/ folder, each subagent's file as its whole lines too, so a finished subagent still reads as finished (release 8a
