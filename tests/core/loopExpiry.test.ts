@@ -560,6 +560,43 @@ describe("the clean-up of old loops", () => {
       expect(handed.sort()).toEqual(ids.filter((_, i) => names[i] !== gone).sort());
     });
 
+    // As when a project's folder was moved to a disk that is not there now.
+    it.each([
+      ["from the start", true],
+      ["from when the first project is worked on", false],
+    ])("with the other projects while one's folder is a link whose place is away %s, and touches nothing of that one", async (_, first) => {
+      const { data } = project();
+      const names = ["project", "project2", "project3"];
+      const ids = names.map((name) => loop(project(data, name).loops, COPY));
+      const disk = path.join(tempDir("tachi-loopexpiry-disk-"), "loops");
+      let gone = "";
+      let before: unknown;
+      const leave = (name: string) => {
+        gone = name;
+        const link = path.join(data, "loops", name);
+        renameSync(link, disk);
+        before = under(disk);
+        symlinkSync(`${disk}-away`, link, "junction");
+      };
+      if (first) leave("project2");
+      const handed = await clean(data, undefined, async (loops) => {
+        if (!gone) leave(names.find((name) => name !== path.basename(loops))!);
+      });
+      expect(handed.sort()).toEqual(ids.filter((_, i) => names[i] !== gone).sort());
+      expect(under(disk)).toEqual(before);
+      expect(existsSync(`${disk}-away`)).toBe(false);
+    });
+
+    it("when the folder of loops is a link whose place is away, removing and making nothing", async () => {
+      const { data, loops, sessions } = project();
+      session(sessions, loop(loops));
+      const disk = path.join(data, "disk");
+      renameSync(path.join(data, "loops"), disk);
+      symlinkSync(`${disk}-away`, path.join(data, "loops"), "junction");
+      await leaves(data);
+      expect(existsSync(`${disk}-away`)).toBe(false);
+    });
+
     it("when there are no loops, or a file is in their place, making nothing", async () => {
       const data = tempDir("tachi-loopexpiry-");
       await leaves(data);

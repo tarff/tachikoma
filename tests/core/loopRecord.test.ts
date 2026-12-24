@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
+import {
+  chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync, writeSync,
+} from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { Budget, type Charge, chargeUnits, type ClaudeEnd, keyEndUnits, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
@@ -759,6 +761,45 @@ describe("a loop's record: finding and removing", () => {
     for (const id of ["loop-2", "empty", "locks", "", ".", "..", "./loop-1", "loop-1/rounds/r1", "loop-1\\rounds\\r1"]) {
       expect(findRecord(id, data), id).toBeUndefined();
     }
+  });
+
+  // Release 13a, piece 34 of the plan of its part 2b. Tachikoma's own folders may be links, to another disk for one.
+  it.each([
+    ["the folder of loops", (_: string, data: string) => path.join(data, "loops")],
+    ["the project's folder of loops", (loops: string) => loops],
+  ])("finds the record while %s is a link, and throws, never saying there is none, while the link's place is away", (_, at) => {
+    const data = tempDir("tachi-data-");
+    const loops = loopsDir(tempDir("tachi-a-"), data);
+    createRecord(loops, "loop-1", start());
+    const [link, there, away] = [at(loops, data), path.join(data, "there"), path.join(data, "away")];
+    renameSync(link, there);
+    symlinkSync(there, link, "junction");
+    expect([findRecord("loop-1", data), findRecord("loop-2", data)]).toEqual([loops, undefined]);
+    renameSync(there, away);
+    for (const id of ["loop-1", "loop-2"]) expect(() => findRecord(id, data)).toThrow(`ENOENT: no such file or directory, scandir '${link}'`);
+    renameSync(away, there);
+    expect(findRecord("loop-1", data)).toBe(loops);
+  });
+
+  it("throws when the folder of loops is there but cannot be listed, and takes a file in it for no project's", () => {
+    const data = tempDir("tachi-data-");
+    writeFileSync(path.join(data, "loops"), "not a folder");
+    expect(() => findRecord("loop-1", data)).toThrow("ENOTDIR");
+    const other = tempDir("tachi-data-");
+    const loops = loopsDir(tempDir("tachi-a-"), other);
+    createRecord(loops, "loop-1", start());
+    writeFileSync(path.join(other, "loops", "0"), "a stray file");
+    expect([findRecord("loop-1", other), findRecord("loop-2", other)]).toEqual([loops, undefined]);
+  });
+
+  it("leaves out a loop's own folder that is a link, though a record is there", () => {
+    const data = tempDir("tachi-data-");
+    const loops = loopsDir(tempDir("tachi-a-"), data);
+    createRecord(loops, "loop-1", start());
+    renameSync(recordFolder(loops, "loop-1"), path.join(data, "elsewhere"));
+    symlinkSync(path.join(data, "elsewhere"), recordFolder(loops, "loop-1"), "junction");
+    expect(existsSync(recordFile(recordFolder(loops, "loop-1")))).toBe(true);
+    expect(findRecord("loop-1", data)).toBeUndefined();
   });
 
   it("removes a record's folder with its rounds, given the held lock, and leaves the locks", () => {

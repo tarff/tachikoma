@@ -1,7 +1,7 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
@@ -17,14 +17,15 @@ import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
-  loopFinished, loopNotStarted, NEEDS_COMMAND,
-  NEEDS_LIMIT, noRequest, noResult, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
+  LOOP_USAGE, loopFinished, loopNotStarted, NEEDS_COMMAND,
+  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
 import type { OsLock } from "../src/memory/oslock.js";
+import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
@@ -840,6 +841,11 @@ const underLock = <T>(h: Harness, id: string, fn: (lock: OsLock) => T) => {
     lock.release();
   }
 };
+// `tachi loop` with these words after it: its code and what it printed.
+const loopCommand = async (h: Harness, ...args: string[]) => {
+  const r = h.tachi(["loop", ...args]);
+  return [await r.closed, r.stdout(), r.stderr()];
+};
 const tidied = (h: Harness, id: string) => underLock(h, id, (lock) => tidyLoop(loops(h), id, lock));
 // Makes the loop's session older than a launch's sweep keeps one, and another beside it that no loop has, which shows that
 // a sweep ran by being gone after it. `kept`: the sessions there now.
@@ -897,6 +903,19 @@ describe("a -p loop cut off, or met by other commands", { timeout: 60_000 }, () 
     const { id, state } = left(h);
     expect(state.state).toBe("finished");
     expect([tidied(h, id), records(h), copies(h)]).toEqual(["removed", [], [id]]);
+  });
+
+  it("killed: after the check passed is not listed", async () => {
+    const h = await harness();
+    boxCheck(h, 0);
+    h.box("hold-stop");
+    const r = h.tachi(COPY);
+    await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+    await kill(r);
+    const { id, state } = left(h);
+    expect(state.state).toBe("finished");
+    expect(await loopCommand(h)).toEqual([0, `${NO_LOOPS}\n`, ""]);
+    expect([records(h), copies(h)]).toEqual([[], [id]]);
   });
 
   it("killed: before running", async () => {
@@ -1590,5 +1609,61 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect([h.sent.length, underLock(h, id, () => "taken")]).toEqual([1, "taken"]);
     expect(left(h).state).toMatchObject({ state: "unfinished", ended: "cutOff", uncounted: [round], totals: [] });
     expect(running(h).ended).toEqual({ how: "loopGone", reason: null });
+  });
+});
+
+// `tachi loop`, which lists the loops that did not finish (release 13a, part 2b, piece 17).
+describe("tachi loop", { timeout: 60_000 }, () => {
+  // The list of this one row, with the date of the loop's record.
+  const one = (h: Harness, id: string, row: string) => {
+    const changed = when(statSync(recordFile(recordFolder(loops(h), id))).mtime.toISOString());
+    return [0, `Unfinished loops:\n  ${id}${row}  ${changed}\n`, ""];
+  };
+
+  it("list: no loops, and nothing made", async () => {
+    const h = await harness();
+    expect(await loopCommand(h)).toEqual([0, `${NO_LOOPS}\n`, ""]);
+    expect([inFolder(h.data), inFolder(h.home)]).toEqual([[], []]);
+  });
+
+  it("list: an out-of-rounds loop", async () => {
+    const h = await harness();
+    boxCheck(h, 1, 1);
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-n", "nightly", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "2"]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    const file = recordFile(recordFolder(loops(h), id));
+    const [before, calls] = [readFileSync(file, "utf8"), h.calls()];
+    expect(await loopCommand(h)).toEqual(one(h, id, ' (nightly)  until "CHECK it"  round 2 of 2  out of rounds'));
+    expect([readFileSync(file, "utf8"), h.calls(), copies(h), h.sent.length]).toEqual([before, calls, [id], 2]);
+  });
+
+  it("list: a timer loop stopped by Ctrl-C in its wait", async () => {
+    const h = await harness();
+    const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-rounds", "3", "-p", "look"]);
+    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, 3, "finished")], 1]));
+    const { id } = left(h);
+    expect(await loopCommand(h)).toEqual(one(h, id, `  every 1h  round 2 of 3  in use by process ${r.child.pid} (a running loop)`));
+    h.ctrlC();
+    expect(await r.closed).toBe(CTRL_C);
+    expect(await loopCommand(h)).toEqual(one(h, id, "  every 1h  round 2 of 3  stopped"));
+    expect(left(h).state).toMatchObject({ state: "unfinished", ended: "stopped", roundsUsed: 1 });
+  });
+
+  // As when the folder was moved to a disk that is not there now.
+  it("list: the folder of loops out of reach", async () => {
+    const h = await harness();
+    const [link, disk] = [path.join(h.data, "loops"), path.join(h.top, "disk")];
+    for (const folder of [h.data, disk]) mkdirSync(folder);
+    symlinkSync(disk, link, "junction");
+    rmdirSync(disk);
+    expect(await loopCommand(h)).toEqual([1, "", `ENOENT: no such file or directory, scandir '${link}'\n`]);
+    expect([inFolder(h.data), existsSync(disk)]).toEqual([["loops"], false]);
+  });
+
+  it.each([[["resume", "nightly"]], [["--all"]]])("list: %j after it is not taken", async (args) => {
+    const h = await harness();
+    expect(await loopCommand(h, ...args)).toEqual([1, "", `${LOOP_USAGE}\n`]);
+    expect(inFolder(h.data)).toEqual([]);
   });
 });

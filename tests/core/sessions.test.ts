@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
@@ -357,6 +357,16 @@ describe("sessions", { timeout: 15_000 }, () => {
       expect(existsSync(path.join(data, "loops", "locks"))).toBe(false);
     });
 
+    // As a removal of the loop cut short leaves it, for good.
+    it("deletes an old session whose loop's folder holds its rounds but no record any more", () => {
+      const { data, dir } = place();
+      age(session(dir, "old", { prompt: "hi" }), old);
+      const rounds = path.join(recordFolder(path.join(data, "loops", path.basename(dir)), "old"), "rounds");
+      mkdirSync(rounds, { recursive: true });
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect([readdirSync(dir), existsSync(rounds)]).toEqual([[], true]);
+    });
+
     // Its loop's resume may want the session's lock at that moment.
     it("never touches the lock of an old session that has a loop record", () => {
       const { data, dir } = place();
@@ -367,6 +377,48 @@ describe("sessions", { timeout: 15_000 }, () => {
       mkdirSync(path.join(dir, `looped.lock.${process.pid}`)); // trying the lock would fail, and be said
       expect(sweep(data, 30, now)).toEqual([]);
       expect(existsSync(path.join(dir, "looped.jsonl"))).toBe(true);
+    });
+
+    // Release 13a, piece 34 of the plan of its part 2b: as when the folder was moved to another disk by a link, and that disk
+    // is not connected for now. Nobody can then say which sessions are loops'.
+    it.each([
+      ["the folder of loops", (data: string) => path.join(data, "loops")],
+      ["the project's folder of loops", (data: string) => path.join(data, "loops", "project")],
+    ])("keeps the old sessions while %s is a link whose place is away, saying why, and goes by the loops once it is back", (_, at) => {
+      const { data, dir } = place();
+      const files = ["looped", "plain"].map((id) => session(dir, id, { prompt: "hi" }));
+      for (const file of files) age(file, old);
+      const record = recordFile(recordFolder(path.join(data, "loops", "project"), "looped"));
+      mkdirSync(path.dirname(record), { recursive: true });
+      writeFileSync(record, "not a row");
+      const [link, there, away] = [at(data), path.join(data, "there"), path.join(data, "away")];
+      renameSync(link, away);
+      symlinkSync(there, link, "junction");
+      const why = `ENOENT: no such file or directory, scandir '${link}'`;
+      expect(sweep(data, 30, now)).toEqual(files.map((file) => `An old session could not be deleted: ${file} (${why}).`));
+      expect(readdirSync(dir)).toEqual(["looped.jsonl", "plain.jsonl"]);
+      renameSync(away, there);
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(readdirSync(dir)).toEqual(["looped.jsonl"]);
+    });
+
+    it("keeps an old session, saying why, when the folder of loops is there but cannot be listed", () => {
+      const { data, dir } = place();
+      const file = session(dir, "old", { prompt: "hi" });
+      age(file, old);
+      writeFileSync(path.join(data, "loops"), "not a folder"); // no permission is changed
+      const lines = sweep(data, 30, now);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.startsWith(`An old session could not be deleted: ${file} (ENOTDIR: `)).toBe(true);
+      expect(readdirSync(dir)).toEqual(["old.jsonl"]);
+    });
+
+    it("deletes an old session when there are loops, but none of its project's", () => {
+      const { data, dir } = place();
+      age(session(dir, "old", { prompt: "hi" }), old);
+      mkdirSync(path.join(data, "loops", "other project"), { recursive: true });
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect([readdirSync(dir), readdirSync(path.join(data, "loops"))]).toEqual([[], ["other project"]]);
     });
 
     it("removes a link in a session's folder without following it", () => {

@@ -1,12 +1,13 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
-import { copyOfLoop, listed, when } from "../sandbox/copies.js";
+import { copyOfLoop, when } from "../sandbox/copies.js";
 import type { Repaired } from "../sandbox/writerCopy.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "./budgetText.js";
+import { listed } from "./datadir.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
 import { tidyLoop } from "./loopOwner.js";
-import { foldersIn, type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
+import { type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
 import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRules.js";
 import {
   carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, lockInUse, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow,
@@ -23,8 +24,11 @@ import { errorText } from "./types.js";
 // The form randomUUID() gives, as every loop's id is made (src/cli.tsx).
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-// The project's loop ids. A folder with any other name, `locks` among them, or a link is no loop.
-export const loopIds = (loops: string) => foldersIn(loops).filter((name) => ID.test(name));
+// The project's loop ids. A folder with any other name, `locks` among them, or a link is no loop. There are none when the
+// project has no folder of loops; one that is there but cannot be listed, as a link whose place is away, throws. The data
+// folder is two folders up from it, as loopsDir makes it.
+export const loopIds = (loops: string) =>
+  listed(loops, path.dirname(path.dirname(loops))).filter((e) => e.isDirectory() && ID.test(e.name)).map((e) => e.name);
 
 // A loop as read; "missing" when there is no record, whatever else its folder holds; or why it cannot be read:
 // "anotherLoop" when its first row names another loop, for which the caller has the words, else the error's text.

@@ -94,6 +94,39 @@ describe("the project's loop ids", () => {
     expect(existsSync(path.join(data, "loops", "other"))).toBe(false);
   });
 
+  it.each<[string, (data: string) => void]>([
+    ["the project has no folder in it", (data) => rmSync(path.join(data, "loops", "project"), { recursive: true })],
+    ["there is no folder of loops", (data) => rmSync(path.join(data, "loops"), { recursive: true })],
+    ["there is no data folder", (data) => rmSync(data, { recursive: true })],
+  ])("are none, for the list and for a typed name too, when %s, and none is made", (_, remove) => {
+    const { data, loops } = project();
+    remove(data);
+    expect(loopIds(loops)).toEqual([]);
+    expect(listLoops(loops)).toEqual(["No unfinished loops in this folder."]); // W27
+    expect(findLoop(loops, "nightly")).toEqual({ refused: NONE("nightly") });
+    expect(existsSync(loops)).toBe(false);
+  });
+
+  // As when the folder was moved to a disk that is not there now.
+  it.each([
+    ["the folder of loops", "loops"],
+    ["the project's folder of loops", path.join("loops", "project")],
+  ])("are not taken for none while %s is a link whose place is away: the list and a typed name give the system's error", (_, moved) => {
+    const { data, loops } = project();
+    const id = loop(loops, { name: "nightly" });
+    const [link, disk] = [path.join(data, moved), path.join(data, "disk")];
+    renameSync(link, disk);
+    symlinkSync(disk, link, "junction");
+    expect(findLoop(loops, "nightly")).toEqual({ id });
+    renameSync(disk, `${disk}-away`);
+    const before = under(data);
+    expect(() => listLoops(loops)).toThrow(/^ENOENT: .*scandir/);
+    for (const typed of ["nightly", id]) expect(() => findLoop(loops, typed)).toThrow(/^ENOENT: .*scandir/);
+    expect(under(data)).toEqual(before);
+    renameSync(`${disk}-away`, disk);
+    expect(listLoops(loops)).toHaveLength(2);
+  });
+
   it("are the same through a data folder, or a folder of loops, that is a link", () => {
     const { data, loops } = project();
     const ids = [loop(loops), loop(loops)].sort();

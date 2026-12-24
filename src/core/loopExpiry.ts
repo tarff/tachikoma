@@ -1,7 +1,7 @@
 import { lstatSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
-import { listed } from "../sandbox/copies.js";
+import { listed } from "./datadir.js";
 import { loopIds, readById } from "./loopCommand.js";
 import { lockFolder, makeAndTake, recordFolder, roundFolder } from "./loopLock.js";
 import { tidyLoop } from "./loopOwner.js";
