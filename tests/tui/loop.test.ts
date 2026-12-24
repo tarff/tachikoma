@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { describe, expect, it } from "vitest";
 import { Budget, type LimitKind } from "../../src/core/budget.js";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
@@ -59,7 +60,8 @@ function window(script: Script = {}) {
   // "answers", and what the user typed by its text.
   const did: string[] = [];
   const queue: { text: string; step?: Step }[] = [];
-  const front: { state?: "held" | "closing"; looks: number; onLook?: () => void } = { looks: 0 };
+  // `answers`: how the next turn that reads background answers goes.
+  const front: { state?: "held" | "closing"; looks: number; onLook?: () => void; answers?: Step } = { looks: 0 };
   const wakes = new Set<() => void>();
   const wake = () => [...wakes].forEach((w) => w());
   const labels: (string | undefined)[] = []; // the working line's, as the loop gave them
@@ -83,9 +85,10 @@ function window(script: Script = {}) {
       const { state } = front;
       front.onLook?.();
       if (state) return state;
-      if (tasks.wakes()) return { send: async (stop) => (tasks.take(), did.push("answers"), sent(undefined, stop)) };
+      if (tasks.wakes()) return { users: false, send: (stop) => (tasks.take(), did.push("answers"), sent(front.answers, stop)) };
       if (!queue.length) return "nothing";
       return {
+        users: true,
         send(stop) {
           const { text, step } = queue.shift()!;
           did.push(text);
@@ -763,25 +766,55 @@ describe("the window's until-done loop: a stop between its turn and its next", (
     }
   });
 
-  it("reaches the user's turn at once, and ends the loop once that has ended", async () => {
-    const one = held();
-    const w = window({ turns: [() => (w.typed("one", one.step), w.typed("two"))] });
-    const ended = w.type(FIVE);
-    await settle();
-    w.stop("stopped");
-    expect(one.told).toBe(1);
-    await settle();
-    expect(w.type(FIVE)).toBeUndefined();
-    expect(w.said).toEqual([STATE5, RUNNING]);
-    one.end({ ended: undefined, stopped: true });
-    await ended;
-    expect([w.did, w.said, w.queue.length]).toEqual([["turn", "one"], [STATE5, RUNNING, STOPPED], 1]);
+  it("by a key or the closing reaches the user's turn at once, and ends the loop once that has ended", async () => {
+    for (const [by, line] of [["turn", "The loop ended: the turn was stopped."], ["closing", "The loop ended: the window is closing."]] as const) {
+      const one = held();
+      const w = window({ turns: [() => (w.typed("one", one.step), w.typed("two"))] });
+      const ended = w.type(FIVE);
+      await settle();
+      w.stop(by);
+      expect(one.told).toBe(1);
+      await settle();
+      expect(w.type(FIVE)).toBeUndefined();
+      expect(w.said).toEqual([STATE5, RUNNING]);
+      one.end({ ended: undefined, stopped: true });
+      await ended;
+      expect([w.did, w.said, w.queue.length]).toEqual([["turn", "one"], [STATE5, RUNNING, line], 1]);
+    }
   });
 
   it("ends it when it was the user's turn that a key stopped", async () => {
     const w = window({ turns: [() => w.typed("one", () => ({ ended: { cancelled: true }, stopped: true }))] });
     await w.type(FIVE);
     expect([w.did, w.said]).toEqual([["turn", "one"], [STATE5, "The loop ended: the turn was stopped."]]);
+  });
+
+  it("by /loop stop reaches a turn that reads background answers at once", async () => {
+    const answers = held();
+    const w = window({ turns: [() => (w.command().end(), settle())] });
+    w.front.answers = answers.step;
+    const ended = w.type(FIVE);
+    await settle();
+    await settle();
+    expect(w.did).toEqual(["turn", "answers"]);
+    w.stop("stopped");
+    expect(answers.told).toBe(1);
+    answers.end({ ended: undefined, stopped: true });
+    await ended;
+    expect([w.did, w.said]).toEqual([["turn", "answers"], [STATE5, STOPPED]]);
+  });
+
+  it("by /loop stop reaches a later turn of its own at once, though the user's was let go first before", async () => {
+    const own = held();
+    const w = window({ turns: [() => w.typed("one"), own.step], checks: [1] });
+    const ended = w.type(FIVE);
+    await settle();
+    expect(w.did).toEqual(["turn", "one", "check", "turn"]);
+    w.stop("stopped");
+    expect(own.told).toBe(1);
+    own.end({ ended: undefined, stopped: true });
+    await ended;
+    expect(w.said).toEqual([STATE5, failed(1), STOPPED]);
   });
 
   it("is told to a check at once, and ends the loop, and lets another start, only once the check has ended", async () => {
@@ -807,6 +840,72 @@ describe("the window's until-done loop: a stop between its turn and its next", (
     w.commands[0]!.fail(new Error("Docker does not answer"));
     await ended;
     expect(w.said).toEqual([STATE5, "The check may still be running: Docker does not answer", STOPPED]);
+  });
+});
+
+describe("the window's until-done loop: /loop stop while the user's own message is answered", () => {
+  // Such an answer going on, /loop stop typed, another message waiting and a command of the loop's still running.
+  async function answering(limits?: Script["limits"]) {
+    const one = held();
+    const w = window({ limits, turns: [() => (w.command(), w.typed("one", one.step), w.typed("two"))] });
+    if (limits) w.budget.turn();
+    const line = limits ? UNTIL : FIVE;
+    const ended = w.type(line)!;
+    await settle();
+    w.stop("stopped");
+    await settle();
+    expect([one.told, w.said, w.running?.round]).toEqual([0, [limits ? STATE : STATE5], 1]);
+    // It ends so, `more` said in between: no check, and nothing else sent.
+    const ends = async (how: TurnSent, ...more: string[]) => {
+      one.end(how);
+      await ended;
+      expect([w.did, w.said.slice(1), w.queue.length, w.running]).toEqual([["turn", "one"], [...more, "The loop was stopped."], 1, undefined]);
+    };
+    return { w, one, ends };
+  }
+  const plain: TurnSent = { ended: undefined, stopped: false };
+
+  it("lets the answer finish, then ends", async () => {
+    await (await answering()).ends(plain);
+  });
+
+  it("ends the same however the answer ended: a list, a failed request, an error", async () => {
+    const list = await answering();
+    list.w.front.state = "held";
+    await list.ends("list");
+    const failed = await answering();
+    failed.w.error({});
+    await failed.ends(plain);
+    await (await answering()).ends({ threw: new Error("broken") });
+  });
+
+  it("lets Esc stop the answer, told by the sender or here, and the closing", async () => {
+    await (await answering()).ends({ ended: undefined, stopped: true });
+    for (const by of ["turn", "closing"] as const) {
+      const { w, one, ends } = await answering();
+      w.stop(by);
+      expect(one.told).toBe(1);
+      await ends({ ended: undefined, stopped: true });
+    }
+  });
+
+  it("changes nothing when typed twice, and holds another loop back until the answer has ended", async () => {
+    const { w, one, ends } = await answering();
+    w.stop("stopped");
+    expect(one.told).toBe(0);
+    expect(w.type(FIVE)).toBeUndefined();
+    await ends(plain, RUNNING);
+    w.queue.length = 0;
+    w.checks.push(0);
+    await w.type(FIVE);
+    expect(w.said.at(-1)).toBe(DONE);
+  });
+
+  it("leaves a time limit to stop the answer itself, and ends as stopped", async () => {
+    const { w, one, ends } = await answering({ time: 1000 });
+    w.tick(1000);
+    expect(one.told).toBe(0);
+    await ends({ ended: { limit: "time" }, stopped: false }, "limit: time");
   });
 });
 
@@ -841,6 +940,19 @@ describe("the window's until-done loop: a limit between its turn and its next", 
       await ended;
       expect([w.did, w.said]).toEqual([["turn"], [STATE, "limit: time", N3]]);
     }
+  });
+
+  it("on requests, used up, does not end the wait for its commands: the check follows", async () => {
+    let own!: Command;
+    const w = window({ limits: { requests: 1 }, turns: [() => (w.request(), void (own = w.command()))], checks: [0] });
+    const ended = w.type(UNTIL);
+    await settle();
+    w.wake();
+    await settle();
+    expect([w.did, w.budget.turnRefusal()]).toEqual([["turn"], "requests"]);
+    own.end();
+    await ended;
+    expect([w.did, w.said.at(-1)]).toEqual([["turn", "answers", "check"], DONE]);
   });
 
   it("a request of its own that cost nothing under the cost limit alone ends it, but does not stop the user's turn", async () => {
@@ -900,6 +1012,24 @@ describe("the working line during an until-done loop", () => {
     expect(w.labels).toEqual([]);
   });
 
+  it("is left to what is held while that is, and says again that it waits for its commands after it", async () => {
+    let own!: Command;
+    const w = window({ turns: [() => void (own = w.command())], checks: [0] });
+    const ended = w.type(FIVE);
+    await settle();
+    w.typed("/model", () => ((w.front.state = "held"), "list"));
+    await settle();
+    w.wake(); // still held
+    await settle();
+    expect(w.labels).toEqual([N6, undefined]);
+    w.front.state = undefined;
+    w.wake();
+    await settle();
+    expect(w.labels).toEqual([N6, undefined, N6]);
+    own.end();
+    await ended;
+  });
+
   it("is given back when the loop is stopped in its wait or its check, or its check fails by itself, and nobody listens then", async () => {
     const ways: [Script, (w: ReturnType<typeof window>) => void, string][] = [
       [{ turns: [() => void w.command()] }, (w) => w.stop("stopped"), N6],
@@ -916,6 +1046,30 @@ describe("the working line during an until-done loop", () => {
       end(w);
       await ended;
       expect([w.labels, w.wakes.size, w.bus.listenerCount("tasks")]).toEqual([[label, undefined], 0, heard]);
+    }
+  });
+});
+
+describe("the window's until-done loop, once it is over", () => {
+  it("listens to nothing any more: not the window, the budget or its own stop", async () => {
+    for (const end of ["passed", "stopped"]) {
+      let own!: Command;
+      let signal!: AbortSignal;
+      const w = window({ turns: [(stop) => ((signal = stop), void (own = w.command()))], checks: [0] });
+      let budgets = 0;
+      const on = w.budget.onChange.bind(w.budget);
+      w.budget.onChange = (fn) => {
+        const off = on(fn);
+        budgets++;
+        return () => (budgets--, off());
+      };
+      const ended = w.type(FIVE);
+      await settle();
+      expect([w.wakes.size, budgets]).toEqual([1, 1]);
+      if (end === "passed") own.end();
+      else w.stop("stopped");
+      await ended;
+      expect([w.wakes.size, budgets, getEventListeners(signal, "abort").length]).toEqual([0, 0, 0]);
     }
   });
 });

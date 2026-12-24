@@ -41,17 +41,18 @@ export type TurnSent = "list" | { ended: Ended | void; stopped: boolean } | { th
 // background answers, ready to be sent; nothing waiting; something held for now, as by an open question or list; or nothing
 // any more, as the window is closing. The loop's own wait does not count as something running. `send` takes it from where
 // it waits, only then, and sends it as the window does; `stop` stops it, and it is back only once that has really ended.
-export type GoesNext = { send: (stop: AbortSignal) => Promise<TurnSent> } | "nothing" | "held" | "closing";
+// `users`: it is what the user typed, not a turn that reads background answers.
+export type GoesNext = { users: boolean; send: (stop: AbortSignal) => Promise<TurnSent> } | "nothing" | "held" | "closing";
 
 export interface LoopParts {
   // Sends one turn: the prompt as it was typed, or a later round's parts. `stop` stops it, and it is back only once it has
   // really ended.
   send: (prompt: string | Part[], stop: AbortSignal) => Promise<TurnSent>;
-  next: () => GoesNext; // a look: it changes nothing
+  next: () => GoesNext; // a look: it changes nothing and wakes nobody
   // Has `wake` called whenever what goes next, or a task, may have changed, until the function it gives is called.
   listen: (wake: () => void) => () => void;
   // The working line's label while the loop itself is at work, its check or its wait for commands, when a key's stop is
-  // stop("turn"); undefined when it no longer is. It must not throw.
+  // stop("turn"); undefined when it no longer is, or while something is held. It must not throw.
   doing: (label: string | undefined) => void;
   tasks: Pick<Tasks, "all">;
   executor: Pick<Executor, "start">; // the check's, with `cwd`
@@ -75,8 +76,9 @@ export interface RunningLoop {
 }
 
 export function windowLoops(o: LoopParts) {
-  // `stop`: its own, which its ledger uses too; `cut`: the user's stop alone, for a turn of the user's that it let go first.
-  let now: (RunningLoop & { stop: AbortController; cut: AbortController; by?: StoppedBy }) | undefined;
+  // `stop`: its own, which its ledger uses too. `cut`: for what it lets go first, which its ledger never stops, nor does
+  // /loop stop while that is the user's own (`users`; answers.md item 382).
+  let now: (RunningLoop & { stop: AbortController; cut: AbortController; users: boolean; by?: StoppedBy }) | undefined;
 
   // The limits in force now for a loop with this rounds limit.
   const limits = (rounds: number | undefined): LimitsSet => {
@@ -101,7 +103,7 @@ export function windowLoops(o: LoopParts) {
     // A command of the window's, which wins over a skill of its name, or a mistyped one, which would be a paid turn.
     if (NAMES.includes(first.toLowerCase()) || (/^\/[^\s/:]+$/.test(first) && !o.skill(first)))
       return refuse(WORDS.command(visible(first)));
-    now = { repeat, max, round: 1, sent: 0, stop: new AbortController(), cut: new AbortController() };
+    now = { repeat, max, round: 1, sent: 0, stop: new AbortController(), cut: new AbortController(), users: false };
     o.say(gray(untilState(visible(repeat.until), 1, max)));
     return untilDone(now, repeat.until, prompt);
   };
@@ -159,12 +161,13 @@ export function windowLoops(o: LoopParts) {
           if (next === "closing") stop("closing");
           else if (typeof next === "object") {
             doing(undefined);
-            const got = await outsideLoop(() => next.send(cut.signal));
+            loop.users = next.users;
+            const got = await outsideLoop(() => next.send(cut.signal)).finally(() => (loop.users = false));
             if (got !== "list" && "ended" in got && got.stopped) stop("turn");
           } else {
             const running = own.some((t) => t.state === "running");
             if (next === "nothing" && !running) break;
-            doing(running ? WORDS.waiting : undefined);
+            doing(running && next !== "held" ? WORDS.waiting : undefined); // what holds it may have a label of its own
             if (!woken) await new Promise<void>((r) => (up = r));
           }
         }
@@ -214,11 +217,11 @@ export function windowLoops(o: LoopParts) {
   };
 
   // Tells the running loop, if any, to stop; the first to do so is the one its ending names. It is over once what it stopped
-  // has ended.
+  // has ended, or, at /loop stop, the answer to the user's own message, which goes on; a key or the closing stops that too.
   const stop = (by: StoppedBy): void => {
     if (!now) return;
     now.by ??= by;
-    now.cut.abort();
+    if (by !== "stopped" || !now.users) now.cut.abort();
     now.stop.abort();
   };
 
