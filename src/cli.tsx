@@ -477,7 +477,8 @@ const userStops = (stop: LoopStop, ended: (how: "stopped") => void, leave: () =>
   return () => stop.pressed || signalled;
 };
 // A round of a timer loop (release 13a plan, part 2a; its C4 and C5): its loop's process starts it with a channel to it, and
-// with the folder of the round's record in TACHI_LOOP_ROUND, which nothing this launch starts is given. A round whose loop's
+// with the folder of the round's record in TACHI_LOOP_ROUND, and TACHI_LOOP_RESUMED set when that loop is carried on
+// (part 2b, piece 39); nothing this launch starts is given either. A round whose loop's
 // process has gone, or that must not run, ends here, having made and printed nothing; so does one whose record is not in this
 // project's own folder of loops (the user's choice). When the channel closes later nothing more is spent: once the session
 // runs, the ledger's stop ends the run, which then comes to its end; before that, what the launch has started is stopped
@@ -512,10 +513,12 @@ const startRound = async (folder: string) => {
   // Its time limit ends at its loop's deadline, however late the round started (C2); with a deadline there is always a limit.
   const start = handed.deadline === null ? undefined : handed.deadline - handed.limits.time!;
   const lines = loopLines((line) => console.error(line));
-  return Object.assign(now, { owner, handed, start, given: roundLimits(handed), lines, stop, stopped: userStops(stop, ended) });
+  return Object.assign(now, { id, owner, handed, start, given: roundLimits(handed), lines, stop, stopped: userStops(stop, ended) });
 };
 const roundIn = process.env.TACHI_LOOP_ROUND;
+const ofResume = Boolean(roundIn && process.env.TACHI_LOOP_RESUMED);
 delete process.env.TACHI_LOOP_ROUND;
+delete process.env.TACHI_LOOP_RESUMED;
 const round = roundIn ? await startRound(roundIn) : undefined;
 
 // Release 6 design, "The settings file": a broken file stops the launch as a bad flag does; its warnings come first. Then
@@ -653,7 +656,8 @@ const startRoundProcess = (folder: string, args: string[], ending: ReturnType<ty
     let message: RoundMessage | undefined;
     try {
       child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...args], {
-        env: { ...process.env, TACHI_LOOP_ROUND: folder }, stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true,
+        env: { ...process.env, TACHI_LOOP_ROUND: folder, ...(carried && { TACHI_LOOP_RESUMED: "1" }) },
+        stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true,
       });
     } catch (error) {
       return resolve({ error }); // spawn throws some of the system's errors, and emits others
@@ -798,9 +802,12 @@ const fromFile = (flag: string | undefined, variable?: string) => flag === undef
 const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}: "${entry}": ` : flag);
 // Ends the launch as this model cannot be made; `where` is what named gives. A loop carried on that comes here, an until-done
 // one, has all its models from its record, so its line names the loop and the saved model, and neither the file nor a flag
-// (release 13a, part 2b, piece 39).
-const notMade = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, where: string, error: string): never =>
-  fail(visible(carried ? savedModelGone(carried.start.id, entry, spec, error.replace(OTHER_LEAD, "")) : `${where}${error}`));
+// (release 13a, part 2b, piece 39). So does a round of a timer loop carried on, for a model that was typed for the loop: only
+// those are among its flags (roundArgs).
+const notMade = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, where: string, error: string): never => {
+  const loop = ofResume && parsed[entry] ? round?.id : carried?.start.id;
+  fail(visible(loop === undefined ? `${where}${error}` : savedModelGone(loop, entry, spec, error.replace(OTHER_LEAD, ""))));
+};
 // A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
 // bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
 const notAWorker = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, file: boolean) => {
@@ -937,8 +944,9 @@ if (notClear) fail(notClear.map((line) => visible(line)).join("\n"));
 const recovered = repaired.lines;
 if (!interactive) for (const line of recovered) console.error(gray(line));
 // What a loop carried on says after a line of the sandbox's set-up that advises --sandbox or --network; the launch then ends,
-// and nothing removes the loop's copy (above). Nothing in every other launch (release 13a, part 2b, piece 39).
-const stays = carried && { stays: sandboxStays(sandbox === "copy") };
+// and nothing removes the loop's copy (above). A round of one says it too, but of no copy: each has its own. Nothing in every
+// other launch (release 13a, part 2b, piece 39).
+const stays = (carried || ofResume) && { stays: sandboxStays(carried !== undefined && sandbox === "copy") };
 if (sandbox !== "off") {
   const stop = new AbortController();
   // `on`, not `once`: a second Ctrl-C during a long step, the copy among them, must not get Node's default exit, which
@@ -1733,7 +1741,7 @@ if (parsed.print !== undefined) {
   startSearch(); // and search, which never asks here (release 11 plan, step 16)
   for (const line of searchAtLaunch.say) console.error(gray(line));
   // A loop carried on goes on here, and at its end its copy may go, so nothing is said of the copy.
-  for (const line of mcpLines(servers, { print: true, ...(carried && { stays: sandboxStays(false) }) })) bus.emit("mcp-note", line);
+  for (const line of mcpLines(servers, { print: true, ...((carried || ofResume) && { stays: sandboxStays(false) }) })) bus.emit("mcp-note", line);
   // The skills skipped or warned of at load, grey, as the window says them at its launch (release 10 plan, step 18).
   for (const line of registry.lines) console.error(gray(line));
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.
