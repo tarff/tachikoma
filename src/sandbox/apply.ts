@@ -518,7 +518,8 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
   const isFile = async (rel: string) => (await lstat(at(rel)).catch(missing))?.isFile() === true;
   const renamed = async (rel: string) => {
     if (!(manifest.ignoresCase ?? (await isFile(rel)))) return false;
-    if (kept.has(rel.toLowerCase())) return true;
+    // A name the snapshot had is a file of its own, beside the one of the other spelling.
+    if (!Object.hasOwn(manifest.entries, rel) && kept.has(rel.toLowerCase())) return true;
     for (const { outcome: o, copy } of before) {
       if (copy !== "" && o.path !== rel && o.path.toLowerCase() === rel.toLowerCase() && (await isFile(o.path))) return true;
     }

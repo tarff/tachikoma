@@ -1040,6 +1040,22 @@ describe("a copy's file that changed after it was applied", () => {
     expect(names(w)).toEqual(["A.txt"]);
   });
 
+  // As when the project is on WSL's /mnt/c and one folder in it tells letter case apart. The Kelvin sign is a K in lower
+  // case only, so that most folders which ignore letter case hold both names too.
+  it("is deleted beside another file of the snapshot whose name is the same in lower case", async (t) => {
+    const both = ["k.txt", "\u212a.txt"];
+    for (const [rel, other] of [both, [...both].reverse()] as [string, string][]) {
+      const w = world({ [rel]: "one\n", [other]: "two\n" });
+      if (names(w).length !== 2) t.skip("this test's folder holds one file for both names");
+      w.ctx.manifest.ignoresCase = true;
+      gone(w, rel);
+      expect(await paths(w)).toEqual([`deleted ${rel}`]);
+      expect(await applyAll(w)).toEqual([{ path: rel, result: "applied" }]);
+      expect(names(w)).toEqual([other]);
+      expect(w.read(other)).toBe("two\n");
+    }
+  });
+
   it("is listed as deleted once, not for ever, when a folder is at its path", async () => {
     const w = world({});
     w.box("new", "one\n");
