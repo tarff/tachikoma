@@ -460,11 +460,11 @@ if (parsed.help) {
 
 const quit = () => process.exit(128 + constants.signals.SIGINT);
 // The signals that are the user's stop of a -p loop (release 13a plan, step 17) or of a timer loop's round (part 2a), `ended`
-// being its owner's; gives whether the user has stopped it.
-const userStops = (stop: LoopStop, ended: (how: "stopped") => void) => {
+// being its owner's; gives whether the user has stopped it. `leave`: ends the launch.
+const userStops = (stop: LoopStop, ended: (how: "stopped") => void, leave: () => void = quit) => {
   // Until it runs, a Ctrl-C that nothing else listens for ends the launch through process.exit too, so a loop's record goes,
   // and a round's has its ending.
-  process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && quit());
+  process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && leave());
   // The other signals that end the launch (below) are the user's stop too, while Ctrl-C counts: "cut off" is for a crash
   // (answers.md item 41). The run is stopped, as it would go on while the signal's exit waits for the servers; that exit
   // still comes, with the signal's own code, and a Ctrl-C after it is a first one.
@@ -541,8 +541,11 @@ const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
   let taken: TakenOver | undefined;
   const stop = loopStop({ stopped: () => taken?.owner.ended("stopped"), quit });
   // Set up before the count, which listens for Ctrl-C itself: during its wait a Ctrl-C ends that wait, at any other moment the
-  // launch.
-  const stopped = userStops(stop, (how) => taken?.owner.ended(how));
+  // launch. An until-done loop runs again a little before the run's own listener is on, so its record is told of the stop here.
+  const stopped = userStops(stop, (how) => taken?.owner.ended(how), () => {
+    taken?.owner.ended("stopped");
+    quit();
+  });
   // In that wait, which can be long, the other signals end the launch here: their own handlers are set up later.
   for (const sig of exitSignals(process.platform)) process.on(sig, () => taken || process.exit(128 + constants.signals[sig]));
   const got = await takeOver(loops, asked, {
@@ -738,7 +741,8 @@ if (chosen !== undefined) {
   const got = openSaved(sessions, chosen, { fork: parsed["fork-session"] === true, loop: carried?.loop.start.id });
   if ("problem" in got) fail(visible(got.problem));
   saved = got;
-  if (carried) fail(LOOP_USAGE); // piece 20a goes on from here
+  // Piece 21 goes on from here: before that, the exit's removal of a copy (dropOnExit, below) must not be set up for a kept one.
+  if (carried && sandbox === "copy") fail(LOOP_USAGE);
 }
 
 // The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
@@ -746,11 +750,15 @@ if (chosen !== undefined) {
 // become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path and money
 // set aside for a Claude Code task (release 12c plan, step 8) as "cost" with the confirmed dollars (a limit is only hit
 // while it is set). Its fault reporter says W44 on stderr with -p; the window says it red itself (App.tsx; step 20).
-const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: round?.start ?? launched });
+// A loop carried on starts from what its record says was used.
+const budget = new Budget({
+  limits: options.limits, counts: options.timeCounts, start: round?.start ?? launched, used: carried?.loop.used,
+});
 if (round) {
   round.time = () => budget.snapshot().time.used;
   budget.ledger = round.owner.ledger;
 }
+if (carried) carried.time = () => budget.snapshot().time.used;
 // A timer loop's round tells the user its whole loop's figures, here and in -p's lines (release 13a; answers.md items 178 (b)
 // and 182 (a)).
 const figures = () => (round ? loopFigures(budget.snapshot(), round.handed.before) : budget.snapshot());
@@ -887,8 +895,10 @@ if (round) round.close = stopServers;
 // A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`, made before the copy is listed, before any
 // other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the owner's
 // ledger, which refuses them until the loop runs, and an exit before that removes the record. Undefined in every other
-// launch, and each line for a loop below asks that first.
+// launch, and each line for a loop below asks that first. One carried on was taken over above, and its record is not made or
+// removed here.
 const loop = parsed.until === undefined ? undefined
+  : carried ? { until: parsed.until, ...carried }
   : { until: parsed.until, ...startLoop({ until: parsed.until }, () => budget.snapshot().time.used, quit) };
 if (loop) budget.ledger = loop.owner.ledger;
 const looped = loop ?? round; // for what a loop and a timer loop's round do alike: their stop, and their own lines
@@ -1496,6 +1506,19 @@ const newSession: typeof newSaved = (...args) => {
     fail(visible(loopNotStarted(errorText(err))));
   }
 };
+// A loop carried on runs again from here (release 13a, part 2b, piece 20a), once all it needs is there and before anything is
+// added to its conversation: its ledger asks from now on whether that is still being saved, then its record says so, with the
+// limits in force, and its line is said.
+if (carried) {
+  const { transcript } = saved!;
+  carried.owner.ledger.saveFailed = () => transcript.failed;
+  try {
+    carried.owner.runningAgain(carried.limits);
+  } catch (err) {
+    fail(visible(recordNotWritten(errorText(err))));
+  }
+  carried.lines.say(carried.line);
+}
 const opened = saved
   ? resumed(saved, { tools: specs, lead: lead.id, ...(name ? { name } : {}), prompt: launchPrompt, interactive })
   : newSession(
@@ -1700,9 +1723,9 @@ if (parsed.print !== undefined) {
   // The launch's instruction files, when the conversation's prompt is the one just built from them (release 8e plan, step
   // 15; Q26), before SessionStart, so their mcp_tool hooks are skipped as the launch's SessionStart's are (Q14).
   if (opened.built) session.instructionsLoaded(instructions.read, "session_start");
-  // The loop runs from here: its record says so, and its ledger lets requests go.
+  // A new loop runs from here: its record says so, and its ledger lets requests go.
   try {
-    loop?.owner.running();
+    if (loop && "running" in loop.owner) loop.owner.running();
   } catch (err) {
     fail(visible(recordNotWritten(errorText(err))));
   }

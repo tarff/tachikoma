@@ -7,7 +7,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { Budget, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import {
   countRounds, diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, repairRefusal, resumeLimits, takeOver,
 } from "../../src/core/loopCommand.js";
@@ -1437,6 +1437,22 @@ describe("a loop taken over to be carried on", () => {
     await refused(m, m.id, [W35(m.id, "time left (1m of 1m)", "--max-time 2m")]);
     expect(await taken(m.loops, m.id, { time: 60_001 })).toMatchObject({ limits: { ...NO_LIMITS, time: 60_001 }, loop: { used: { time: 60_000 } } });
   });
+
+  // As its launch makes it (piece 20a), started 2 s before. One charge was never reported, and one task's sum counts whole.
+  it.each<[LoopOptions["timeCounts"], number]>([["working", 4000], ["wall", 6000]])(
+    "has a budget made from what its record says was used, each amount once, with time counted as %s",
+    async (counts, time) => {
+      const m = made({}, [
+        RUNNING, { row: "sent", id: "a", free: false, time: 0 }, { row: "settled", id: "a", charges: [7], time: 0 },
+        { row: "sent", id: "b", free: false, time: 0 }, { row: "aside", id: "c", task: "t1", cap: 100, time: 0 }, { row: "time", time: 4000 },
+      ]);
+      const { loop: { used } } = await taken(m.loops, m.id);
+      const budget = new Budget({ limits: { time: 60_000, requests: 5 }, counts, used, start: 1000, now: () => 3000, setTimer: () => undefined });
+      expect(budget.snapshot()).toMatchObject({
+        time: { used: time, max: 60_000 }, requests: { used: 2, max: 5 }, cost: { used: 107 }, unknown: 1, counted: [{ id: "t1", units: 100 }],
+      });
+    },
+  );
 
   it("has a timer loop's rounds counted first, with the time limit there will be, and needs no conversation", async () => {
     for (const [saved, typed, limit] of [[null, {}, null], [5000, {}, 5000], [5000, { time: 7000 }, 7000]] as const) {
