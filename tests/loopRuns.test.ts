@@ -1690,7 +1690,7 @@ describe("tachi loop", { timeout: 60_000 }, () => {
     expect([inFolder(data), existsSync(disk)]).toEqual([["loops"], false]);
   });
 
-  it.each([[["resume", "nightly"]], [["--all"]]])("list: %j after it is not taken", async (args) => {
+  it.each([[["resume"]], [["--all"]]])("list: %j after it is not taken", async (args) => {
     const h = await harness();
     expect(await loopCommand(h, ...args)).toEqual([1, "", `${LOOP_USAGE}\n`]);
     expect(inFolder(h.data)).toEqual([]);
@@ -1757,11 +1757,8 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
 
   it("resume: no such loop", async () => {
     const h = await harness();
-    const seen = path.join(h.top, "seen"); // the switch, as the program leaves it for what it starts
-    const module = imported(`import { writeFileSync } from "node:fs";
-      process.on("exit", () => writeFileSync(${JSON.stringify(seen)}, String(process.env.TACHI_LOOP_RESUME_UNFINISHED)));`);
-    expect(await answer(h.resume(["nightly"], { imports: [module] }))).toEqual([1, "", `${noSuchLoop("nightly")}\n`]);
-    expect([readFileSync(seen, "utf8"), inFolder(h.data), h.sent]).toEqual(["undefined", [], []]);
+    expect(await answer(h.resume(["nightly"]))).toEqual([1, "", `${noSuchLoop("nightly")}\n`]);
+    expect([inFolder(h.data), h.sent]).toEqual([[], []]);
   });
 
   it("resume: a value its flag does not take", async () => {
@@ -2477,17 +2474,13 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     });
   });
 
-  // A resume that is switched on would say that nothing is left, that it is not built yet, and what is wrong with the value.
-  it("resume: not switched on", async () => {
+  // As a user types it, with the variables every run here is given and no other.
+  it("resume: a resume needs nothing set", async () => {
     const h = await harness();
-    const { id, files } = await outOfRounds(h);
-    const before = files();
-    for (const env of [undefined, { TACHI_LOOP_RESUME_UNFINISHED: "1" }]) {
-      for (const raised of [[], ["--max-rounds", "2"], ["--max-rounds", "none"]]) {
-        expect(await answer(h.tachi(["loop", "resume", id, ...raised], { env }))).toEqual([1, "", `${LOOP_USAGE}\n`]);
-      }
-    }
-    expect([files(), h.sent.length]).toEqual([before, 1]);
+    const { id } = await outOfRounds(h, [1, 0]);
+    const r = h.tachi(["loop", "resume", id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [...goesOn(id, 2), checkLine(2, 2, "passed")]]);
+    expect([h.sent.length, checksRun(h), records(h)]).toEqual([2, 2, []]);
   });
 
   it("resume: timer, the models of now under a cost limit alone", async () => {

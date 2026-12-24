@@ -93,8 +93,8 @@ import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
-  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse,
-  LOOP_IN_PRINT, LOOP_USAGE, loopNotStarted, recordNotWritten,
+  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
+  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, recordNotWritten,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -189,6 +189,7 @@ ${HELP_EVERY_USAGE}
   tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, \
 after asking
   tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
+${HELP_LOOP_USAGE}
 
 Options:
   --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
@@ -391,13 +392,10 @@ if (verb === "review") {
 }
 
 // `tachi loop` lists this folder's loops that did not finish, then exits (release 13a, part 2b, piece 17). The lines come
-// escaped (loopCommand.ts). `tachi loop resume <name>` asks for a loop to be carried on, and the launch goes on below (piece
-// 18); until all of that is built it does so for the tests alone (the plan's choice 13), whose switch nothing this launch
-// starts is given.
+// escaped (loopCommand.ts). `tachi loop resume <name>` asks for a loop to be carried on, and the launch goes on below
+// (piece 18).
 let resumeAsked: { typed: string; limits: Partial<LoopLimits> } | undefined;
 if (verb === "loop") {
-  const switchedOn = process.env.TACHI_LOOP_RESUME_UNFINISHED === "tests";
-  delete process.env.TACHI_LOOP_RESUME_UNFINISHED;
   const asked = loopArgs(process.argv.slice(3));
   if (asked === "list") {
     try {
@@ -407,7 +405,6 @@ if (verb === "loop") {
       fail(prose(errorText(err)));
     }
   }
-  if (!switchedOn) fail(LOOP_USAGE);
   if ("refused" in asked) fail(visible(asked.refused));
   resumeAsked = asked;
 }
