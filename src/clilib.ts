@@ -679,6 +679,30 @@ export function exitOn(sig: NodeJS.Signals, programRunning: () => boolean, befor
   };
 }
 
+// How a timer loop's process ends on a signal that ends it, or on a second Ctrl-C (release 13a, the user's choice, answers.md item
+// 178): at once with no round running, else as soon as the round has exited, however long that takes, as Windows ends a round
+// left without its loop's process before it has stopped its commands and its box. Asked once more while it waits, it ends at
+// once. The code is the first one given. A round is told to stop by the loop's own stop, not here.
+export function endAfterRound(exit: (code: number) => void) {
+  let running = false;
+  let code: number | undefined;
+  return {
+    began: () => void (running = true), // a round's process has started
+    // It has exited. Where the end was waiting for it, nothing after this runs: the round is left for the next process to count.
+    ended() {
+      running = false;
+      if (code !== undefined) exit(code);
+    },
+    get waiting() {
+      return code !== undefined;
+    },
+    end(now: number) {
+      if (code !== undefined || !running) return exit(code ?? now);
+      code = now;
+    },
+  };
+}
+
 // The MCP servers stopped for a signal's exit, waiting at most choice 3's wait, so a hung one cannot hold the exit; the
 // exit's kill then takes any local one left (exec/local.ts, running), as a remote one has nothing left to run (release 8c
 // plan, Task 9's spec review).

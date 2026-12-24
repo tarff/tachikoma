@@ -25,6 +25,7 @@ import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
 import type { OsLock } from "../src/memory/oslock.js";
+import { alive } from "../src/sandbox/executor.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
@@ -1407,9 +1408,8 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect(left(h).state).toMatchObject({ ended: "notWritten", totals: [{ how: "notWritten", used: { requests: 1, unknown: 1 } }] });
   });
 
-  // Each reaches the loop's process alone, so its round only loses the channel. The run is closed once both have ended, as the
-  // round has its output. After Ctrl-C the round is counted. SIGTERM ends the loop's process at once, leaving that to the next one;
-  // on Windows its round may end with it, no ending written (answers.md item 40).
+  // Each reaches the loop's process alone, so its round only loses the channel, and the loop's process waits until it has ended.
+  // After Ctrl-C the round is counted; SIGTERM ends the loop's process as soon as its round has, leaving that to the next one.
   it.each([["SIGINT", "loopGone"], ["SIGTERM", undefined]] as const)("every: %s to the loop's process stops its round too", async (sig, counted) => {
     const h = await harness(() => new Promise<Reply>(() => {}));
     const go = path.join(h.top, "go");
@@ -1426,6 +1426,64 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     const { id, state } = left(h);
     expect([state.ended, state.totals.map((row) => row.how), state.uncounted.length]).toEqual(["stopped", counted ? [counted] : [], counted ? 0 : 1]);
     if (counted) expect(lines(r.stderr())).toEqual([LOOP_GONE, roundLine(1, 2, "stopped"), notFinished(id)]);
-    else expect(readRound(roundFolder(loops(h), id, state.uncounted[0]!))).toMatchObject({ used: { requests: 1 } });
+    else expect(readRound(roundFolder(loops(h), id, state.uncounted[0]!))).toMatchObject({ ended: { how: "loopGone" }, used: { requests: 1 } });
+  });
+
+  // As a console gives them, both processes get each. The command is the hook's own child, on Windows started so that it does not
+  // end with the hook, as one a shell runs does not: Windows ends a round left without its loop's process, and with it only
+  // what the round itself started. It ends by itself too, once the test's folder is gone or after 20 s.
+  const [, , KEYS] = exitSignals(process.platform);
+  it.each([["a closed window", "SIGHUP", 1], ["Ctrl+Break", KEYS!, 1], ["two quick Ctrl-Cs", "SIGINT", 2]] as const)(
+    "every: %s leaves no command of its round running", async (_what, sig, times) => {
+      const h = await harness();
+      const [hook, command, ran, go] = ["hook.mjs", "command.mjs", "ran", "go"].map((name) => path.join(h.top, name)) as [string, string, string, string];
+      writeFileSync(hook, `import { spawn } from "node:child_process";
+        spawn(process.execPath, [${JSON.stringify(command)}], { stdio: "ignore", windowsHide: true, detached: process.platform === "win32" });`);
+      writeFileSync(command, `import { existsSync, writeFileSync } from "node:fs";
+        writeFileSync(${JSON.stringify(ran)}, String(process.pid));
+        setInterval(() => existsSync(${JSON.stringify(h.top)}) || process.exit(), 20);
+        setTimeout(() => process.exit(), 20_000);`);
+      settings(h, { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: process.execPath, args: [hook] }] }] } });
+      const module = imported(`import { existsSync } from "node:fs";
+        const timer = setInterval(() => {
+          if (!existsSync(${JSON.stringify(go)})) return;
+          clearInterval(timer);
+          for (let n = 0; n < ${times}; n++) setTimeout(() => process.emit("${sig}", "${sig}"), n * 30);
+        }, 20);
+        timer.unref();`);
+      const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"], { imports: [module] });
+      const exited = new Promise((resolve) => r.child.on("exit", resolve));
+      await h.until(() => expect(existsSync(ran) && readFileSync(ran, "utf8")).toBeTruthy());
+      const pid = Number(readFileSync(ran, "utf8"));
+      onTestFinished(() => void (alive(pid) && process.kill(pid, "SIGKILL")));
+      const { id, state } = left(h);
+      const round = readRound(roundFolder(loops(h), id, state.uncounted[0]!)) as Exclude<ReturnType<typeof readRound>, "missing">;
+      writeFileSync(go, "");
+      expect(await exited).toBe(128 + constants.signals[sig]);
+      expect({ command: alive(pid), round: alive(round.pid!) }).toEqual({ command: false, round: false });
+      expect([left(h).state.ended, h.sent.length]).toEqual(["stopped", 0]);
+    },
+  );
+
+  // Its round is held before the program is loaded, so losing the channel does not end it.
+  it("every: one more Ctrl-C ends the wait for a round that does not stop", async () => {
+    const h = await harness();
+    const [hold, go] = [path.join(h.top, "hold"), path.join(h.top, "go")];
+    const module = imported(`import { existsSync, writeFileSync } from "node:fs";
+      const timer = !process.env.TACHI_LOOP_ROUND && setInterval(() => {
+        if (!existsSync(${JSON.stringify(go)})) return;
+        clearInterval(timer);
+        process.emit("SIGTERM", "SIGTERM");
+        setTimeout(() => writeFileSync(${JSON.stringify(`${go}.waits`)}, ""), 1000);
+      }, 20).unref();`);
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"], { imports: [module], env: { TACHI_TEST_HOLD: hold } });
+    const exited = new Promise((resolve) => r.child.on("exit", resolve));
+    await h.until(() => expect(existsSync(`${hold}.waiting`)).toBe(true));
+    writeFileSync(go, "");
+    await h.until(() => expect(existsSync(`${go}.waits`)).toBe(true));
+    expect(r.child.exitCode).toBeNull();
+    h.ctrlC();
+    expect(await exited).toBe(128 + constants.signals.SIGTERM);
+    expect(left(h).state).toMatchObject({ ended: "stopped", totals: [] });
   });
 });

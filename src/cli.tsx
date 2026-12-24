@@ -19,6 +19,7 @@ import {
   copyEnd,
   costAloneRefusal,
   dropOnExit,
+  endAfterRound,
   endOnEpipe,
   exitOn,
   exitSignals,
@@ -547,10 +548,11 @@ const stats = new Stats(bus);
 const interactive = parsed.print === undefined;
 
 // What a -p loop of either kind starts with: its one stop, its own lines, and its owner (core/loopOwner.ts), which takes the
-// loop's lock and writes the first row of its record; without them the launch ends (release 13a plan, step 17).
-const startLoop = (repeat: StartRow["repeat"], time: () => number) => {
+// loop's lock and writes the first row of its record; without them the launch ends (release 13a plan, step 17). `end`: what a
+// second Ctrl-C does.
+const startLoop = (repeat: StartRow["repeat"], time: () => number, end: () => void) => {
   const lines = loopLines((line) => console.error(line));
-  const stop = loopStop({ stopped: () => owner.ended("stopped"), quit: () => quit() });
+  const stop = loopStop({ stopped: () => owner.ended("stopped"), quit: end });
   const { time: most, requests, cost } = options.limits;
   const start: StartRow = {
     row: "start",
@@ -571,7 +573,7 @@ const startLoop = (repeat: StartRow["repeat"], time: () => number) => {
 };
 // The process of a timer loop's round: this program again, with the same Node options and environment, and a channel to it.
 // Its output is this one's, and so is its console, if any: a terminal's Ctrl-C reaches both.
-const startRoundProcess = (folder: string, args: string[]): RoundProcess => {
+const startRoundProcess = (folder: string, args: string[], ending: ReturnType<typeof endAfterRound>): RoundProcess => {
   let child: ChildProcess | undefined;
   const exited = new Promise<Awaited<RoundProcess["exited"]>>((resolve) => {
     let message: RoundMessage | undefined;
@@ -583,9 +585,13 @@ const startRoundProcess = (folder: string, args: string[]): RoundProcess => {
       return resolve({ error }); // spawn throws some of the system's errors, and emits others
     }
     const { pid } = child;
+    if (pid !== undefined) ending.began();
     child.on("message", (m) => (message = m as RoundMessage));
     child.on("error", (error) => pid === undefined && resolve({ error })); // a started one still comes to its exit
-    child.on("exit", () => resolve({ message }));
+    child.on("exit", () => {
+      ending.ended();
+      resolve({ message });
+    });
   });
   return { exited, letGo: () => void (child?.connected && child.disconnect()) };
 };
@@ -601,16 +607,20 @@ if (options.every) {
   const { shortest, longest = null } = options.every;
   const counts = options.timeCounts;
   const clock = loopClock({ counts, held: 0, limit: options.limits.time ?? null, launched });
-  const { start, lines, stop, owner, stopped } = startLoop({ every: { shortest, longest }, typed: typedOptions(parsed) }, clock.time);
+  const ending = endAfterRound((code) => process.exit(code));
+  const { start, lines, stop, owner, stopped } = startLoop(
+    { every: { shortest, longest }, typed: typedOptions(parsed) }, clock.time, () => ending.end(128 + constants.signals.SIGINT),
+  );
   try {
     owner.running();
   } catch (err) {
     fail(visible(recordNotWritten(errorText(err))));
   }
-  process.on("SIGINT", stop.press);
-  // After userStops' own, which tells the owner. The round, its channel gone, stops by itself, and is counted by the next
-  // process to have the loop's lock.
-  for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning));
+  // A Ctrl-C in the wait for a round ends that wait, also when it is the first one, after another signal.
+  process.on("SIGINT", () => (ending.waiting ? ending.end(128 + constants.signals.SIGINT) : stop.press()));
+  // After userStops' own, which tells the owner and lets go of the round. The round is counted by the next process to have the
+  // loop's lock.
+  for (const sig of exitSignals(process.platform)) process.on(sig, () => ending.end(128 + constants.signals[sig]));
   const emit = (data: unknown) => void (parsed.json && console.log(jsonLine("loop", data)));
   const { how, failed } = await runTimer({
     loops: loopsDir(root),
@@ -618,7 +628,7 @@ if (options.every) {
     counts,
     clock,
     schedule: timerSchedule({ shortest, longest }),
-    start: (folder) => startRoundProcess(folder, roundArgs(start, parsed)),
+    start: (folder) => startRoundProcess(folder, roundArgs(start, parsed), ending),
     // A settings file that cannot be read now is the round's to say.
     models() {
       const now = loadSettings();
@@ -810,7 +820,7 @@ if (round) round.close = stopServers;
 // ledger, which refuses them until the loop runs, and an exit before that removes the record. Undefined in every other
 // launch, and each line for a loop below asks that first.
 const loop = parsed.until === undefined ? undefined
-  : { until: parsed.until, ...startLoop({ until: parsed.until }, () => budget.snapshot().time.used) };
+  : { until: parsed.until, ...startLoop({ until: parsed.until }, () => budget.snapshot().time.used, quit) };
 if (loop) budget.ledger = loop.owner.ledger;
 const looped = loop ?? round; // for what a loop and a timer loop's round do alike: their stop, and their own lines
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).

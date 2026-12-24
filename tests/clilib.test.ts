@@ -44,6 +44,7 @@ import {
   closeBackground,
   copyEnd,
   costAloneRefusal,
+  endAfterRound,
   exitOn,
   exitSignals,
   fullPossible,
@@ -2110,6 +2111,41 @@ describe("exitSignals", () => {
 
 // Final review: Ctrl-C in the terminal while the editor ran ended the whole session. As Git's launch_editor does, Ctrl-C
 // and Ctrl-\ are ignored while a program has the terminal; every other signal still ends Tachikoma (choice 31).
+// Release 13a, the review of part 2a's piece 14: Windows ends a round with its loop's process, before it has stopped its commands.
+describe("a timer loop's process ending by a signal", () => {
+  const made = () => {
+    const codes: number[] = [];
+    return { codes, ending: endAfterRound((code) => void codes.push(code)) };
+  };
+
+  it("exits at once with no round running, before the first and after one", () => {
+    const { codes, ending } = made();
+    ending.end(143);
+    ending.began();
+    ending.ended();
+    ending.end(130);
+    expect([codes, ending.waiting]).toEqual([[143, 130], false]);
+  });
+
+  it("waits for the running round, then exits with the code it was given", () => {
+    const { codes, ending } = made();
+    ending.began();
+    expect(ending.waiting).toBe(false);
+    ending.end(129);
+    expect([codes, ending.waiting]).toEqual([[], true]);
+    ending.ended();
+    expect(codes).toEqual([129]);
+  });
+
+  it("ends the wait at once when asked again, still with the first code", () => {
+    const { codes, ending } = made();
+    ending.began();
+    ending.end(143);
+    ending.end(130);
+    expect(codes).toEqual([143]);
+  });
+});
+
 describe("exitOn", () => {
   it("exits on each signal with 128 and its number, but on SIGINT and SIGQUIT only while no program runs", () => {
     const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as typeof process.exit);
