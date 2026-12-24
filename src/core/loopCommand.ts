@@ -6,15 +6,16 @@ import type { Repaired } from "../sandbox/writerCopy.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "./budgetText.js";
 import { listed } from "./datadir.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
-import { tidyLoop } from "./loopOwner.js";
-import { type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
+import { ownLoop, type OwnerOptions, type ResumedLoop, tidyLoop } from "./loopOwner.js";
+import { type LoopLimits, type LoopState, readLoop, recordFile, type StartRow } from "./loopRecord.js";
 import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRules.js";
 import {
-  carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, lockInUse, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow,
-  mergeOutstanding, mergeUnchecked, NEEDS_LIMIT, NO_LOOPS, noSuchLoop, nothingLeft, onHold, parseRounds, sessionGone, sharedName, unreadRow,
+  carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, lockInUse, LOOP_USAGE, loopInUse, type LoopLimit,
+  LOOPS_HEADING, loopRow, mergeOutstanding, mergeUnchecked, NEEDS_LIMIT, NO_LOOPS, noSuchLoop, nothingLeft, onHold, OTHER_LOOP, parseRounds,
+  recordNotRead, sessionGone, sharedName, unreadRow,
 } from "./loopText.js";
 import { visible } from "./permissions.js";
-import { lookInto } from "./timerLoop.js";
+import { lookInto, type LoopClock } from "./timerLoop.js";
 import { readOutline, sessionPaths } from "./transcript.js";
 import { errorText } from "./types.js";
 
@@ -113,13 +114,14 @@ function rowOf(loops: string, id: string): { text: string; at: number } | undefi
 }
 
 // A loop read by the holder of its lock, a timer loop's rounds looked into. One that finished or never ran, or a folder
-// with no record, is tidied and "missing"; what cannot be removed is left for the next list to try.
-function readHeld(loops: string, id: string, held: OsLock): LoopRead {
+// with no record, is tidied and "missing"; what cannot be removed is left for the next list to try. `counting`: the caller
+// counts the rounds of an unfinished one next, so they are not looked into.
+function readHeld(loops: string, id: string, held: OsLock, counting = false): LoopRead {
   const loop = readById(loops, id); // before tidyLoop, which minds neither a link nor a first row naming another loop
   if (loop !== "missing") {
     if ("unreadable" in loop) return loop;
     try {
-      const looked = "every" in loop.start.repeat ? lookInto(loops, id, loop) : undefined;
+      const looked = "every" in loop.start.repeat && !(counting && loop.state === "unfinished") ? lookInto(loops, id, loop) : undefined;
       if (looked && "unreadable" in looked) return { unreadable: { error: looked.unreadable } };
     } catch (err) {
       return { unreadable: { error: errorText(err) } };
@@ -229,4 +231,72 @@ function hasConversation(data: string, loops: string, id: string): boolean {
 export function repairRefusal(id: string, { lines, loop }: Required<Repaired>): string[] | undefined {
   if (loop.kind === "clear") return undefined;
   return [...lines, loop.kind === "unknown" ? mergeUnchecked(id, loop.held ? lockInUse(loop.error) : loop.error) : mergeOutstanding(id)];
+}
+
+// A take-over refused: the lines to say, of which there can be none, and the exit code.
+export type Refusal = { refused: string[]; code: number };
+// A loop taken over, ready to run again: its owner, its record as read last, a timer loop's clock, the limits it goes on
+// with, the round to run, and the line to say once "running again" is written.
+export interface TakenOver {
+  owner: ResumedLoop;
+  loop: LoopState;
+  clock?: LoopClock;
+  limits: LoopLimits;
+  round: number;
+  line: string;
+}
+// What the launch hands in. For a timer loop only: `count`, which counts the rounds left behind and gives the loop's clock, set
+// by the record after that, or why the record cannot be read, or its own refusal, `limit` being the time limit there will
+// be; and `models`, those its next round will use.
+export interface TakeOver {
+  owner: OwnerOptions;
+  count: (loop: LoopState, limit: number | null) => Promise<{ clock: LoopClock } | { unreadable: string } | Refusal>;
+  models: (start: StartRow) => readonly (string | undefined)[];
+}
+
+// Takes over the loop the user typed, to be carried on with the limits typed (loopArgs): matched, its lock taken, its record
+// read under it, its rounds counted or what it needs on disk looked at, then its limits. Never throws. Every line it gives is
+// escaped, whichever part it is from. Its record is changed by the count alone, but for one tidied away. The lock is held from
+// here until the process ends, so after a refusal too the launch ends.
+export async function takeOver(
+  loops: string, { typed, limits }: { typed: string; limits: Partial<LoopLimits> }, { owner: given, count, models }: TakeOver,
+): Promise<TakenOver | Refusal> {
+  const refuse = (lines: string[], code = 1): Refusal => ({ refused: lines.map((line) => visible(line)), code });
+  try {
+    const found = findLoop(loops, typed);
+    if ("refused" in found) return refuse([found.refused]);
+    const { id } = found;
+    const owner = ownLoop(loops, id, given);
+    if (owner === "busy") return refuse([loopInUse(id, readHolder(lockFolder(loops, id)))]);
+    const notRead = (error: string) => {
+      owner.keep();
+      return refuse([recordNotRead(id, error)]);
+    };
+    const read = (): LoopState | Refusal => {
+      const loop = readHeld(loops, id, owner.lock, true);
+      if (loop !== "missing" && "unreadable" in loop) return notRead(loop.unreadable === "anotherLoop" ? OTHER_LOOP : loop.unreadable.error);
+      // tidyLoop gives an unfinished one back untouched, but "missing" when its folder has become a link.
+      return loop === "missing" || tidyLoop(loops, id, owner.lock) === "missing" ? refuse([noSuchLoop(typed)]) : loop;
+    };
+    let loop = read();
+    if ("refused" in loop) return loop;
+    let clock: LoopClock | undefined;
+    if ("every" in loop.start.repeat) {
+      const counted = await count(loop, { ...loop.limits, ...limits }.time);
+      if ("unreadable" in counted) return notRead(counted.unreadable);
+      if ("refused" in counted) return refuse(counted.refused, counted.code);
+      clock = counted.clock;
+      loop = read(); // as the count left it, which can have finished it
+      if ("refused" in loop) return loop;
+    } else {
+      const gone = diskRefusal(loops, loop);
+      if (gone) return refuse([gone.refused]);
+    }
+    const { lead, fallback, worker, judge } = loop.start.options;
+    const got = resumeLimits(loop, limits, clock?.time() ?? loop.used.time, clock ? models(loop.start) : [lead, fallback, worker, judge]);
+    if ("refused" in got) return refuse([got.refused]);
+    return { owner, loop, clock, ...got, line: visible(got.line) };
+  } catch (err) {
+    return refuse([errorText(err)]);
+  }
 }

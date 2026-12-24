@@ -1,18 +1,22 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
-import { diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, repairRefusal, resumeLimits } from "../../src/core/loopCommand.js";
+import {
+  diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, repairRefusal, resumeLimits, takeOver,
+} from "../../src/core/loopCommand.js";
 import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
-  type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
+  addRow, type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import { sessionsDir } from "../../src/core/sessions.js";
+import type { LoopClock } from "../../src/core/timerLoop.js";
 import { Transcript } from "../../src/core/transcript.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { when } from "../../src/sandbox/copies.js";
@@ -29,8 +33,22 @@ vi.mock("node:fs", async (original) => {
   };
   return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync"), readFileSync: told("readFileSync") };
 });
+// The locks taken, for a test to let go of those nothing else does; and what a test does, once, just before the next is tried.
+const lock = vi.hoisted(() => ({ taken: [] as OsLock[], before: undefined as (() => void) | undefined }));
+vi.mock("../../src/memory/oslock.js", async (original) => {
+  const real = await original<typeof import("../../src/memory/oslock.js")>();
+  const tryLock: typeof real.tryLock = (...args) => {
+    const { before } = lock;
+    lock.before = undefined;
+    before?.();
+    const got = real.tryLock(...args);
+    if (got) lock.taken.push(got);
+    return got;
+  };
+  return { ...real, tryLock };
+});
 
-// Release 13a plan of part 2b, pieces 2, 4, 5, 7 and 13. The records are written here by hand, each test's in a data folder of its own.
+// Release 13a plan of part 2b, pieces 2, 4, 5, 7, 13 and 14. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -1160,5 +1178,331 @@ describe("what the merge repair's answer means for a loop to be carried on", () 
     const why = `its lock ${LOCK} is in use, by another Tachikoma or by a program that was given the same process number; it is free once that program ends`;
     expect(repairRefusal("lp1", { lines: [], loop: { kind: "unknown", error: LOCK, held: true } })).toEqual([UNCHECKED(why)]);
     expect(repairRefusal("lp1", { lines: SAID, loop: { kind: "unknown", error: LOCK, held: true } })).toEqual([...SAID, UNCHECKED(why)]);
+  });
+});
+
+describe("a loop taken over to be carried on", () => {
+  const CHILD = path.resolve("tests/core/loopCommand-child.ts");
+  const NOTHING = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
+  const ONE = { ...NO_LIMITS, rounds: 1 };
+  const round = randomUUID();
+  const begun = (id: string): Row => ({ row: "round", n: 1, id, time: 0 });
+  const totals = (id: string, how: TotalsRow["how"], used: Partial<TotalsRow["used"]> = {}): Row =>
+    ({ row: "totals", id, used: { ...NOTHING, ...used }, how, wait: null, note: null, time: used.time ?? 0 });
+  const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = OPTIONS;
+  const handed = (id: string): HandedRow => ({
+    row: "handed", id, prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: null }, before: NOTHING,
+    deadline: null, note: null, options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },
+  });
+  const OFF: LoopOptions = { ...OPTIONS, sandbox: "off" };
+  const [W31, W35, W36, W37, W79] = [
+    (id: string, who: string) => `Loop ${id} is in use by ${who}.`,
+    (id: string, what: string, flag: string) =>
+      `Loop ${id} has no ${what}; raise the limit to carry it on, such as tachi loop resume ${id} ${flag}.`,
+    (id: string, words: string) => `Carrying on loop ${id}: round ${words}.`,
+    (id: string) => `Loop ${id} cannot be carried on: its saved session is gone.`,
+    (id: string, why: string) => `Loop ${id} cannot go on: its record could not be read (${why}). Its record was kept.`,
+  ];
+
+  // An owner keeps its lock, and its finalizer in the exit handler, until the process ends. Here `exits` ends what a test took
+  // over, running the finalizers first, as an exit does.
+  const children: ChildProcess[] = [];
+  let before: unknown[] = [];
+  beforeEach(() => void (before = process.listeners("exit")));
+  function exits(): void {
+    for (const end of process.listeners("exit")) if (!before.includes(end)) (end as (code: number) => void)(1);
+    for (const one of lock.taken.splice(0)) one.release();
+  }
+  afterEach(async () => {
+    fs.before = undefined;
+    lock.before = undefined;
+    exits();
+    for (const child of children.splice(0)) {
+      const closed = once(child, "close");
+      if (child.kill("SIGKILL")) await closed;
+    }
+  });
+  const inUse = (loops: string, id: string) => makeAndTake(lockFolder(loops, id)) === "busy";
+
+  // A loop of a project that is there, in its own folder of loops, with its conversation when it is an until-done one.
+  function made(more: Partial<StartRow> = {}, rows: Row[] = [RUNNING]) {
+    const dir = realpathSync.native(tempDir("tachi-looptaken-"));
+    const [root, data] = [path.join(dir, "project"), path.join(dir, "data")];
+    mkdirSync(root);
+    const loops = loopsDir(root, data);
+    const id = loop(loops, { options: OFF, limits: { ...NO_LIMITS, rounds: 5 }, ...more }, rows);
+    const file = path.join(sessionsDir(root, data), `${id}.jsonl`);
+    if (!("every" in (more.repeat ?? {}))) {
+      const saved = new Transcript(file, path.join(path.dirname(file), id, "pictures"), { inherits: true });
+      saved.write({ t: "start", v: 1, id, project: root, lead: "openai:a", version: "0.13.0", print: true, system: "Be brief.", tools: [] });
+    }
+    return { dir, data, loops, id, folder: recordFolder(loops, id), file };
+  }
+  type Count = Parameters<typeof takeOver>[2]["count"];
+  const clockAt = (time: number): LoopClock => ({ time: () => time, read: () => {}, deadline: null });
+  // What the launch hands in. The count, which a test that needs one gives, and the models are only for a timer loop.
+  const launch = (more: Partial<Parameters<typeof takeOver>[2]> = {}) => ({
+    owner: { time: () => 0, stop: () => {}, say: () => {} },
+    count: vi.fn<Count>(async () => ({ clock: clockAt(0) })),
+    models: vi.fn(() => ["openai:a"]),
+    ...more,
+  });
+  const over = (loops: string, typed: string, limits: Partial<LoopLimits> = {}, more?: Parameters<typeof launch>[0]) =>
+    takeOver(loops, { typed, limits }, launch(more));
+  const taken = async (...args: Parameters<typeof over>) => {
+    const got = await over(...args);
+    if ("refused" in got) throw new Error(`refused: ${got.refused.join()}`);
+    return got;
+  };
+  // Every file and folder but those of the locks, with its text and its date, but for the date of the folder those are made in.
+  const all = (dir: string) =>
+    under(dir)
+      .filter(([file]) => !file!.split(path.sep).includes("locks"))
+      .map(([file, text]) => [file, text, path.basename(path.dirname(file!)) === "loops" ? 0 : lstatSync(file!).mtimeMs]);
+  // Takes it over, which is refused with these lines and changes nothing, nor does the end of the process; `code`: the exit code.
+  async function refused(m: { dir: string; loops: string }, typed: string, lines: string[], more: Parameters<typeof launch>[0] = {}, code = 1) {
+    const was = all(m.dir);
+    expect(await over(m.loops, typed, {}, more)).toEqual({ refused: lines, code });
+    exits();
+    expect(all(m.dir)).toEqual(was);
+  }
+
+  it("has its lock held, its limits, its round and the line to say, and nothing written before it runs again", async () => {
+    const m = made({ name: "nightly" }, [RUNNING, { row: "time", time: 4000 }]);
+    const was = all(m.dir);
+    const now = { time: 4000 };
+    const l = launch({ owner: { time: () => now.time, stop: () => {}, say: () => {} } });
+    const got = await takeOver(m.loops, { typed: "nightly", limits: { requests: 3 } }, l);
+    const limits = { ...NO_LIMITS, rounds: 5, requests: 3 };
+    expect(got).toEqual({ owner: expect.anything(), loop: readLoop(m.folder), clock: undefined, limits, round: 1, line: W36(m.id, "1 of 5") });
+    expect(all(m.dir)).toEqual(was);
+    expect(l.count).not.toHaveBeenCalled();
+    expect(l.models).not.toHaveBeenCalled();
+    expect(inUse(m.loops, m.id)).toBe(true);
+    expect(await over(m.loops, m.id)).toEqual({ refused: [W31(m.id, `process ${process.pid} (a running loop)`)], code: 1 });
+    now.time = 9000; // the launch fills the owner's calls in later
+    if ("owner" in got) got.owner.runningAgain(got.limits);
+    expect(readLoop(m.folder)).toMatchObject({ limits, used: { time: 9000 } });
+  });
+
+  it("is refused while another process has it, whose number is said, by its id or its name", async () => {
+    const m = made({ name: "nightly" });
+    const child = spawn(process.execPath, ["--import", "tsx", CHILD, lockFolder(m.loops, m.id), "a running loop"], { stdio: ["pipe", "pipe", "inherit"] });
+    children.push(child);
+    expect(`${(await once(child.stdout!, "data"))[0]}`.trim()).toBe("holds");
+    for (const typed of [m.id, "nightly"]) await refused(m, typed, [W31(m.id, `process ${child.pid} (a running loop)`)]);
+    const other = loop(m.loops);
+    makeAndTake(lockFolder(m.loops, other)); // held, with no note
+    expect(await over(m.loops, other)).toEqual({ refused: [W31(other, "another Tachikoma process")], code: 1 });
+  });
+
+  it("is refused when no loop has the name, or more than one, and no lock is made for it", async () => {
+    const m = made({ name: "nightly" });
+    const other = loop(m.loops, { name: "nightly" });
+    await refused(m, "weekly", [NONE("weekly")]);
+    const got = await over(m.loops, "nightly");
+    expect(got).toEqual({ refused: [expect.stringMatching(/^2 unfinished loops are named nightly; give one's id instead: /)], code: 1 });
+    expect(readdirSync(m.loops).sort()).toEqual([m.id, other].sort());
+  });
+
+  // Each leaves in the loop's folder a record that cannot be gone on with, and gives why.
+  it.each<[string, (folder: string, id: string) => string]>([
+    ["has a torn first row", (folder, id) => {
+      writeFileSync(recordFile(folder), JSON.stringify(start(id)).slice(0, 40));
+      return `${recordFile(folder)} has no first row saying what was started`;
+    }],
+    ["has a damaged row before a whole last one", (folder, id) => {
+      write(folder, [start(id), { row: "no such row" } as unknown as Row, RUNNING]);
+      return `${recordFile(folder)}, line 2: not a row of this record`;
+    }],
+    ["is finished and names another loop", (folder) => {
+      write(folder, [start(randomUUID()), ...PASSED]);
+      return "its first row names another loop";
+    }],
+    ["is a link", (folder, id) => {
+      const away = path.join(path.dirname(folder), "away");
+      write(away, [start(id), ...PASSED]);
+      rmSync(recordFile(folder));
+      symlinkSync(away, recordFile(folder), "junction");
+      return `${recordFile(folder)} is a link`;
+    }],
+    ["is a finished timer loop's with a file among its rounds", (folder, id) => {
+      write(folder, [start(id, { repeat: TIMER, limits: ONE }), RUNNING, begun(round), totals(round, "finished")]);
+      mkdirSync(path.join(folder, "rounds"));
+      writeFileSync(path.join(folder, "rounds", "notes.txt"), "mine");
+      return `${path.join(folder, "rounds", "notes.txt")} is not a folder`;
+    }],
+  ])("is refused, and kept, when its record %s", async (_, damage) => {
+    const m = made();
+    const why = damage(m.folder, m.id);
+    const count = vi.fn<Count>();
+    await refused(m, m.id, [W79(m.id, why)], { count });
+    expect(count).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (folder: string, id: string) => void]>([
+    ["passed its check", (folder, id) => write(folder, [start(id), ...PASSED])],
+    ["never ran", (folder, id) => write(folder, [start(id)])],
+    ["never had its record put in place", (folder) => renameSync(recordFile(folder), `${recordFile(folder)}.tmp`)],
+    ["has an empty folder left", (folder) => rmSync(recordFile(folder))],
+    ["finished its rounds, one counted still there", (folder, id) => {
+      write(folder, [start(id, { repeat: TIMER, limits: ONE }), RUNNING, begun(round), totals(round, "finished")]);
+      write(path.join(folder, "rounds", round), [handed(round)]);
+    }],
+  ])("is no unfinished loop when it %s, and what is left of it is removed", async (_, change) => {
+    const m = made();
+    change(m.folder, m.id);
+    const count = vi.fn<Count>();
+    expect(await over(m.loops, m.id, {}, { count })).toEqual({ refused: [NONE(m.id)], code: 1 });
+    expect(count).not.toHaveBeenCalled();
+    expect(readdirSync(m.loops)).toEqual(["locks"]);
+  });
+
+  it("is no unfinished loop when it is finished and cannot be removed", async () => {
+    const m = made({}, PASSED);
+    makeAndTake(path.join(m.folder, "open")); // an open file, which Windows does not remove
+    expect(await over(m.loops, m.id)).toEqual({ refused: [NONE(m.id)], code: 1 });
+  });
+
+  it("is no unfinished loop when its record goes between the match and the lock", async () => {
+    for (const gone of ["folder", "record"] as const) {
+      const m = made({ name: "nightly" });
+      lock.before = () => rmSync(gone === "folder" ? m.folder : recordFile(m.folder), { recursive: true });
+      expect(await over(m.loops, "nightly")).toEqual({ refused: [NONE("nightly")], code: 1 });
+      expect(readdirSync(m.loops)).toEqual(["locks"]);
+    }
+  });
+
+  it("is no unfinished loop when its folder is a link by the time its lock is held, and what that leads to is not touched", async () => {
+    const m = made();
+    const away = path.join(m.dir, "away");
+    lock.before = () => {
+      renameSync(m.folder, away);
+      symlinkSync(away, m.folder, "junction");
+    };
+    const was = readFileSync(recordFile(m.folder), "utf8");
+    expect(await over(m.loops, m.id)).toEqual({ refused: [NONE(m.id)], code: 1 });
+    expect(under(away)).toEqual([[recordFile(away), was]]);
+  });
+
+  // What a clean-up cut short leaves.
+  it("is no unfinished loop when its folder holds a round and no record, which stays as it is", async () => {
+    const m = made({ repeat: TIMER });
+    write(roundFolder(m.loops, m.id, round), [handed(round)]);
+    rmSync(recordFile(m.folder));
+    const count = vi.fn<Count>();
+    await refused(m, m.id, [NONE(m.id)], { count });
+    expect(count).not.toHaveBeenCalled();
+  });
+
+  it("is refused for what is not on disk before its limits are looked at, and goes on once both are mended", async () => {
+    const m = made({ limits: ONE }, [
+      RUNNING, { row: "round", n: 1, id: null, time: 0 }, { row: "check begun", time: 0 }, { row: "check ended", result: { code: 1 }, time: 0 },
+      { row: "ended", how: "rounds", time: 0 },
+    ]);
+    renameSync(m.file, `${m.file}.away`);
+    await refused(m, m.id, [W37(m.id)]);
+    renameSync(`${m.file}.away`, m.file);
+    await refused(m, m.id, [W35(m.id, "rounds left (1 of 1)", "--max-rounds 2")]);
+    expect(await taken(m.loops, m.id, { rounds: 2 })).toMatchObject({ limits: { rounds: 2 }, round: 2, line: W36(m.id, "2 of 2") });
+  });
+
+  it("goes by its saved models when it is an until-done one, and by those of now when it is a timer loop", async () => {
+    const LOCAL = "--max-cost alone is no limit for a loop: ollama:a runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit."; // W16
+    const cost = { ...NO_LIMITS, cost: 100 };
+    for (const one of ["lead", "fallback", "worker", "judge"]) {
+      const until = made({ limits: cost, options: { ...OFF, [one]: "ollama:a" } });
+      await refused(until, until.id, [LOCAL]);
+    }
+    const timer = made({ limits: cost, repeat: TIMER, options: { ...OFF, lead: "ollama:b" } });
+    const models = vi.fn(() => [undefined, "ollama:a"]);
+    await refused(timer, timer.id, [LOCAL], { models });
+    expect(models.mock.calls).toEqual([[(readLoop(timer.folder) as LoopState).start]]);
+    await taken(timer.loops, timer.id); // on the models of now, whatever was saved
+  });
+
+  // What an owner told of a failed write can leave all the same.
+  it("goes by the limits and the time of a whole last row that said it runs again", async () => {
+    const again: Row = { row: "running again", limits: { ...NO_LIMITS, time: 60_000 }, time: 60_000 };
+    const m = made({ limits: ONE }, [RUNNING, again]);
+    await refused(m, m.id, [W35(m.id, "time left (1m of 1m)", "--max-time 2m")]);
+    expect(await taken(m.loops, m.id, { time: 60_001 })).toMatchObject({ limits: { ...NO_LIMITS, time: 60_001 }, loop: { used: { time: 60_000 } } });
+  });
+
+  it("has a timer loop's rounds counted first, with the time limit there will be, and needs no conversation", async () => {
+    for (const [saved, typed, limit] of [[null, {}, null], [5000, {}, 5000], [5000, { time: 7000 }, 7000]] as const) {
+      const m = made({ repeat: TIMER, limits: { ...ONE, time: 1 } }, [RUNNING, { row: "running again", limits: { ...ONE, time: saved }, time: 0 }]);
+      const clock = clockAt(4999);
+      const count = vi.fn<Count>(async () => ({ clock }));
+      const got = await taken(m.loops, m.id, typed, { count });
+      expect(count.mock.calls).toEqual([[readLoop(m.folder), limit]]);
+      expect(got.clock).toBe(clock);
+      expect(got).toMatchObject({ limits: { rounds: 1, time: limit }, round: 1, line: W36(m.id, "1 of 1") });
+    }
+  });
+
+  it("leaves a timer loop's rounds that are not counted to the count, also when one is damaged", async () => {
+    const m = made({ repeat: TIMER }, [RUNNING, begun(round)]);
+    write(roundFolder(m.loops, m.id, round), [handed(randomUUID())]);
+    const count = vi.fn<Count>(async () => ({ unreadable: "why it could not" }));
+    await refused(m, m.id, [W79(m.id, "why it could not")], { count });
+    expect(count).toHaveBeenCalledOnce();
+  });
+
+  it("goes by a timer loop's record as the count left it, and by the clock's time", async () => {
+    const m = made({ repeat: TIMER, limits: { ...NO_LIMITS, time: 9000, requests: 1 } }, [RUNNING, begun(round)]);
+    const count: Count = async () => {
+      addRow(m.folder, totals(round, "requests", { requests: 1, time: 700 }) as TotalsRow);
+      return { clock: clockAt(9000) };
+    };
+    expect(await over(m.loops, m.id, { time: 9001 }, { count })).toEqual({ refused: [W35(m.id, "requests left (1 of 1)", "--max-requests 2")], code: 1 });
+    exits();
+    const more = { count: async () => ({ clock: clockAt(9000) }) };
+    await refused(m, m.id, [W35(m.id, "time left (9s of 9s)", "--max-time 18s")], more);
+    expect(await taken(m.loops, m.id, { time: 9001, requests: 3 }, more)).toMatchObject({ loop: { used: { requests: 1 }, uncounted: [] }, round: 1 });
+  });
+
+  it("is no unfinished loop when the count finishes it, and is then removed", async () => {
+    const m = made({ repeat: TIMER, limits: ONE }, [RUNNING, begun(round)]);
+    const count: Count = async () => {
+      addRow(m.folder, totals(round, "finished") as TotalsRow);
+      return { clock: clockAt(0) };
+    };
+    expect(await over(m.loops, m.id, {}, { count })).toEqual({ refused: [NONE(m.id)], code: 1 });
+    expect(readdirSync(m.loops)).toEqual(["locks"]);
+  });
+
+  it("gives what the count refuses, with its own exit code", async () => {
+    const m = made({ repeat: TIMER });
+    await refused(m, m.id, [], { count: async () => ({ refused: [], code: 130 }) }, 130);
+    await refused(m, m.id, ["one", "two"], { count: async () => ({ refused: ["one", "two"], code: 1 }) });
+  });
+
+  it("is not said to be gone while the folder of loops is a link whose place is away: the system's line is given", async () => {
+    for (const whole of [true, false]) {
+      const m = made({ name: "nightly" });
+      const folder = whole ? path.join(m.data, "loops") : m.loops;
+      renameSync(folder, path.join(m.dir, "elsewhere"));
+      symlinkSync(path.join(m.dir, "away"), folder, "junction");
+      for (const typed of [m.id, "nightly"]) await refused(m, typed, [`ENOENT: no such file or directory, scandir '${folder}'`]);
+    }
+  });
+
+  it("is refused with the system's line when its lock cannot be taken, for a reason other than being held", async () => {
+    const m = made();
+    writeFileSync(path.join(m.loops, "locks"), "a file");
+    await refused(m, m.id, [expect.stringMatching(/^(EEXIST|ENOTDIR): .*mkdir/)]);
+  });
+
+  it("has every line escaped, whichever part of the take-over it is from", async () => {
+    const m = made({ repeat: TIMER, limits: { ...NO_LIMITS, cost: 100 } });
+    await refused(m, "a\u001b[2Jb", [NONE("a\\u001b[2Jb")]);
+    await refused(m, m.id, [W79(m.id, "a\\u001bb")], { count: async () => ({ unreadable: "a\u001bb" }) });
+    await refused(m, m.id, ["a\\u001bb"], { count: async () => ({ refused: ["a\u001bb"], code: 1 }) });
+    await refused(m, m.id, [expect.stringContaining("ollama:a\\u001bb runs on this computer")], { models: () => ["ollama:a\u001bb"] });
+    const models = () => {
+      throw new Error("a\u001bb");
+    };
+    await refused(m, m.id, ["a\\u001bb"], { models });
   });
 });
