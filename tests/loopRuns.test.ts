@@ -19,11 +19,11 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
   LOOP_USAGE, loopFinished, loopNotStarted, NEEDS_COMMAND,
-  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
+  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
-import { sessionsDir } from "../src/core/sessions.js";
+import { openSession, sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
@@ -1676,8 +1676,9 @@ describe("tachi loop", { timeout: 60_000 }, () => {
   });
 });
 
-// `tachi loop resume <name>`, up to where a loop has been taken over (release 13a, part 2b, piece 18). What comes after is not
-// built yet: a loop that may go on ends there with the usage line, which pieces 20a and 25 change.
+// `tachi loop resume <name>`, up to where a loop has been taken over (release 13a, part 2b, piece 18) and an until-done one's
+// conversation opened (piece 19). What comes after is not built yet: a loop that may go on ends there with the usage line, which
+// pieces 20a and 25 change.
 describe("tachi loop resume", { timeout: 60_000 }, () => {
   const NOT_BUILT = [1, "", `${LOOP_USAGE}\n`];
   const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
@@ -1713,6 +1714,55 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(files()).toEqual(before);
     expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual(NOT_BUILT);
     expect([files(), h.sent.length, checksRun(h), underLock(h, id, () => "taken")]).toEqual([before, 1, 1, "taken"]);
+  });
+
+  // The conversation alone is held here, as by an earlier Tachikoma, which knew of no loops.
+  it("resume: the session is open elsewhere", async () => {
+    const h = await harness();
+    const { id, files } = await outOfRounds(h);
+    const folder = sessionsDir(h.proj, h.data);
+    const open = openSession(folder, id)!;
+    onTestFinished(() => open.release()); // also when it fails
+    const before = [files(), inFolder(folder)];
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", `${sessionOpen(id)}\n`]);
+    expect([files(), inFolder(folder)]).toEqual(before); // no copy of it either
+    expect([h.sent.length, underLock(h, id, () => "taken")]).toEqual([1, "taken"]);
+    open.release();
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual(NOT_BUILT);
+  });
+
+  // The file of now names no lead, and a mode that is refused with the sandbox off. That the loop's own conversation is opened
+  // shows in the mend of its last line, torn here.
+  it("resume: no lead is set up now", async () => {
+    const h = await harness();
+    settings(h, { lead: "openai:lead" });
+    const r = h.tachi(["--no-memory", "--sandbox", "off", "-p", "fix it", "--until", hostCheck(h, 1), "--max-rounds", "1"]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    rmSync(settingsDir(h.home), { recursive: true });
+    settings(h, { mode: "never" });
+    const [record, conversation] = [recordFile(recordFolder(loops(h), id)), path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`)];
+    const torn = `${readFileSync(conversation, "utf8")}{"t":"mess`;
+    writeFileSync(conversation, torn);
+    const before = readFileSync(record, "utf8");
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual(NOT_BUILT);
+    const now = readFileSync(conversation, "utf8");
+    expect([now.startsWith(torn), now.slice(torn.length)]).toEqual([true, expect.stringMatching(/^\n\{"t":"cut-short",[^\n]*\}\n$/)]);
+    expect([readFileSync(record, "utf8"), h.sent.length, checksRun(h)]).toEqual([before, 1, 1]);
+  });
+
+  it("resume: a saved /loop whose skill is gone", async () => {
+    const h = await harness();
+    const skill = path.join(settingsDir(h.home), "skills", "loop");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(path.join(skill, "SKILL.md"), "---\nname: loop\ndescription: Loop\n---\nCount the red kites.\n");
+    const r = h.tachi([...LEAD, "--sandbox", "off", "-p", "/loop", "--until", hostCheck(h, 1), "--max-rounds", "1"]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    const before = rowsOf(h, id);
+    rmSync(skill, { recursive: true });
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", `${LOOP_IN_PRINT}\n`]);
+    expect([rowsOf(h, id), h.sent.length]).toEqual([before, 1]);
   });
 
   // A resume that is switched on would say that nothing is left, that it is not built yet, and what is wrong with the value.

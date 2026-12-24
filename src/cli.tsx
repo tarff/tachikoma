@@ -63,6 +63,7 @@ import {
   roundPrompt,
   roundSettings,
   type Saved,
+  savedLaunch,
   sandboxReady,
   sandboxStart,
   savedOptions,
@@ -552,8 +553,13 @@ const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
   return Object.assign(now, taken, { lines, stop, stopped });
 };
 const carried = resumeAsked && (await takeLoop(resumeAsked));
-if (carried) fail(LOOP_USAGE); // pieces 20a and 25 go on from here
-if (round) loaded.settings = roundSettings(loaded.settings, round.handed.options);
+if (carried?.clock) fail(LOOP_USAGE); // a timer loop's: piece 25 goes on from here
+// An until-done loop's launch goes by its record where any other goes by its command line, the variables and the settings file
+// (piece 19): the flags read from here on are the saved ones, the lead's among them, so no other model comes in its place.
+const again = carried && savedLaunch(carried.loop.start, carried.limits, loaded.settings);
+if (again) Object.assign(parsed, again.flags, { lead: again.lead });
+const safety = round?.handed.options ?? carried?.loop.start.options;
+if (safety) loaded.settings = roundSettings(loaded.settings, safety);
 // A project's MCP servers are read with the settings (release 8c plan, Task 9), at the launch only (Task 2), their
 // warnings said with the settings', and shown with them in full screen (App.tsx).
 const projectServers = readProjectFile(process.cwd(), process.env, loaded.warnings);
@@ -567,7 +573,7 @@ if (parsed["fork-session"] && !parsed.continue && parsed.resume === undefined) f
 if (parsed.raw) console.error("warning: --raw prints the answer exactly as the model wrote it; control codes in it can act on a terminal that shows it");
 let options;
 try {
-  options = resolve(parsed, process.env, loaded.settings);
+  options = again?.options ?? resolve(parsed, process.env, loaded.settings);
   if (round) options.limits = round.given.limits;
 } catch (err) {
   fail(errorText(err));
@@ -595,8 +601,8 @@ const root = process.cwd();
 const errorFile = projectFile("errors", root);
 const bus = new Bus();
 // A new session's id, the box's label (sandbox/executor.ts) and its copy's name: a resumed session keeps its own id, and
-// its box starts afresh (release 8a design, "Resuming").
-const sessionId = randomUUID();
+// its box starts afresh (release 8a design, "Resuming"). A loop carried on keeps its id for all of these.
+const sessionId = carried?.loop.start.id ?? randomUUID();
 const stats = new Stats(bus);
 const interactive = parsed.print === undefined;
 
@@ -709,7 +715,7 @@ if (bashLine) console.error(gray(bashLine));
 const data = dataDir();
 for (const line of sweep(data, loaded.settings.cleanupPeriodDays ?? KEEP_DAYS, new Date())) console.error(gray(line));
 const sessions = sessionsDir(root, data);
-let chosen: string | undefined;
+let chosen = carried?.loop.start.id;
 if (parsed.continue || parsed.resume !== undefined) {
   const terminal = interactive && process.stdin.isTTY === true;
   const c = chooseSession(sessions, { continue: parsed.continue, resume: parsed.resume, print: !interactive, terminal });
@@ -724,9 +730,10 @@ if (parsed.continue || parsed.resume !== undefined) {
 // latest, however it exits (lock.ts).
 let saved: Saved | undefined;
 if (chosen !== undefined) {
-  const got = openSaved(sessions, chosen, { fork: parsed["fork-session"] === true });
+  const got = openSaved(sessions, chosen, { fork: parsed["fork-session"] === true, loop: carried?.loop.start.id });
   if ("problem" in got) fail(visible(got.problem));
   saved = got;
+  if (carried) fail(LOOP_USAGE); // piece 20a goes on from here
 }
 
 // The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
@@ -765,8 +772,9 @@ const makeProvider = (spec: string): Provider => createProvider(spec, { effort, 
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
-// caller escapes the whole message with visible(), as the spec may come from the file (choice 30).
-const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}: "${entry}": ` : flag);
+// caller escapes the whole message with visible(), as the spec may come from the file (choice 30). A loop carried on has its
+// specs from its record, so neither the file nor a flag is named.
+const named = (entry: string, file: boolean, flag = "") => (carried ? "" : file ? `${SETTINGS}: "${entry}": ` : flag);
 // A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
 // bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
 const notAWorker = (entry: string, spec: string, file: boolean) => {
