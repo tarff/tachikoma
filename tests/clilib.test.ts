@@ -5978,6 +5978,8 @@ describe("a kept copy", () => {
 
   it("gets its box as a new copy does, with no git step, once the loop's container is removed by name under both locks", async () => {
     const w = await world();
+    w.manifest.leftOut.push({ path: "made-up.lnk", why: "made up" });
+    writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify(w.manifest));
     const fresh = await starting(w, "off", undefined, true);
     const s = await starting(w);
     for (const it of [fresh, s]) {
@@ -5990,6 +5992,7 @@ describe("a kept copy", () => {
           ? `Sandbox: copy of ${w.root} (1 file, 0.0 s), network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`
           : `Sandbox: the loop's kept copy of ${w.root}, network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`,
       );
+      expect(got.lines.slice(1)).toEqual(["Left out, never applied: made-up.lnk (made up)"]);
       expect([it.lines, it.notes]).toEqual([[], []]);
       expect(it.disk()).toEqual(it.before);
     }
@@ -6065,6 +6068,7 @@ describe("a kept copy", () => {
   it("gets no box without the container's name, which Docker keeps a second box off the copy by", async () => {
     const s = await starting(await world());
     expect(await s.start({})).toEqual({ exit: 1 });
+    expect(s.lines).toEqual(["A box over a loop's kept copy needs a name."]);
     expect(s.calls.filter((c) => c.args[0] === "rm" || c.args[0] === "run")).toEqual([]);
   });
 
