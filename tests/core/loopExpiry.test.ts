@@ -241,6 +241,29 @@ describe("the clean-up of old loops", () => {
       expect([there(loops, id), existsSync(file)]).toEqual([false, true]);
     });
 
+    // A lock's folder is made when it is first tried.
+    it("is told without its lock when its record alone is young, and under it when that is old", async () => {
+      const { data, loops, sessions } = project();
+      const young = [loop(loops, {}, [RUNNING], YOUNG), loop(loops, COPY, [RUNNING], YOUNG), loop(loops, TIMER, [RUNNING], YOUNG)];
+      session(sessions, young[0]!);
+      const old = loop(loops);
+      session(sessions, old, YOUNG);
+      await leaves(data);
+      expect([...young, old].map((id) => lockIs(lockFolder(loops, id)))).toEqual(["missing", "missing", "missing", "free"]);
+    });
+
+    it("is told again under its lock, for one that changed since it was first looked at", async () => {
+      const { data, loops } = project();
+      const id = loop(loops);
+      const now = new Date(NOW);
+      now.getTime = () => {
+        if (lockIs(lockFolder(loops, id)) === "missing") age(recordFile(recordFolder(loops, id)), YOUNG);
+        return NOW.getTime();
+      };
+      await silently(() => expireLoops(data, DAYS, now, async () => {}));
+      expect([there(loops, id), lockIs(lockFolder(loops, id))]).toEqual([true, "free"]);
+    });
+
     it.each(["sessions", path.join("sessions", "project")])("allows for there being no %s folder", async (name) => {
       const { data, loops } = project();
       const id = loop(loops);
@@ -562,6 +585,18 @@ describe("the clean-up of old loops", () => {
       expect(handed.sort()).toEqual([...ids].sort());
       expect(readdirSync(loops).sort()).toEqual([...ids, failing.id, "locks"].sort());
       expect(ids.map((id) => lockIs(lockFolder(loops, id)))).toEqual(["free", "free"]);
+    });
+
+    it("with the next loop after one that failed before its lock was tried", async () => {
+      const { data, loops } = project();
+      const ids = [loop(loops), loop(loops), loop(loops)];
+      const now = new Date(NOW);
+      now.getTime = vi.fn(() => NOW.getTime()).mockImplementationOnce(throws);
+      await silently(() => expireLoops(data, DAYS, now, async () => {}));
+      const left = ids.filter((id) => there(loops, id));
+      expect(left.map((id) => lockIs(lockFolder(loops, id)))).toEqual(["missing"]);
+      expect(await clean(data)).toEqual([]);
+      expect(there(loops, left[0]!)).toBe(false);
     });
 
     it("with the next project after one that cannot be listed", async () => {

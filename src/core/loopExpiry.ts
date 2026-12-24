@@ -94,11 +94,17 @@ async function expire(
   data: string, project: string, id: string, old: (changed: number) => boolean, copied: CopyStep, removals?: Removals,
 ): Promise<void> {
   const loops = path.join(data, "loops", project);
+  // The lock is the slow part, so it is not tried for an unfinished loop whose record alone is young. Nothing is removed on
+  // what is read here: any other loop is read again under its lock.
+  const seen = readById(loops, id);
+  if (typeof seen === "object" && "state" in seen && seen.state === "unfinished") {
+    if (!old(lstatSync(recordFile(recordFolder(loops, id))).mtimeMs)) return;
+  }
   const held = makeAndTake(lockFolder(loops, id));
   if (held === "busy") return;
   const locks = [held];
   try {
-    // tidyLoop looks for no link and does not compare the record's id, so the loop is read here first.
+    // tidyLoop looks for no link and does not compare the record's id, so the loop is read here before it.
     const read = readById(loops, id);
     let rounds: string[] = [];
     if (read !== "missing") {
