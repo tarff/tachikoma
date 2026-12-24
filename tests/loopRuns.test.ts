@@ -1080,6 +1080,7 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: unknown });
     expect(events.filter((e) => e.event === "limit")).toEqual([{ event: "limit", data: { limit: "requests", used: 5, max: 5 } }]);
     expect(state()).toMatchObject({ pid: r.child.pid, ended: { how: "requests" }, used: { requests: 1, unknown: 1 }, closed: false });
+    expect(state().used.time).toBeLessThan(5 * ONE_MINUTE); // its own alone, without the loop's before it
   });
 
   // Held before its program starts until the deadline has passed, though most of the time it was handed is still left.
