@@ -105,6 +105,8 @@ describe("budgetText: /budget's three lines (W9 to W13)", () => {
     expect(T.budgetLines(snap({ time: [5400, 5400] }), "wall")[0]).toBe("Time: 5s of 5s, 0s left (wall-clock time)");
     expect(T.budgetLines(snap({ time: [4400, 5400] }), "wall")[0]).toBe("Time: 4s of 5s, 1s left (wall-clock time)");
     expect(T.limitsText(snap({ time: [5400, 5400] }), "wall")).toContain("time 5s used of 5s, 0s left (");
+    expect(T.limitsText(snap({ time: [0, 999] }), "wall")).toContain("time <1s used of 0s, 0s left (");
+    expect(T.limitsText(snap({ time: [0, 1000] }), "wall")).toContain("time <1s used of 1s, 1s left (");
   });
 
   it("works left from zero used when used shows <1m", () => {

@@ -240,7 +240,9 @@ export function limitsText(s: BudgetSnapshot, counts: TimeCounts): string | unde
   if (s.time.max !== undefined) {
     const t = timeUsed(s.time.used, s.time.max);
     const how = counts === "wall" ? "all time since launch counts" : "only time spent working counts";
-    parts.push(`time ${t.text} used of ${timeText(s.time.max)}, ${t.left} left (${how})`);
+    // A timer loop's round can be handed less than a second (release 13a's answers.md, item 182 (b)).
+    const of = s.time.max < 1000 ? "0s" : timeText(s.time.max);
+    parts.push(`time ${t.text} used of ${of}, ${t.left} left (${how})`);
   }
   const r = s.requests;
   if (r.max !== undefined) parts.push(`model requests ${r.used} used of ${r.max}, ${Math.max(0, r.max - r.used)} left`);
