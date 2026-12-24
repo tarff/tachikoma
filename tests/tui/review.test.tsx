@@ -280,6 +280,36 @@ describe("Review's list", SLOW, () => {
   });
 });
 
+describe("Review of a copy whose files changed after they were applied", SLOW, () => {
+  it("lists them again, and applies them", async () => {
+    const w = world({ "a.txt": "a\n", "b.txt": "b\n" });
+    for (const rel of ["a.txt", "b.txt", "new.txt"]) w.box(rel, "one\n");
+    w.save();
+    const ctx = { root: w.root, base: path.join(w.folder, "base"), work: w.work, manifest: w.manifest, session: "s1" };
+    for (const c of (await changes(w.manifest, w.work)).changes) expect(await applyChange(c, ctx)).toEqual({ path: c.path, result: "applied" });
+    w.box("a.txt", "two\n");
+    unlinkSync(path.join(w.work, "new.txt"));
+    const { app, ended } = open(w);
+    await until(app, TOP);
+    expect(rowsOf(app)[0]).toBe(`${TOP}2 files. ${KEYS}`);
+    expect(rowWith(app, "a.txt")).toMatch(/^changed +a\.txt +keep$/);
+    expect(rowWith(app, "b.txt")).toBe("");
+    expect(rowWith(app, "new.txt")).toMatch(/^deleted +new\.txt +keep$/);
+    // The snapshot never had this one, so there is nothing to show of it.
+    await press(app, DOWN, "\r");
+    await until(app, "deleted new.txt");
+    expect(rowsOf(app).slice(0, 2)).toEqual(["deleted new.txt", "no lines to show"]);
+    await press(app, ESC);
+    await until(app, TOP);
+    await press(app, "a");
+    await until(app, "2 applied, 0 skipped");
+    await press(app, "x");
+    expect(ended).toMatchObject([{ how: "applied", removed: true, lines: ["2 applied, 0 skipped", "The copy was removed."] }]);
+    expect(w.read("a.txt")).toBe("two\n");
+    expect(readdirSync(w.root).sort()).toEqual([".tachikoma", "a.txt", "b.txt"]);
+  });
+});
+
 describe("Review's diff", SLOW, () => {
   it("opens a file's diff in the detail view, and Esc comes back", async () => {
     const w = world({ "a.txt": "one\ntwo\n" });

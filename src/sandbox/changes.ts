@@ -12,10 +12,12 @@ import { hashFile, type Manifest, NOT_COPIED, reserved, unreadable } from "./sna
 // added, retargeted or deleted, or a path whose type changed, which are shown only (choice 26), with the project's own
 // link target or the type ("file", "folder", "link") on each side it has. `ignored`: git's ignore rules in the snapshot
 // cover the path, so the review only counts it and apply never applies it (choice 109); such a file is never read, and
-// its `binary` is false.
-export type Change =
+// its `binary` is false. `applied`: for a change toReview lists again (apply.ts), the copy's file as an earlier apply
+// applied it, and so as it put it in the project (heldAs).
+export type Change = { applied?: string } & (
   | { kind: "added" | "changed" | "deleted"; path: string; binary: boolean; execBefore?: boolean; execAfter?: boolean; ignored: boolean }
-  | { kind: "link" | "type"; path: string; before?: string; after?: string; ignored: boolean };
+  | { kind: "link" | "type"; path: string; before?: string; after?: string; ignored: boolean }
+);
 
 // `leftOut`: what work/ holds that is never applied, each with its why, for the review to show.
 export interface Changes { changes: Change[]; leftOut: { path: string; why: string }[] }
@@ -136,7 +138,7 @@ function ignoredIn(base: string, manifest: Manifest): (rel: string, folder: bool
 
 // Whether a file reads as binary, by its first bytes (diff.ts). Never read for an ignored file, which the review only
 // counts and never shows (choice 109), so `binary` is false there.
-async function binaryAt(file: string): Promise<boolean> {
+export async function binaryAt(file: string): Promise<boolean> {
   const handle = await open(file, "r");
   try {
     const buf = Buffer.alloc(BINARY_TEST_BYTES);

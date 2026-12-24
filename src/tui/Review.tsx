@@ -94,11 +94,16 @@ export async function diffOf(c: Change, folder: string, most: number = constants
       { text: c.kind === "link" ? LINKS_BY_HAND : TYPES_BY_HAND },
     ];
   }
-  // Each side's file, or none for the side an added or deleted file does not have; read without following a link.
+  // Each side's file, or none for the side an added or deleted file does not have; read without following a link. A file
+  // the box added, applied before and deleted since is in neither copy (apply.ts, toReview).
   const sizeOf = async (copy: string, has: boolean) => {
     if (!has) return { file: undefined, size: 0 };
     const file = path.join(folder, copy, ...c.path.split("/"));
-    const st = await lstat(file);
+    const st = await lstat(file).catch((err: NodeJS.ErrnoException) => {
+      if (copy === "base" && c.applied !== undefined && (err.code === "ENOENT" || err.code === "ENOTDIR")) return undefined;
+      throw err;
+    });
+    if (!st) return { file: undefined, size: 0 };
     return st.isFile() ? { file, size: st.size } : null;
   };
   const sides = [await sizeOf("base", c.kind !== "added"), await sizeOf("work", c.kind !== "deleted")];
