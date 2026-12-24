@@ -227,6 +227,7 @@ Usage:
   tachi logout chatgpt                               sign out of ChatGPT
   tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, after asking
   tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
+  tachi loop [resume <name> [limits]]                list the loops that did not finish, or carry one on
 
 Options:
   --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>

@@ -20,7 +20,7 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, LOOP_IN_PRINT,
   containerStays, lockInUse, LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
-  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
+  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noLeadNow, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
@@ -32,12 +32,15 @@ import { FIGURES } from "../src/memory/hub.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
-import { NOT_RUNNING } from "../src/sandbox/image.js";
+import { NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
 import { backupsPlace, checkMerge, writeMerge } from "../src/sandbox/merge.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { startLog } from "../src/sandbox/mergeLog.js";
+import { CASE_REFUSED } from "../src/sandbox/mounts.js";
+import { holdLine } from "../src/sandbox/sitesNet.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { writerCopy, writerLock } from "../src/sandbox/writerCopy.js";
+import { workerAsModel } from "../src/workers/claudeText.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
@@ -1690,7 +1693,7 @@ describe("tachi loop", { timeout: 60_000 }, () => {
     expect([inFolder(data), existsSync(disk)]).toEqual([["loops"], false]);
   });
 
-  it.each([[["resume", "nightly"]], [["--all"]]])("list: %j after it is not taken", async (args) => {
+  it.each([[["resume"]], [["--all"]]])("list: %j after it is not taken", async (args) => {
     const h = await harness();
     expect(await loopCommand(h, ...args)).toEqual([1, "", `${LOOP_USAGE}\n`]);
     expect(inFolder(h.data)).toEqual([]);
@@ -1709,6 +1712,12 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const { id } = left(h);
     const [record, conversation] = [recordFile(recordFolder(loops(h), id)), path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`)];
     return { id, record, conversation, files: () => [record, conversation].map((file) => readFileSync(file, "utf8")) };
+  };
+  // The loop's record with these of its saved options changed.
+  const savedAs = (record: string, options: object) => {
+    const [start, ...rest] = readFileSync(record, "utf8").split("\n");
+    const row = JSON.parse(start!) as { options: object };
+    writeFileSync(record, [JSON.stringify({ ...row, options: { ...row.options, ...options } }), ...rest].join("\n"));
   };
   // What a resume that goes on says first, on stderr: the approved line, then the opened conversation's own.
   const goesOn = (id: string, max: number) => [carryingOn(id, 2, max), "Resumed: fix it."];
@@ -1757,11 +1766,8 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
 
   it("resume: no such loop", async () => {
     const h = await harness();
-    const seen = path.join(h.top, "seen"); // the switch, as the program leaves it for what it starts
-    const module = imported(`import { writeFileSync } from "node:fs";
-      process.on("exit", () => writeFileSync(${JSON.stringify(seen)}, String(process.env.TACHI_LOOP_RESUME_UNFINISHED)));`);
-    expect(await answer(h.resume(["nightly"], { imports: [module] }))).toEqual([1, "", `${noSuchLoop("nightly")}\n`]);
-    expect([readFileSync(seen, "utf8"), inFolder(h.data), h.sent]).toEqual(["undefined", [], []]);
+    expect(await answer(h.resume(["nightly"]))).toEqual([1, "", `${noSuchLoop("nightly")}\n`]);
+    expect([inFolder(h.data), h.sent]).toEqual([[], []]);
   });
 
   it("resume: a value its flag does not take", async () => {
@@ -1888,14 +1894,29 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([h.sent.map((request) => (request as { model?: string }).model), records(h)]).toEqual([["lead", "lead"], []]);
   });
 
-  // Its key is not set any more. Neither the settings file nor a flag named the model, so neither is blamed.
+  // Its key is not set any more. Neither the settings file nor a flag named the model, so neither is blamed: the line names the loop
+  // and which of its models it is. A loop whose record names a model that no launch would take stands for one whose provider is gone.
   it("resume: a saved model that is not set up now", async () => {
     const h = await harness();
-    const { id, files } = await outOfRounds(h, [1], "--fallback", "openrouter:spare");
+    const { id, record, files } = await outOfRounds(h, [1], "--fallback", "openrouter:spare");
     const before = files();
+    const gone = (which: string, model: string, reason: string) =>
+      `Loop ${id} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason}).\n`;
     const r = h.resume([id, "--max-rounds", "2"], { env: { OPENROUTER_API_KEY: "" } });
-    expect(await answer(r)).toEqual([1, "", "Set OPENROUTER_API_KEY to use openrouter\n"]);
+    expect(await answer(r)).toEqual([1, "", gone("fallback", "openrouter:spare", "Set OPENROUTER_API_KEY to use openrouter")]);
     expect([files(), h.sent.length]).toEqual([before, 1]);
+    const cases = [
+      ["lead", "gone:a\u001b[2Jb", expect.stringMatching(/^Loop \S+ cannot be carried on: its saved lead, gone:a\\u001b\[2Jb, cannot be used \(Unknown provider "gone"\. Known: anthropic, [^\u001b]*\)\.\n$/)],
+      // Signed out of ChatGPT: a resume takes no other lead, so that advice is left out.
+      ["fallback", "chatgpt:x", gone("fallback", "chatgpt:x", "Not signed in to ChatGPT. Sign in with `tachi login chatgpt` (or /login chatgpt in a session)")],
+      ["worker", "claude-code:opus", gone("worker", "claude-code:opus", workerAsModel("", "claude-code:opus"))],
+      ["judge", "judge", gone("judge", "judge", 'Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "judge")')],
+    ] as const;
+    for (const [which, model, line] of cases) {
+      savedAs(record, { lead: "openai:lead", fallback: null, worker: null, judge: null, [which]: model });
+      expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", line]);
+    }
+    expect(h.sent).toHaveLength(1);
   });
 
   // An until-done loop in copy mode with its one round used up, and an edit of the user's in the copy it left. `left`: everything
@@ -1960,6 +1981,56 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(lines(r.stderr())).toEqual(["Starting the sandbox...", expect.stringContaining("made-up failure.")]);
     expect([loop.left(), copies(h), h.sent.length]).toEqual([before, [loop.id], 1]);
     expect(loop.calls()).toContainEqual(["start begun"]);
+  });
+
+  // A resume takes neither --sandbox nor --network, so it says so after each line that advises one of them (piece 39).
+  const STAYS = "A loop goes on with the sandbox and network it was started with, so --sandbox and --network cannot be changed here.";
+  it("resume: copy mode, Docker's lines that advise another sandbox or network", async () => {
+    const h = await harness();
+    settings(h, { network: "sites", allowedSites: ["example.com"] });
+    const loop = await copyOutOfRounds(h);
+    const before = loop.left();
+    const go = async (env = {}) => {
+      const r = h.resume([loop.id, "--max-rounds", "2"], { env });
+      expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+      expect([loop.left(), h.sent.length]).toEqual([before, 1]); // so it is true that the copy is kept
+      return lines(r.stderr());
+    };
+    h.box("missing");
+    expect(await go()).toEqual([NOT_INSTALLED, `${STAYS} Its copy is kept.`]);
+    rmSync(path.join(h.top, "box", "missing"));
+    expect(await go({ TACHI_TEST_STANDIN_DOCKER: "sites-leak" })).toEqual([
+      "Starting the sandbox...", holdLine("the box connected straight to an outside address"), `${STAYS} Its copy is kept.`,
+    ]);
+  });
+
+  // A loop made in a live link that is now refused: where folders ignore letter case for that, and elsewhere for want of git.
+  it("resume: live link is refused", async () => {
+    const h = await harness();
+    const { id, record, files } = await outOfRounds(h);
+    savedAs(record, { sandbox: "live" });
+    const before = files();
+    const line = process.platform === "linux" ? "Live link needs git on this PC to read git's settings; use --sandbox copy, or install git." : CASE_REFUSED;
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", `${line}\n${STAYS}\n`]);
+    expect([files(), h.sent.length]).toEqual([before, 1]);
+  });
+
+  // The loop goes on without that server. Its copy goes at the end, as the check then passes with nothing to review.
+  it("resume: copy mode, an MCP server that the network keeps off", async () => {
+    const h = await harness();
+    settings(h, { mcpServers: { far: { type: "http", url: "https://example.invalid/mcp" } } });
+    boxCheck(h, 1, 0);
+    const words = [...LEAD, "--sandbox", "copy", "-p", "fix it"];
+    const off = expect.stringMatching(/^note: MCP servers marked "host" and remote servers are off: .* Start with --network on to use them\.$/);
+    const first = h.tachi([...words, "--until", "CHECK it", "--max-rounds", "1"]);
+    expect(await first.closed).toBe(3);
+    expect(lines(first.stderr())).toContainEqual(off);
+    expect(first.stderr()).not.toContain(STAYS);
+    const r = h.resume([left(h).id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    const said = lines(r.stderr());
+    expect(said.filter((line) => line.includes("MCP") || line.includes(STAYS))).toEqual([off, `note: ${STAYS}`]);
+    expect(copies(h)).toEqual([]);
   });
 
   // Release 13a, part 2b, piece 22: a launch that ends before the loop runs again leaves the copy, the user's edit in it, the record
@@ -2477,17 +2548,13 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     });
   });
 
-  // A resume that is switched on would say that nothing is left, that it is not built yet, and what is wrong with the value.
-  it("resume: not switched on", async () => {
+  // As a user types it, with the variables every run here is given and no other.
+  it("resume: a resume needs nothing set", async () => {
     const h = await harness();
-    const { id, files } = await outOfRounds(h);
-    const before = files();
-    for (const env of [undefined, { TACHI_LOOP_RESUME_UNFINISHED: "1" }]) {
-      for (const raised of [[], ["--max-rounds", "2"], ["--max-rounds", "none"]]) {
-        expect(await answer(h.tachi(["loop", "resume", id, ...raised], { env }))).toEqual([1, "", `${LOOP_USAGE}\n`]);
-      }
-    }
-    expect([files(), h.sent.length]).toEqual([before, 1]);
+    const { id } = await outOfRounds(h, [1, 0]);
+    const r = h.tachi(["loop", "resume", id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [...goesOn(id, 2), checkLine(2, 2, "passed")]]);
+    expect([h.sent.length, checksRun(h), records(h)]).toEqual([2, 2, []]);
   });
 
   it("resume: timer, the models of now under a cost limit alone", async () => {
@@ -2689,7 +2756,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     expect([rowsOf(h, id), roundsLeft(h, id)]).toEqual([counted, []]);
     writeFileSync(path.join(settingsDir(h.home), SETTINGS), "{}");
     const none = h.resume([id]);
-    expect([await none.closed, none.stdout(), lines(none.stderr())[0]]).toEqual([1, "", expect.stringMatching(/^No lead model given\. /)]);
+    expect([await none.closed, none.stdout(), none.stderr()]).toEqual([1, "", `${noLeadNow(path.join("~", ".tachikoma", SETTINGS))}\n`]); // no help after it
     expect([rowsOf(h, id), roundsLeft(h, id), h.sent.length, underLock(h, id, () => "taken")]).toEqual([counted, [], 1, "taken"]);
   });
 

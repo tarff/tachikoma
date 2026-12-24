@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, styleText } from "node:util";
 import chalk from "chalk";
 import type { Instance } from "ink";
+import { OTHER_LEAD } from "./auth/access.js";
 import { accountCommand } from "./auth/chatgpt.js";
 import {
   approvalQuestion,
@@ -93,8 +94,8 @@ import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
-  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse,
-  LOOP_IN_PRINT, LOOP_USAGE, loopNotStarted, recordNotWritten,
+  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
+  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, noLeadNow, recordNotWritten, sandboxStays, savedModelGone,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -189,6 +190,7 @@ ${HELP_EVERY_USAGE}
   tachi sandbox build [claude-code]                  build the sandbox's image, or the image Claude Code tasks use in it, \
 after asking
   tachi review [<name> [--discard]]                  list the copies kept for review, open one, or discard one
+${HELP_LOOP_USAGE}
 
 Options:
   --lead <spec>     anthropic:<model> | chatgpt:<model> | openai:<model> | openrouter:<model>
@@ -391,13 +393,10 @@ if (verb === "review") {
 }
 
 // `tachi loop` lists this folder's loops that did not finish, then exits (release 13a, part 2b, piece 17). The lines come
-// escaped (loopCommand.ts). `tachi loop resume <name>` asks for a loop to be carried on, and the launch goes on below (piece
-// 18); until all of that is built it does so for the tests alone (the plan's choice 13), whose switch nothing this launch
-// starts is given.
+// escaped (loopCommand.ts). `tachi loop resume <name>` asks for a loop to be carried on, and the launch goes on below
+// (piece 18).
 let resumeAsked: { typed: string; limits: Partial<LoopLimits> } | undefined;
 if (verb === "loop") {
-  const switchedOn = process.env.TACHI_LOOP_RESUME_UNFINISHED === "tests";
-  delete process.env.TACHI_LOOP_RESUME_UNFINISHED;
   const asked = loopArgs(process.argv.slice(3));
   if (asked === "list") {
     try {
@@ -407,7 +406,6 @@ if (verb === "loop") {
       fail(prose(errorText(err)));
     }
   }
-  if (!switchedOn) fail(LOOP_USAGE);
   if ("refused" in asked) fail(visible(asked.refused));
   resumeAsked = asked;
 }
@@ -581,6 +579,7 @@ if (safety) loaded.settings = roundSettings(loaded.settings, safety);
 const projectServers = readProjectFile(process.cwd(), process.env, loaded.warnings);
 for (const warning of loaded.warnings) console.error(visible(warning));
 const leadSpec = leadOf(parsed, process.env, loaded.settings);
+if (!leadSpec && carried) fail(noLeadNow(shownFile())); // a timer loop's, as an until-done one always has its saved lead
 if (!leadSpec) fail(`No lead model given. Pass --lead, set TACHI_LEAD, or put "lead": "<provider:model>" in ${shownFile()}.\n\n${HELP}`);
 if (parsed.print !== undefined && !parsed.print.trim()) fail("-p needs a prompt"); // a blank one would still be a paid request
 if (parsed.raw && (parsed.print === undefined || parsed.json)) fail("--raw works only with -p, and not with --json, which is already exact");
@@ -795,20 +794,24 @@ const makeProvider = (spec: string): Provider => createProvider(spec, { effort, 
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
-// caller escapes the whole message with visible(), as the spec may come from the file (choice 30). A loop carried on has its
-// specs from its record, so neither the file nor a flag is named.
-const named = (entry: string, file: boolean, flag = "") => (carried ? "" : file ? `${SETTINGS}: "${entry}": ` : flag);
+// caller escapes the whole message with visible(), as the spec may come from the file (choice 30).
+const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}: "${entry}": ` : flag);
+// Ends the launch as this model cannot be made; `where` is what named gives. A loop carried on that comes here, an until-done
+// one, has all its models from its record, so its line names the loop and the saved model, and neither the file nor a flag
+// (release 13a, part 2b, piece 39).
+const notMade = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, where: string, error: string): never =>
+  fail(visible(carried ? savedModelGone(carried.start.id, entry, spec, error.replace(OTHER_LEAD, "")) : `${where}${error}`));
 // A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
 // bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
-const notAWorker = (entry: string, spec: string, file: boolean) => {
-  if (isClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
+const notAWorker = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, file: boolean) => {
+  if (isClaudeCode(spec)) notMade(entry, spec, named(entry, file, `--${entry} `), workerAsModel("", spec));
 };
 const launchLead = (): Provider => {
   notAWorker("lead", leadSpec, fromFile(parsed.lead, process.env.TACHI_LEAD));
   try {
     return makeProvider(leadSpec);
   } catch (err) {
-    fail(visible(`${named("lead", fromFile(parsed.lead, process.env.TACHI_LEAD))}${errorText(err)}`));
+    return notMade("lead", leadSpec, named("lead", fromFile(parsed.lead, process.env.TACHI_LEAD)), errorText(err));
   }
 };
 // A resumed session's lead is the one it last used, unless --lead is given; one that is no longer set up gives way to
@@ -833,7 +836,7 @@ try {
   if (options.fallback) notAWorker("fallback", options.fallback, fromFile(parsed.fallback));
   if (options.fallback) fallback = makeProvider(options.fallback);
 } catch (err) {
-  fail(visible(`${named("fallback", fromFile(parsed.fallback), "--fallback: ")}${errorText(err)}`)); // otherwise it reads like a bad lead
+  notMade("fallback", options.fallback!, named("fallback", fromFile(parsed.fallback), "--fallback: "), errorText(err)); // otherwise it reads like a bad lead
 }
 // Without --worker, a subagent uses the model leading when it starts.
 let worker: Provider | undefined;
@@ -841,7 +844,7 @@ try {
   if (options.worker) notAWorker("worker", options.worker, fromFile(parsed.worker, process.env.TACHI_WORKER));
   if (options.worker) worker = makeProvider(options.worker);
 } catch (err) {
-  fail(visible(`${named("worker", fromFile(parsed.worker, process.env.TACHI_WORKER), "--worker: ")}${errorText(err)}`));
+  notMade("worker", options.worker!, named("worker", fromFile(parsed.worker, process.env.TACHI_WORKER), "--worker: "), errorText(err));
 }
 // The judge for auto mode is made now, so a bad one stops the launch as a bad --worker does (release 7 plan, Task 7), and
 // the gate gets it (Task 10). Unset (an empty --judge turns the file's off), the lead leading at each action judges
@@ -851,7 +854,7 @@ try {
   if (options.judge) notAWorker("judge", options.judge, fromFile(parsed.judge));
   if (options.judge) judgeProvider = makeProvider(options.judge);
 } catch (err) {
-  fail(visible(`${named("judge", fromFile(parsed.judge), "--judge: ")}${errorText(err)}`));
+  notMade("judge", options.judge!, named("judge", fromFile(parsed.judge), "--judge: "), errorText(err));
 }
 // A dollar limit that cannot hold ends the launch (release 12a plan, step 13; W20): a cost limit with neither a time nor
 // a request limit, and a model taking part that has no price: the lead in use (a resumed session's saved lead
@@ -933,6 +936,9 @@ const notClear = owns === undefined ? undefined : repairRefusal(owns, { loop: { 
 if (notClear) fail(notClear.map((line) => visible(line)).join("\n"));
 const recovered = repaired.lines;
 if (!interactive) for (const line of recovered) console.error(gray(line));
+// What a loop carried on says after a line of the sandbox's set-up that advises --sandbox or --network; the launch then ends,
+// and nothing removes the loop's copy (above). Nothing in every other launch (release 13a, part 2b, piece 39).
+const stays = carried && { stays: sandboxStays(sandbox === "copy") };
 if (sandbox !== "off") {
   const stop = new AbortController();
   // `on`, not `once`: a second Ctrl-C during a long step, the copy among them, must not get Node's default exit, which
@@ -945,6 +951,7 @@ if (sandbox !== "off") {
     err: (line: string) => console.error(line),
     note: (line: string) => console.error(styleText("gray", line, { stream: process.stderr })),
     signal: stop.signal,
+    ...stays,
   };
   const its = carried ? { loop: sessionId, loops: loopsDir(root, data) } : { session: sessionId };
   const got = await sandboxReady(root, io, sandbox === "copy" ? its : undefined);
@@ -1171,6 +1178,7 @@ if (ready) {
   const started = await sandboxStart(root, ready, startOpts, {
     err: (line) => console.error(line),
     note: (line) => console.error(gray(line)),
+    ...stays,
   });
   process.off("SIGINT", quit);
   if ("exit" in started) process.exit(started.exit);
@@ -1724,7 +1732,8 @@ if (parsed.print !== undefined) {
   memory.start();
   startSearch(); // and search, which never asks here (release 11 plan, step 16)
   for (const line of searchAtLaunch.say) console.error(gray(line));
-  for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
+  // A loop carried on goes on here, and at its end its copy may go, so nothing is said of the copy.
+  for (const line of mcpLines(servers, { print: true, ...(carried && { stays: sandboxStays(false) }) })) bus.emit("mcp-note", line);
   // The skills skipped or warned of at load, grey, as the window says them at its launch (release 10 plan, step 18).
   for (const line of registry.lines) console.error(gray(line));
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.

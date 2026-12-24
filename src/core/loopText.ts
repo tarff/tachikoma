@@ -96,11 +96,12 @@ export const STILL_FAILS = "The check still fails, so the loop stopped.";
 export const checkNotCompleted = (error: string) => `The check could not be completed: ${error}`;
 export const checkMayRun = (error: string) => `The check may still be running: ${error}`;
 
-// W20, with the limit that ran out when one ended the loop; the flag's value is printed as written, as in W29.
+// W20, with the limit that ran out when one ended the loop; the flag's value is printed as written, as in W29. The command
+// ends the line, here and in W35, so that it can be copied to the end of the line.
 export function notFinished(name: string, ranOut?: LoopLimit): string {
   const value = { rounds: "<n>", time: "<time>", requests: "<n>", cost: "<dollars>" };
-  const raise = ranOut ? ` (raise the limit that ran out, such as ${LIMIT_FLAGS[ranOut]} ${value[ranOut]})` : "";
-  return `This loop did not finish. Carry it on with: tachi loop resume ${name}${raise}`;
+  const how = ranOut ? `To carry it on, raise the limit that ran out by adding ${LIMIT_FLAGS[ranOut]} ${value[ranOut]}` : "Carry it on with";
+  return `This loop did not finish. ${how}: tachi loop resume ${name}`;
 }
 
 export const recordNotWritten = (error: string) =>
@@ -194,7 +195,7 @@ export const onHold = (name: string) =>
 // W35: the figures and the example come already written, as the flag's own value is written.
 export const nothingLeft = (name: string, limit: LoopLimit, used: string, max: string, example: string) =>
   `Loop ${name} has no ${limit === "cost" ? "money" : limit} left (${used} of ${max}); raise the limit to carry it on, ` +
-  `such as tachi loop resume ${name} ${LIMIT_FLAGS[limit]} ${example}.`;
+  `such as: tachi loop resume ${name} ${LIMIT_FLAGS[limit]} ${example}`;
 
 // Those figures for one limit, from amounts as its flag's parser gives them (counts, milliseconds, units of a dollar).
 // The example is the used figure as shown plus the limit again, rounded up to the unit that figure is shown in
@@ -216,8 +217,21 @@ export const carryingOn = (name: string, n: number, max?: number) => `Carrying o
 export const sessionGone = (name: string) => `Loop ${name} cannot be carried on: its saved session is gone.`;
 export const sessionOpen = (name: string) =>
   `Loop ${name} cannot be carried on now: its saved session is open in another Tachikoma process.`;
+// A saved model that can no longer be used (approved 2026-12-25, answers.md item 299). The reason is an error's text, without
+// its own full stop, as the line ends with one. Not for a timer loop's model that is read afresh.
+export const savedModelGone = (name: string, which: "lead" | "fallback" | "worker" | "judge", model: string, reason: string) =>
+  `Loop ${name} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason.replace(/\.$/, "")}).`;
 export const containerStays = (name: string, docker: string) =>
   `Loop ${name} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
+// A timer loop whose lead was not typed, with none set now; `file`: the settings file's place (approved 2026-12-25,
+// answers.md item 299).
+export const noLeadNow = (file: string) =>
+  `This loop was started without --lead, and no lead model is set now. Set TACHI_LEAD, or put "lead": "<provider:model>" in ${file}.`;
+// After a line that advises --sandbox or --network, which tachi loop resume does not take. `copyKept`: the launch ends there
+// and the loop has a copy (approved 2026-12-25, answers.md items 299 and 305).
+export const sandboxStays = (copyKept: boolean) =>
+  "A loop goes on with the sandbox and network it was started with, so --sandbox and --network cannot be changed here." +
+  (copyKept ? " Its copy is kept." : "");
 export const sharedName = (name: string, ids: string[]) =>
   `${ids.length} unfinished loops are named ${name}; give one's id instead: ${ids.join(", ")}.`;
 export const mergeOutstanding = (name: string) =>

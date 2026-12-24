@@ -63,12 +63,13 @@ const words = (got: Answer) =>
 class Late extends Error {}
 
 // The network, the proxy's folder, the proxy, its join to Docker's ordinary network, its first line and its address,
-// in that order (decision 10), or the launch's line and what could not be removed (W15).
+// in that order (decision 10), or the launch's line and what could not be removed (W15). `advises`: the line is holdLine's,
+// which advises --network (image.ts, sayLine).
 export async function startSitesNet(
   o: SitesOptions,
   run: DockerRun = docker,
   limitMs = SETUP_LIMIT_MS,
-): Promise<{ net: SitesNet } | { line: string; left: string[] }> {
+): Promise<{ net: SitesNet } | { line: string; left: string[]; advises?: true }> {
   // Decision 6: one signal, made just before the set-up's first Docker command, given to each of its commands.
   const signal = AbortSignal.timeout(limitMs);
   const made: Made = {};
@@ -100,7 +101,7 @@ export async function startSitesNet(
     if (failed(created)) {
       delete made.network;
       atExit.networks.delete(network);
-      return await fail(holdLine(`Docker could not make the network (${words(created)})`));
+      return { ...(await fail(holdLine(`Docker could not make the network (${words(created)})`))), advises: true };
     }
     const check = `${randomBytes(8).toString("hex")}.invalid`; // never resolves (RFC 6761; decision 9)
     made.folder = proxyFolder(o.sites, check);

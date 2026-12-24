@@ -111,9 +111,8 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
     const closed = new Promise<number | null>((resolve, reject) => child.on("error", reject).on("close", resolve));
     return { child, stdout: () => stdout, stderr: () => stderr, closed };
   };
-  // `tachi loop resume` with these words after it, switched on for this child alone (part 2b, choice 13), until piece 27 is built.
-  const resume = (args: string[], o: How = {}): Run =>
-    tachi(["loop", "resume", ...args], { ...o, env: { ...o.env, TACHI_LOOP_RESUME_UNFINISHED: "tests" } });
+  // `tachi loop resume` with these words after it.
+  const resume = (args: string[], o: How = {}): Run => tachi(["loop", "resume", ...args], o);
   // The same with a channel, as the round whose record is in this folder.
   const round = (folder: string, args: string[], o: How = {}): RoundRun => {
     const run = tachi(args, { ...o, env: { ...o.env, TACHI_LOOP_ROUND: folder }, channel: true });

@@ -60,7 +60,7 @@ import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
   SETUP_LIMIT_MS, type SitesNet, sweepBoxes, unlimitedLine,
 } from "./sandbox/executor.js";
-import { heldLine, type ImageIo, prepareImage } from "./sandbox/image.js";
+import { heldLine, type ImageIo, prepareImage, sayLine } from "./sandbox/image.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } from "./sandbox/mounts.js";
 import type { Site } from "./sandbox/sites.js";
@@ -1017,12 +1017,12 @@ export async function sandboxReady(
   io: SandboxIo,
   copy?: { session: string } | { loop: string; loops: string },
 ): Promise<Ready | { exit: number }> {
-  const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
+  const refuse = (line: string, advises = false) => (sayLine(io, visible(line), advises), { exit: 1 }); // live link's advise --sandbox copy
   const held = heldLine(root);
   if (held) return refuse(held);
   // The letter-case check right after, before Docker is asked anything, so Windows and macOS users are not asked to build
   // the image only to be refused (choice 108). The mounts below then take it as passed.
-  if (!copy && (io.ignoresCase ?? ignoresCase)(root)) return refuse(CASE_REFUSED);
+  if (!copy && (io.ignoresCase ?? ignoresCase)(root)) return refuse(CASE_REFUSED, true);
   const image = await prepareImage(root, io);
   if ("exit" in image) return image;
   let git: GitSettings | undefined;
@@ -1070,9 +1070,9 @@ export async function sandboxReady(
     return readyWith(copied);
   }
   // Without them the mounts cannot be worked out, so live link is refused, as for Task 5's problems.
-  if (failed) return refuse(`Live link is refused: git's settings could not be read (${errorText(failed)}). Launch with --sandbox copy instead.`);
+  if (failed) return refuse(`Live link is refused: git's settings could not be read (${errorText(failed)}). Launch with --sandbox copy instead.`, true);
   const live = liveMounts(root, git, { ignoresCase: () => false, submodules });
-  if ("refused" in live) return refuse(live.refused);
+  if ("refused" in live) return refuse(live.refused, true);
   return { tag: image.tag, git, ...live, gitOutside: gitFolderOutside(root) };
 }
 
@@ -1199,11 +1199,11 @@ export async function sandboxStart(
     // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
     data?: string;
   },
-  io: Pick<SandboxIo, "err" | "run" | "note">,
+  io: Pick<SandboxIo, "err" | "run" | "note" | "stays">,
 ): Promise<Started | { exit: number }> {
   const run = io.run ?? docker;
   const { copy } = ready;
-  const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
+  const refuse = (line: string, advises = false) => (sayLine(io, visible(line), advises), { exit: 1 });
   // Docker's words when a command does not succeed, undefined when it does.
   const failing = async (args: string[]) => {
     const got = await run(args).catch((err: Error) => err);
@@ -1217,17 +1217,17 @@ export async function sandboxStart(
   // A sites launch's network and proxy (8c-2b plan, Step 6 and decision 10): made before the box; a failure after them
   // removes the box, the proxy, the network and the folder (decision 10a), then says what was left (W15).
   let net: SitesNet | undefined;
-  const dropSites = async (line: string, made: SitesNet, boxId?: string) => {
+  const dropSites = async (line: string, made: SitesNet, boxId?: string, advises = false) => {
     const { proxy, network, folder } = made;
     const left = await removeSitesNet({ box: boxId, proxy, network, folder }, run, waits.setup);
-    io.err(visible(line));
+    sayLine(io, visible(line), advises);
     if (left.length) io.err(visible(leftLine(left)));
     return { exit: 1 };
   };
   try {
     room = await dockerRoom(run);
     const got = boxLimits(opts.limits, room);
-    if ("problem" in got) return refuse(got.problem);
+    if ("problem" in got) return refuse(got.problem, got.advises);
     const { mounts, env } = ready;
     const { session } = opts;
     const labels = opts.labels ? { labels: opts.labels } : {};
@@ -1242,7 +1242,7 @@ export async function sandboxStart(
         waits.setup,
       );
       if ("line" in made) {
-        io.err(visible(made.line));
+        sayLine(io, visible(made.line), made.advises);
         if (made.left.length) io.err(visible(leftLine(made.left)));
         return { exit: 1 };
       }
@@ -1302,7 +1302,7 @@ export async function sandboxStart(
     const ending = await checkSites(net, box.id, run, waits.check).catch(
       (e: unknown) => `the check could not run (${errorText(e)})`,
     );
-    if (ending) return dropSites(holdLine(ending), net, box.id);
+    if (ending) return dropSites(holdLine(ending), net, box.id, true);
   }
   // A kept copy has its repository already.
   if (copy && !("kept" in copy)) {
@@ -1485,8 +1485,8 @@ export async function askServers(
 // The launch's MCP lines, said once the bus has its listeners (release 8c plan, Task 9; "Lines this plan adds"): with the
 // box's network off, once, that the host and remote servers are off (8c-2a plan, Task 6, choice 3); then in -p, each
 // project server without a yes in the window, one answered no included, which is skipped (design, "A project's
-// servers"; Task 9's spec review).
-export function mcpLines(servers: Servers, opts: { print: boolean }): string[] {
+// servers"; Task 9's spec review). `stays`: a loop carried on's line, after the one that advises --network.
+export function mcpLines(servers: Servers, opts: { print: boolean; stays?: string }): string[] {
   const list = servers.list();
   const line =
     'MCP servers marked "host" and remote servers are off: the sandbox\'s network is off, and outside the box ' +
@@ -1495,7 +1495,7 @@ export function mcpLines(servers: Servers, opts: { print: boolean }): string[] {
   // Step 9). The network off's line is its off state with no reason.
   const sites = 'MCP servers marked "host" are off: the sandbox\'s network is limited to its allowed sites.';
   const off = list.some((s) => s.state.is === "off" && s.state.reason === undefined)
-    ? [line]
+    ? [line, ...(opts.stays === undefined ? [] : [opts.stays])]
     : list.some((s) => s.state.is === "off" && s.state.reason === HOST_OFF)
       ? [sites]
       : [];
