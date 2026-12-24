@@ -87,10 +87,10 @@ import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
-import { listLoops } from "./core/loopCommand.js";
+import { countRounds, listLoops, loopArgs, type TakenOver, takeOver } from "./core/loopCommand.js";
 import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
-import { addRow, type StartRow } from "./core/loopRecord.js";
+import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
   HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT,
   LOOP_USAGE, loopNotStarted, recordNotWritten,
@@ -390,15 +390,25 @@ if (verb === "review") {
 }
 
 // `tachi loop` lists this folder's loops that did not finish, then exits (release 13a, part 2b, piece 17). The lines come
-// escaped (loopCommand.ts).
+// escaped (loopCommand.ts). `tachi loop resume <name>` asks for a loop to be carried on, and the launch goes on below (piece
+// 18); until all of that is built it does so for the tests alone (the plan's choice 13), whose switch nothing this launch
+// starts is given.
+let resumeAsked: { typed: string; limits: Partial<LoopLimits> } | undefined;
 if (verb === "loop") {
-  if (process.argv.length > 3) fail(LOOP_USAGE);
-  try {
-    for (const line of listLoops(loopsDir(process.cwd()))) console.log(line);
-    process.exit(0);
-  } catch (err) {
-    fail(prose(errorText(err)));
+  const switchedOn = process.env.TACHI_LOOP_RESUME_UNFINISHED === "tests";
+  delete process.env.TACHI_LOOP_RESUME_UNFINISHED;
+  const asked = loopArgs(process.argv.slice(3));
+  if (asked === "list") {
+    try {
+      for (const line of listLoops(loopsDir(process.cwd()))) console.log(line);
+      process.exit(0);
+    } catch (err) {
+      fail(prose(errorText(err)));
+    }
   }
+  if (!switchedOn) fail(LOOP_USAGE);
+  if ("refused" in asked) fail(visible(asked.refused));
+  resumeAsked = asked;
 }
 
 let parsed;
@@ -437,7 +447,7 @@ try {
       "fork-session": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
-    args: resumeArgs(process.argv.slice(2)), // -r alone (release 8a plan, choice 11)
+    args: resumeAsked ? [] : resumeArgs(process.argv.slice(2)), // -r alone (release 8a plan, choice 11)
   }).values;
 } catch (err) {
   fail(`${errorText(err)}\n\n${HELP}`);
@@ -514,6 +524,35 @@ const round = roundIn ? await startRound(roundIn) : undefined;
 // OSC 52 cannot act on the terminal (release 6 plan, choice 30).
 const loaded = loadSettings();
 if ("problem" in loaded) fail(visible(loaded.problem));
+// The loop `tachi loop resume` carries on (release 13a, part 2b, piece 18), taken over: what takeOver gives, with the models
+// a timer loop's next round will use, the launch's stop and its lines. `time`: the time the loop has used, which whoever runs
+// it sets before "running again" is written. A refusal ends the launch, as the loop's lock is held until the process ends.
+// Undefined in every other launch.
+const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
+  const loops = loopsDir(process.cwd());
+  const now = { time: () => 0, models: [] as (string | undefined)[] };
+  const lines = loopLines((line) => console.error(line));
+  let taken: TakenOver | undefined;
+  const stop = loopStop({ stopped: () => taken?.owner.ended("stopped"), quit });
+  // Set up before the count, which listens for Ctrl-C itself: during its wait a Ctrl-C ends that wait, at any other moment the
+  // launch.
+  const stopped = userStops(stop, (how) => taken?.owner.ended(how));
+  // In that wait, which can be long, the other signals end the launch here: their own handlers are set up later.
+  for (const sig of exitSignals(process.platform)) process.on(sig, () => taken || process.exit(128 + constants.signals[sig]));
+  const got = await takeOver(loops, asked, {
+    owner: { time: () => now.time(), stop: stop.stop, say: lines.say },
+    count: (loop, limit) => countRounds(loops, loop, limit, launched),
+    models: (start) => (now.models = roundModels(start, process.env, loaded.settings)),
+  });
+  if ("refused" in got) {
+    for (const line of got.refused) console.error(line);
+    process.exit(got.code);
+  }
+  taken = got;
+  return Object.assign(now, taken, { lines, stop, stopped });
+};
+const carried = resumeAsked && (await takeLoop(resumeAsked));
+if (carried) fail(LOOP_USAGE); // pieces 20a and 25 go on from here
 if (round) loaded.settings = roundSettings(loaded.settings, round.handed.options);
 // A project's MCP servers are read with the settings (release 8c plan, Task 9), at the launch only (Task 2), their
 // warnings said with the settings', and shown with them in full screen (App.tsx).

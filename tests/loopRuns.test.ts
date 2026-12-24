@@ -1,6 +1,7 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
+import { randomUUID } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -18,7 +19,7 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
   LOOP_USAGE, loopFinished, loopNotStarted, NEEDS_COMMAND,
-  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
+  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
@@ -1002,8 +1003,7 @@ const SAFE: SafetyOptions = {
 const ONE_MINUTE = 60_000;
 const LOOP_GONE = new LedgerBlocked("loopGone", "").message;
 interface Given extends Partial<Pick<HandedRow, "range" | "note" | "before">> { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
-function madeRound(h: Harness, given: Given, at = loops(h)) {
-  const id = "loop";
+function madeRound(h: Harness, given: Given, at = loops(h), id = "loop") {
   const options = { ...SAFE, ...given.options };
   const limits = { time: null, requests: null, cost: null, ...given.limits };
   createRecord(at, id, {
@@ -1673,5 +1673,93 @@ describe("tachi loop", { timeout: 60_000 }, () => {
     const h = await harness();
     expect(await loopCommand(h, ...args)).toEqual([1, "", `${LOOP_USAGE}\n`]);
     expect(inFolder(h.data)).toEqual([]);
+  });
+});
+
+// `tachi loop resume <name>`, up to where a loop has been taken over (release 13a, part 2b, piece 18). What comes after is not
+// built yet: a loop that may go on ends there with the usage line, which pieces 20a and 25 change.
+describe("tachi loop resume", { timeout: 60_000 }, () => {
+  const NOT_BUILT = [1, "", `${LOOP_USAGE}\n`];
+  const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
+  // An until-done loop with its one round used up, and all it left: its record and its conversation.
+  const outOfRounds = async (h: Harness) => {
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1), "--max-rounds", "1"]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    const files = [recordFile(recordFolder(loops(h), id)), path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`)];
+    return { id, files: () => files.map((file) => readFileSync(file, "utf8")) };
+  };
+
+  it("resume: no such loop", async () => {
+    const h = await harness();
+    const seen = path.join(h.top, "seen"); // the switch, as the program leaves it for what it starts
+    const module = imported(`import { writeFileSync } from "node:fs";
+      process.on("exit", () => writeFileSync(${JSON.stringify(seen)}, String(process.env.TACHI_LOOP_RESUME_UNFINISHED)));`);
+    expect(await answer(h.resume(["nightly"], { imports: [module] }))).toEqual([1, "", `${noSuchLoop("nightly")}\n`]);
+    expect([readFileSync(seen, "utf8"), inFolder(h.data), h.sent]).toEqual(["undefined", [], []]);
+  });
+
+  it("resume: a value its flag does not take", async () => {
+    const h = await harness();
+    const [code, stdout, stderr] = await answer(h.resume(["nightly", "--max-rounds", "3\u202e"]));
+    expect([code, stdout, stderr]).toEqual([1, "", expect.stringMatching(/^--max-rounds .*3\\u202e.*\n$/)]);
+  });
+
+  it("resume: nothing left", async () => {
+    const h = await harness();
+    const { id, files } = await outOfRounds(h);
+    const before = files();
+    expect(await answer(h.resume([id]))).toEqual([1, "", `${nothingLeft(id, "rounds", "1", "1", "2")}\n`]);
+    expect(files()).toEqual(before);
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual(NOT_BUILT);
+    expect([files(), h.sent.length, checksRun(h), underLock(h, id, () => "taken")]).toEqual([before, 1, 1, "taken"]);
+  });
+
+  // A resume that is switched on would say that nothing is left, that it is not built yet, and what is wrong with the value.
+  it("resume: not switched on", async () => {
+    const h = await harness();
+    const { id, files } = await outOfRounds(h);
+    const before = files();
+    for (const env of [undefined, { TACHI_LOOP_RESUME_UNFINISHED: "1" }]) {
+      for (const raised of [[], ["--max-rounds", "2"], ["--max-rounds", "none"]]) {
+        expect(await answer(h.tachi(["loop", "resume", id, ...raised], { env }))).toEqual([1, "", `${LOOP_USAGE}\n`]);
+      }
+    }
+    expect([files(), h.sent.length]).toEqual([before, 1]);
+  });
+
+  it("resume: timer, the models of now under a cost limit alone", async () => {
+    const h = await harness(() => ({ text: "done", cost: 0.01 }));
+    const r = h.tachi(["--lead", "openrouter:lead", "--no-memory", "--sandbox", "off", "--every", "1h", "--max-cost", "1", "-p", "look"]);
+    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, undefined, "finished")], 1]));
+    h.ctrlC();
+    expect(await r.closed).toBe(CTRL_C);
+    rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
+    const { id } = left(h);
+    const before = rowsOf(h, id);
+    expect(await answer(h.resume([id], { env: { TACHI_WORKER: "ollama:x" } }))).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`]);
+    settings(h, { worker: "ollama:x" });
+    expect(await answer(h.resume([id]))).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`]);
+    expect(await answer(h.resume([id, "--max-requests", "9"]))).toEqual(NOT_BUILT);
+    expect([rowsOf(h, id), h.sent.length]).toEqual([before, 1]);
+  });
+
+  // The round's lock is held here, as by a round still stopping. SIGTERM stands for the signals that end a launch.
+  it.each([["SIGINT", CTRL_C], ["SIGTERM", 128 + constants.signals.SIGTERM]] as const)("resume: timer, %s in the wait for a round", async (sig, code) => {
+    const h = await harness();
+    const { id, round } = madeRound(h, {}, loops(h), randomUUID());
+    const before = rowsOf(h, id);
+    const lock = take(roundLockFolder(loops(h), id, round)) as OsLock;
+    onTestFinished(() => lock.release()); // also when it fails, or the test's folder could not be removed
+    const { module, send } = signal(h, sig);
+    const r = h.resume([id], { imports: [module] });
+    await h.until(() => expect(readHolder(lockFolder(loops(h), id))).toEqual({ pid: r.child.pid, what: "a running loop" }));
+    send();
+    expect(await answer(r)).toEqual([code, "", ""]);
+    lock.release();
+    expect([rowsOf(h, id), underLock(h, id, () => "taken")]).toEqual([before, "taken"]);
+    expect(await answer(h.resume([id]))).toEqual(NOT_BUILT);
+    const rows = rowsOf(h, id);
+    expect([rows.slice(0, -1), rows.at(-1)]).toEqual([before, expect.objectContaining({ row: "totals", id: round, how: "notStarted" })]);
   });
 });

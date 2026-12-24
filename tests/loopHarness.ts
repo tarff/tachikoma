@@ -111,6 +111,9 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
     const closed = new Promise<number | null>((resolve, reject) => child.on("error", reject).on("close", resolve));
     return { child, stdout: () => stdout, stderr: () => stderr, closed };
   };
+  // `tachi loop resume` with these words after it, switched on for this child alone (part 2b, choice 13), until piece 27 is built.
+  const resume = (args: string[], o: How = {}): Run =>
+    tachi(["loop", "resume", ...args], { ...o, env: { ...o.env, TACHI_LOOP_RESUME_UNFINISHED: "tests" } });
   // The same with a channel, as the round whose record is in this folder.
   const round = (folder: string, args: string[], o: How = {}): RoundRun => {
     const run = tachi(args, { ...o, env: { ...o.env, TACHI_LOOP_ROUND: folder }, channel: true });
@@ -146,7 +149,7 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
   });
 
   return {
-    top, proj, home, data, sent, pids, env, tachi, round,
+    top, proj, home, data, sent, pids, env, tachi, resume, round,
     // A file that drives the stand-in Docker (tests/standin/docker.mjs, "Driven by files"): a switch, a scripted check's
     // answers, or what lets a held call go. Renamed into place, as a call may look between a file's making and its text.
     box: (name: string, text = "") => {
