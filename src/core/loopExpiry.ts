@@ -47,7 +47,7 @@ export function copyStep(
     const its = copyOfLoop(data, loops, id);
     if (its === "notThisLoops") return;
     if (its !== "none") {
-      const { loop } = await recoverWriters({ data, run, owns: id });
+      const { loop } = await recoverWriters({ data, run, owns: id, cleanUp: true });
       if (loop?.kind !== "clear") return;
       if ((await retireCopy(data, loops, id, run, removals.copy)) === "failed") return;
     }

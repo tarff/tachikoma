@@ -207,6 +207,12 @@ if (mode === "line") {
 export const RETRY_PAUSE_MS = 50;
 export const RETRY_LIMIT_MS = 2_000;
 
+// The number of a process that is gone, as one that crashed leaves it in a lock, a record or a box's label. Not that of a
+// process which ran and ended in the test: Windows gives such a number to a new process, at times within seconds, and
+// Tachikoma then rightly takes its owner for running (release 13a, pieces 2b-38 and 2b-41: tests failed so now and then).
+// This one is far above any a system gives out (Linux's highest is 4,194,304).
+export const NO_PID = 2_147_000_000;
+
 // Removes a folder the test made, through the tests' remover (tests/removeTree.mjs, which says what it does and does not
 // hold): a link or junction is removed itself, never followed. It is for tidying up only: it does not throw, and for
 // anything it could not remove it writes one warning line on stderr. A test that deletes something as part of what it

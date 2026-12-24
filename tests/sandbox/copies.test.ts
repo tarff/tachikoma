@@ -15,11 +15,11 @@ import { commandEnv, system32 } from "../../src/exec/env.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { applyChange, toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, retireCopy, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
-import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keep, recoverWriters, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { copyLock, type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
-import { removeTree, shortName, tempDir } from "../helpers.js";
+import { NO_PID, removeTree, shortName, tempDir } from "../helpers.js";
 
 // Told of each path statSync is asked about, each renameSync puts in place, each folder readdirSync lists and each file
 // readFileSync reads, before the real call; the tests of a loop's copy use them. A throw comes out as the call's own.
@@ -106,14 +106,6 @@ function io(data: string, opts: { answer?: boolean; run?: DockerRun; terminal?: 
   return { io: given, out, err, asked, opened };
 }
 
-// A pid no process has: a child that has exited.
-async function deadPid(): Promise<number> {
-  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-  const pid = child.pid!;
-  await new Promise((resolve) => child.on("exit", resolve));
-  return pid;
-}
-
 // A stand-in for a running session's process: a sleeping node the test kills by its own pid at the end.
 function liveSession(): number {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
@@ -173,7 +165,7 @@ describe("tachi review's list", () => {
 
   it("lists a crash's copy, whose session process is gone, and counts one change as one", async () => {
     const w = world();
-    const c = w.copy("s-crash", { "a.txt": "made-up a\n" }, { pid: await deadPid(), changed: { "a.txt": "edited\n" } });
+    const c = w.copy("s-crash", { "a.txt": "made-up a\n" }, { pid: NO_PID, changed: { "a.txt": "edited\n" } });
     const r = io(w.data);
     expect(await reviewCommand([], r.io)).toBe(0);
     expect(r.out[1]).toBe(`  s-crash  ${c.root}  ${when(c.manifest.at)}  1 change`);
@@ -204,7 +196,7 @@ describe("tachi review's list", () => {
   it("does not read the changes of a copy whose box runs, saying it is in use, nor of one whose box cannot be removed", async () => {
     const w = world();
     const busy = w.copy("s-busy", { "a.txt": "made-up a\n" }, { at: "2026-11-04T01:02:00.000Z", pid: liveSession() });
-    const stuck = w.copy("s-stuck", { "a.txt": "made-up a\n" }, { at: "2026-11-04T02:02:00.000Z", pid: await deadPid() });
+    const stuck = w.copy("s-stuck", { "a.txt": "made-up a\n" }, { at: "2026-11-04T02:02:00.000Z", pid: NO_PID });
     const free = w.copy("s-free", { "a.txt": "made-up a\n" }, { at: "2026-11-05T01:02:00.000Z", changed: { "a.txt": "edited\n" } });
     for (const c of [busy, stuck]) await removeTree(path.join(c.folder, "work"));
     const run: DockerRun = async (args) =>
@@ -444,7 +436,7 @@ describe("tachi review <name> --discard", () => {
 
   it("says, when the box cannot be removed, that the copy was not discarded, and that it is kept", async () => {
     const w = world();
-    const c = w.copy("s1", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    const c = w.copy("s1", { "a.txt": "made-up a\n" }, { pid: NO_PID });
     const r = io(w.data, { answer: true, run: dockerWith({ b0x: true }, true).run });
     expect(await reviewCommand(["s1", "--discard"], r.io)).toBe(1);
     expect(r.err).toEqual(["The box could not be removed, so the copy was not discarded.", "The copy is kept; tachi review s1 opens it again."]);
@@ -605,7 +597,7 @@ describe("the box check before a review", () => {
 
   it("removes a crash's box, running or not, then opens the copy", async () => {
     const w = world();
-    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: NO_PID });
     const docker = dockerWith({ b0x: true, old: false });
     const r = io(w.data, { terminal: true, run: docker.run });
     expect(await reviewCommand(["s1"], r.io)).toBe(0);
@@ -624,7 +616,7 @@ describe("the box check before a review", () => {
 
   it("does not open while Docker still lists the box after removing it", async () => {
     const w = world();
-    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: NO_PID });
     const r = io(w.data, { terminal: true, run: dockerWith({ b0x: true }, true).run });
     expect(await reviewCommand(["s1"], r.io)).toBe(1);
     expect(r.err).toEqual(["The box could not be removed, so the copy was not reviewed."]);
@@ -636,7 +628,7 @@ describe("the box check before a review", () => {
   // failed first listing keeps release 7's rule (the next test).
   it("does not open when the listing after removing the box fails", async () => {
     const w = world();
-    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    w.copy("s1", { "a.txt": "made-up a\n" }, { pid: NO_PID });
     const failures: (() => Promise<Awaited<ReturnType<DockerRun>>>)[] = [
       async () => ({ code: 1, out: "", err: "made-up: listing failed\n" }),
       async () => Promise.reject(new Error("made-up: docker could not be run")),
@@ -692,7 +684,7 @@ describe("the box check before a review", () => {
     expect(await boxCheck(live.manifest, docker.run, "t3")).toBe("busy");
     expect(await boxCheck(live.manifest, docker.run, "t4")).toBe("free");
     expect(docker.calls.filter((c) => c[0] === "rm").at(-1)).toEqual(["rm", "-f", "w4"]);
-    const dead = w.copy("s2", { "a.txt": "made-up a\n" }, { pid: await deadPid() });
+    const dead = w.copy("s2", { "a.txt": "made-up a\n" }, { pid: NO_PID });
     expect(await boxCheck(dead.manifest, dockerWith({ w3: true }, true, { w3: "t3" }).run, "t3")).toBe("stuck");
   });
 });
@@ -1098,7 +1090,7 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
       const got = await writerCopy(path.join(loop.folder, "work"), made, w.data, { free: async () => Number.MAX_SAFE_INTEGER });
       if ("refused" in got) throw new Error(got.refused);
       writeFileSync(path.join(got.work, "a.txt"), "t1's a\n");
-      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: await deadPid() }));
+      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: NO_PID }));
       arrange(loop);
       const l = linked(w, loop);
       l.away();
@@ -1904,7 +1896,7 @@ describe("whether a copy is this loop's", () => {
       expect(everything()).toEqual(before);
     });
 
-    // The copy changes while its merge lock is waited for, its own lock held by then.
+    // The copy changes while its merge lock is taken over from a process that is gone, its own lock held by then.
     it.each<[string, string, (m: Made) => void]>([
       ["is gone", "absent", (m) => cut(m.folder)],
       ["is another session's", "failed", (m) => says(m, { session: OTHER })],
@@ -1918,19 +1910,36 @@ describe("whether a copy is this loop's", () => {
       const m = unchanged();
       renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
       link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
-      let go!: () => void;
-      const held = inMergeLock(m.at("work"), () => new Promise<void>((resolve) => (go = resolve)), { data: m.data });
-      await vi.waitFor(() => expect(go).toBeDefined());
-      const asked: string[][] = [];
-      const retired = retireCopy(m.data, m.loops, ID, async (args) => (asked.push(args), ok()));
-      await vi.waitFor(() => expect(existsSync(copyLock(m.folder))).toBe(true));
-      expect(asked).toEqual([]);
-      change(m);
-      go();
-      await held;
-      expect(await retired).toBe(want);
-      expect(asked).toEqual(want === "kept" ? [REMOVAL] : []);
+      const [own, merges] = locks(m) as [string, string];
+      mkdirSync(path.dirname(merges), { recursive: true });
+      writeFileSync(merges, "4242");
+      const asks = vi.spyOn(process, "kill").mockImplementation(() => {
+        expect(existsSync(own)).toBe(true);
+        change(m);
+        throw Object.assign(new Error("made-up: no such process"), { code: "ESRCH" });
+      });
+      onTestFinished(() => asks.mockRestore());
+      expect(await retire(m)).toEqual({ answer: want, asked: want === "kept" ? [REMOVAL] : [] });
+      expect(asks.mock.calls).toEqual([[4242, 0]]);
     });
+
+    // As a crash leaves one, its process number another program's since.
+    it.each([["its own lock", 0], ["the merge lock of its work folder", 1]] as const)(
+      "fails while another process holds %s, not waited for: nothing is touched and Docker is not asked; the next call removes it",
+      async (_, n) => {
+        const m = unchanged();
+        const lock = locks(m)[n]!;
+        const before = all(m);
+        mkdirSync(path.dirname(lock), { recursive: true });
+        writeFileSync(lock, String(liveSession()));
+        const held = all(m);
+        expect(await retire(m)).toEqual({ answer: "failed", asked: [] });
+        expect(all(m)).toEqual(held);
+        unlinkSync(lock);
+        expect((await retire(m)).answer).toBe("removed");
+        expect(all(m)).toEqual(besides(m, before));
+      },
+    );
 
     it.each<[string, DockerRun]>([
       ["with an error", async () => ({ code: 1, out: "", err: "Error response from daemon: made-up failure\n" })],

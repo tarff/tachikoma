@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
@@ -28,7 +27,7 @@ import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { reportStuckTool } from "../../src/tools/loop.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
-import { Bus, callTool, FakeProvider, fileTempDir, Held, removeTree, reply, tempDir } from "../helpers.js";
+import { Bus, callTool, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, tempDir } from "../helpers.js";
 
 // Step 19's lock spy: every lock is taken with withLock (the merge lock through mergeLock.ts, a copy's own through
 // writer.ts), so a decision made while it is never called took none. It runs as it is.
@@ -1937,8 +1936,10 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(rows.split("\n").filter((l) => l.includes('"never"'))).toHaveLength(2);
       // The session's process gone, as after its end.
       const record = path.join(w.copyOf(), "record.json");
-      writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid: spawnSync(process.execPath, ["-e", ""]).pid }));
-      await recoverWriters({ data: w.data, run: async () => "missing" });
+      writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid: NO_PID }));
+      const docker = vi.fn(async () => "missing" as const);
+      await recoverWriters({ data: w.data, run: docker });
+      expect(docker).toHaveBeenCalled(); // asked only for a copy whose session has ended, so the launch did look at this one
       expect(readFileSync(path.join(w.folder, "checkpoints", "list.jsonl"), "utf8")).toBe(rows);
     });
 
@@ -1965,8 +1966,11 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       await w.session!.send("second");
       expect(file(w.project, "a.txt")).toBe("ONE\nTWO\nthree\nfour\nfive\n");
       const record = path.join(w.copyOf(), "record.json");
-      writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid: spawnSync(process.execPath, ["-e", ""]).pid }));
+      writeFileSync(record, JSON.stringify({ ...JSON.parse(readFileSync(record, "utf8")), pid: NO_PID }));
+      const taken = () => readFileSync(path.join(w.copyOf(), "merge-1.jsonl"), "utf8").includes('"taken"');
+      expect(taken()).toBe(false);
       await recoverWriters({ data: w.data, run: async () => "missing" });
+      expect(taken()).toBe(true); // the launch's own row: it did repeat the take-back
       const two = await restoring(w, 2);
       expect([two.got.kind, two.asked, file(w.project, "a.txt")]).toEqual(["done", [], "ONE\ntwo\nthree\nfour\nfive\n"]);
     });

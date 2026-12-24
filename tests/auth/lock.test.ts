@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { tryLock, withLock, withLockOnce } from "../../src/auth/lock.js";
-import { tempDir } from "../helpers.js";
+import { NO_PID, tempDir } from "../helpers.js";
 
 const lockUrl = pathToFileURL(path.resolve("src/auth/lock.ts")).href;
 
@@ -64,9 +64,7 @@ await withLock(${lock}, async () => {
 
   it("takes over a lock whose owner is no longer running", async () => {
     const file = path.join(tempDir("tachi-lock-"), "login.lock");
-    const gone = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => gone.on("close", r));
-    writeFileSync(file, String(gone.pid));
+    writeFileSync(file, String(NO_PID));
     expect(await withLock(file, async () => "taken")).toBe("taken");
   });
 
@@ -83,9 +81,7 @@ await withLock(${lock}, async () => {
   // A backup or antivirus program can hold a leftover lock open, so that it cannot be removed yet.
   it.runIf(process.platform === "win32")("waits without blocking while another program holds a leftover lock open", async () => {
     const file = path.join(tempDir("tachi-lock-"), "login.lock");
-    const gone = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => gone.on("close", r));
-    writeFileSync(file, String(gone.pid));
+    writeFileSync(file, String(NO_PID));
     const holder = spawn("powershell.exe", ["-NoProfile", "-Command", `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'open'; Start-Sleep -Seconds 2; $f.Close()`]);
     let out = "";
     holder.stdout.on("data", (d) => (out += d));
@@ -232,9 +228,7 @@ describe("tryLock", () => {
 
   it("takes a lock whose pid is no longer running", async () => {
     const file = await lockFile();
-    const gone = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => gone.on("close", r));
-    writeFileSync(file, String(gone.pid));
+    writeFileSync(file, String(NO_PID));
     const release = tryLock(file);
     expect(release).not.toBeNull();
     expect(readFileSync(file, "utf8")).toBe(String(process.pid));

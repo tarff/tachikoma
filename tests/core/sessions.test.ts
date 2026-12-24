@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -9,7 +8,7 @@ import { recordFile } from "../../src/core/loopRecord.js";
 import { copySession, findSession, listSessions, openSession, removeSession, sessionPaths, sessionsDir, sweep } from "../../src/core/sessions.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message } from "../../src/core/types.js";
-import { fileTempDir } from "../helpers.js";
+import { fileTempDir, NO_PID } from "../helpers.js";
 
 // Release 8a plan, Task 4. Everything is inside one fresh temporary folder, as privateDir needs (plan, "Rules for every
 // task"). Only the copies go through privateDir, which starts PowerShell on Windows, so they share one sessions folder
@@ -289,13 +288,11 @@ describe("sessions", { timeout: 15_000 }, () => {
     const old = new Date(now.getTime() - 31 * DAY);
     const age = (p: string, when: Date) => utimesSync(p, when, when);
 
-    it("deletes every project's sessions unchanged for longer than the days, with their folders and locks, and keeps a newer one", async () => {
+    it("deletes every project's sessions unchanged for longer than the days, with their folders and locks, and keeps a newer one", () => {
       const { data, dir } = place();
       age(session(dir, "old", { prompt: "hi" }), old);
       // A lock left by a window that has ended: its pid is no longer running.
-      const gone = spawn(process.execPath, ["-e", ""]);
-      await new Promise((r) => gone.on("close", r));
-      writeFileSync(path.join(dir, "old.lock"), String(gone.pid));
+      writeFileSync(path.join(dir, "old.lock"), String(NO_PID));
       mkdirSync(path.join(dir, "old", "pictures"), { recursive: true });
       writeFileSync(path.join(dir, "old", "pictures", "1.png"), "bytes");
       age(session(dir, "new", { prompt: "hi" }), new Date(now.getTime() - 29 * DAY));

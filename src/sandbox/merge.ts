@@ -572,7 +572,7 @@ export type Recovered =
 // Release 12b plan, step 17 (design, section 2, "After a crash"): recovery of the newest log of the writer's folder
 // `folder`, as a later launch or `tachi review` runs it, with the writer's own lock held by the caller. A log that ended
 // is read only: its target is not opened. Otherwise the merge lock of the folder its first row names is taken and held
-// throughout (`data`, `say` and `signal` as inMergeLock takes them), and, with it held and before the host first opens
+// throughout (`data`, `say`, `signal` and `once` as inMergeLock takes them), and, with it held and before the host first opens
 // that folder, Docker is asked whether a box runs over it (boxOver; `run`); the log is left for later if one does or it
 // cannot be told. Then the steps begun are undone as a failed write's are (undo), on the host, in the folder and from the
 // backups the first row names, never the manifest's: each file judged by what the folder holds now, not by its stage; a
@@ -582,7 +582,7 @@ export type Recovered =
 // already begun finished. A deleted file a box's merge put back is given what the host's write gives a file it makes
 // (stagedWrite), as the bits the box's look saw lived only in that process too. Each backup is found from the root of
 // its file system, so no part of its way may have become a link since the write found it.
-export async function recoverMerge(folder: string, opts: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal } = {}): Promise<Recovered> {
+export async function recoverMerge(folder: string, opts: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; once?: boolean } = {}): Promise<Recovered> {
   let log: MergeLog | undefined;
   try {
     log = await newestLog(folder);
@@ -592,7 +592,7 @@ export async function recoverMerge(folder: string, opts: { data?: string; run?: 
   if (!log || log.ended === "undone") return { kind: "none" };
   const { target, backups } = log;
   if (log.ended === "done") return { kind: "done", target };
-  const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(opts.say && { say: opts.say }), ...(opts.signal && { signal: opts.signal }) };
+  const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(opts.say && { say: opts.say }), ...(opts.signal && { signal: opts.signal }), ...(opts.once && { once: true }) };
   return inMergeLock(
     target,
     async (): Promise<Recovered> => {

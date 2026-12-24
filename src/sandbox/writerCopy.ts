@@ -278,8 +278,12 @@ export const removeWriter = removeCopy;
 // under the loop's id with no record at all counts for nothing when it has no log or its newest one ended, as a removal
 // cut short leaves it (the record is there before a merge begins); and one so filed whose log cannot be read is such an
 // error whatever its record names.
+// `cleanUp`, with `owns`: the clean-up of old loops asks (loopExpiry.ts; part 2b, piece 37), which never waits for a lock and
+// says nothing. So only merges into that loop's copy are repaired: another session's folders, and a merge of the loop's own
+// into any other folder, the project above all, are left for the launch's own repair, which says what it did; and so is a
+// copy one of them was going into.
 export async function recoverWriters(
-  o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; owns?: string } = {},
+  o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; owns?: string; cleanUp?: boolean } = {},
 ): Promise<Repaired> {
   const data = o.data ?? dataDir();
   const run = o.run ?? docker;
@@ -316,7 +320,7 @@ export async function recoverWriters(
       size = mine.size;
       for (const c of all) if ([...mine].some((m) => isParent(m, c) || isParent(c, m))) mine.add(c);
     }
-    copies = all.filter((c) => mine.has(c) || !alive(c.record.pid));
+    copies = all.filter((c) => mine.has(c) || (!o.cleanUp && !alive(c.record.pid)));
     if (!copies.length) return answer();
     await sweepBoxes(run);
   } catch (err) {
@@ -348,6 +352,7 @@ export async function recoverWriters(
   };
   // recoverMerge, with the merge lock tried once: a try of its own first, then a wait for one taken since is ended.
   const recoverOnce = async (c: Recorded) => {
+    if (o.cleanUp) return recoverMerge(c.folder, { ...lock, run, once: true }); // one try in all
     const log = await newestLog(c.folder).catch(() => undefined);
     if (!log || log.ended) return recoverMerge(c.folder, { ...lock, run });
     await inMergeLock(log.target, async () => {}, { ...lock, once: true });
@@ -360,6 +365,8 @@ export async function recoverWriters(
       if (name === owns) mine.add(c), open.add(c.folder); // a log first readable, or first there, only now
       else if (!held.has(name) && (await loopLock(name, data)) !== undefined) return undefined;
     }
+    const into = o.cleanUp ? await cutInto(c.folder) : undefined;
+    if (into !== undefined && copyAt(into, data) !== owns) return undefined;
     const got = await (mine.has(c) ? recoverOnce(c) : recoverMerge(c.folder, { ...lock, run }));
     const { id } = c.record;
     if (got.kind === "undone") said.push(got.changed.length ? `${mergeUndone(id, got.target)} ${changedSince(got.changed)}` : mergeUndone(id, got.target));
@@ -374,7 +381,12 @@ export async function recoverWriters(
     if (got.kind === "none" || got.kind === "done" || got.kind === "undone") open.delete(c.folder);
     return got.kind === "later" ? undefined : { done: got.kind === "done", unread };
   };
-  await inTrees(copies, recover, (c, got) => settle(c.folder, c.record.id, { ...lock, ...got, run, boxes: true, once: mine.has(c) }), {
+  const settled = async (c: Recorded, got: Merged) => {
+    // With half a merge in it, as one the clean-up leaves, a copy must not be offered for review: left for later too.
+    if (o.cleanUp) for (const k of copies) if ((await cutInto(k.folder)) === realPath(path.join(c.folder, "work"))) return;
+    await settle(c.folder, c.record.id, { ...lock, ...got, run, boxes: true, once: mine.has(c) });
+  };
+  await inTrees(copies, recover, settled, {
     around,
     once: (c) => mine.has(c),
     failed: (c, err) => {
@@ -399,8 +411,14 @@ async function copiesOf(c: Recorded, data: string): Promise<Set<string>> {
 // The name of the session copy that a writer folder's newest log was merging into, when that merge has not ended; none for
 // a log that cannot be read, which names no folder.
 async function mergingInto(folder: string, data: string): Promise<string | undefined> {
+  const into = await cutInto(folder);
+  return into === undefined ? undefined : copyAt(into, data);
+}
+
+// The folder that merge was writing to, by its real path.
+async function cutInto(folder: string): Promise<string | undefined> {
   const log = await newestLog(folder).catch(() => undefined);
-  return log && !log.ended ? copyAt(realPath(log.target), data) : undefined;
+  return log && !log.ended ? realPath(log.target) : undefined;
 }
 
 function realPath(p: string): string {

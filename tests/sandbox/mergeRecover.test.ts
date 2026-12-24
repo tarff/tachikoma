@@ -17,7 +17,7 @@ import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { ignoresCase } from "../../src/sandbox/mounts.js";
 import { type Manifest, PENDING } from "../../src/sandbox/snapshot.js";
 import { heldCopies, keptCopies, recoverWriters as repair, writerCopy } from "../../src/sandbox/writerCopy.js";
-import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
+import { NO_PID, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 12b plan, step 17 (design, section 2, "After a crash"): a writer's merge cut short at a test hook, as a crash
 // would cut it, then recovered as a later launch would recover it. The checks on the executable bit are in
@@ -400,22 +400,8 @@ describe("recovering a writer's merge cut short (release 12b plan, step 17)", ()
 
 // Release 12b plan, step 31 (choice 10): what a launch does, before its sandbox is set up, with the writer copies of
 // sessions that have ended. Each copy is made by writerCopy in a data folder of the test's own, as a writer's is, its
-// record then given the process id of a process that ran and is gone, as a crash leaves it. Gone as the launch asks it
-// (alive, executor.ts, asked the same way by this file's alive below): in release 12d's full run (plan step 16) a
-// closed child's id was still alive to that question, so the id is given only once alive says no, asked every
-// RETRY_PAUSE_MS for up to RETRY_LIMIT_MS (tests/helpers.ts).
-const gonePid = () =>
-  new Promise<number>((resolve) => {
-    const child = spawn(process.execPath, ["-e", ""]);
-    child.on("close", () => resolve(child.pid!));
-  }).then(async (pid) => {
-    const limit = Date.now() + RETRY_LIMIT_MS;
-    while (alive(pid)) {
-      if (Date.now() > limit) throw new Error(`process ${pid} has closed but is still alive to alive() after ${RETRY_LIMIT_MS} ms`);
-      await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
-    }
-    return pid;
-  });
+// record then given the number of a process that is gone, as a crash leaves it.
+const gonePid = async () => NO_PID;
 // This process space's label, as the sweep reads it (executor.ts).
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? [readlinkSync("/proc/self/ns/pid")] : [])].join("/");
 

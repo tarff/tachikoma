@@ -17,11 +17,12 @@ import { load, type OsLock } from "../../src/memory/oslock.js";
 import { reviewCommand, when } from "../../src/sandbox/copies.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { alive, SETUP_LIMIT_MS } from "../../src/sandbox/executor.js";
+import { mergeUndone } from "../../src/core/writerText.js";
 import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { copyLock, removeCopy } from "../../src/sandbox/snapshot.js";
-import { writerCopy } from "../../src/sandbox/writerCopy.js";
-import { tempDir } from "../helpers.js";
+import { keptCopies, recoverWriters, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
+import { NO_PID, tempDir } from "../helpers.js";
 
 // Release 13a plan of part 2b, piece 29. The records are written here by hand, each test's in a data folder of its own, which is
 // all the clean-up is ever given. The days, dates and limits below are test fixtures, not product settings.
@@ -676,26 +677,21 @@ describe("the clean-up of old loops", () => {
       return asked;
     };
 
-    // A subagent's copy of the loop's copy, its process gone, with a.txt changed in it; its folder.
-    const gone = async () => {
-      const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-      await new Promise((resolve) => child.on("close", resolve));
-      return child.pid!;
-    };
-    const writer = async (w: World, id: string) => {
-      const got = await writerCopy(path.join(copyOf(w, id), "work"), { session: id, id: "t1", description: "does it" }, w.data, { free: async () => Infinity });
+    // A subagent's copy of the loop's copy, or of `from`, its process gone, with a.txt changed in it; its folder.
+    const writer = async (w: World, id: string, from = path.join(copyOf(w, id), "work"), more: { id?: string; parent?: string } = {}) => {
+      const got = await writerCopy(from, { session: id, id: "t1", description: "does it", ...more }, w.data, { free: async () => Infinity });
       if ("refused" in got) throw new Error(got.refused);
-      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: await gone() }));
+      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: NO_PID }));
       writeFileSync(path.join(got.work, "a.txt"), "the subagent's\n");
       return got;
     };
-    // And its merge into the loop's copy, cut for good once a.txt was moved into place, as a crash cuts it.
-    const cutShort = async (w: World, id: string) => {
-      const [c, into] = [await writer(w, id), path.join(copyOf(w, id), "work")];
+    // And its merge into the loop's copy, or into `into`, cut for good once a.txt was moved into place, as a crash cuts it.
+    const cutShort = async (w: World, id: string, into = path.join(copyOf(w, id), "work"), given?: Awaited<ReturnType<typeof writer>>) => {
+      const c = given ?? (await writer(w, id));
       const plan = await checkMerge(c, { host: into }, { protectedOf: () => undefined });
       await new Promise<void>((resolve, reject) => {
         const step = (stage: string) => (stage === "moved" ? (resolve(), new Promise<void>(() => {})) : undefined);
-        writeMerge(c, { host: into }, into, plan, { backups: { root: w.dir, rel: `backups/${id}` }, step }).then(() => reject(new Error("the merge ended")), reject);
+        writeMerge(c, { host: into }, into, plan, { backups: { root: w.dir, rel: `backups/${id}/${path.basename(c.folder)}` }, step }).then(() => reject(new Error("the merge ended")), reject);
       });
       expect(readFileSync(path.join(into, "a.txt"), "utf8")).toBe("the subagent's\n");
       return c;
@@ -884,6 +880,141 @@ describe("the clean-up of old loops", () => {
       });
     });
 
+    // Piece 37 (the user's decision, answers.md item 297): the launch's own repair, a moment later, does the rest and says so.
+    describe("beside a merge cut short that is not one into its copy", () => {
+      // An ordinary session's subagent's merge into the project folder, cut short; the subagent's folder.
+      const ordinary = async (w: World) => {
+        const id = randomUUID();
+        put(path.join(w.root, "a.txt"), "a\n");
+        return (await cutShort(w, id, w.root, await writer(w, id, w.root))).folder;
+      };
+      const launchRepair = (w: World) => recoverWriters({ data: w.data, run: yes }); // as src/cli.tsx calls it
+      const text = (folder: string) => readFileSync(path.join(folder, "a.txt"), "utf8");
+      const all = (dirs: string[]) => dirs.map(under);
+
+      it("has its own undone and goes, while another session's into the project and a younger loop's into its copy stay as they are", async () => {
+        const w = world();
+        const [id, young] = [withCopy(w), withCopy(w)];
+        age(recordFile(recordFolder(w.loops, young)), YOUNG);
+        const its = (await cutShort(w, id)).folder;
+        const others = [w.root, await ordinary(w), copyOf(w, young), (await cutShort(w, young)).folder];
+        const before = all(others);
+        const seen: string[] = [];
+        await run(w, { docker: async (args) => (args[0] === "rm" && seen.push(text(path.join(copyOf(w, id), "work"))), ok()) });
+        expect(seen).toEqual(["a\n"]);
+        expect(has(w, id)).toEqual(GONE);
+        expect(existsSync(path.join(its, "manifest.json"))).toBe(true); // the subagent's copy, kept for review
+        expect(all(others)).toEqual(before);
+        expect([text(w.root), text(path.join(copyOf(w, young), "work"))]).toEqual(["the subagent's\n", "the subagent's\n"]);
+      });
+
+      it("leaves another session's for the launch's own repair, which undoes it and says so", async () => {
+        const w = world();
+        const id = withCopy(w);
+        const other = await ordinary(w);
+        expect(await run(w)).toEqual([removal(id)]); // so nothing was asked for the other session's sake
+        expect([has(w, id), text(w.root)]).toEqual([GONE, "the subagent's\n"]);
+        expect(await launchRepair(w)).toEqual({ lines: [mergeUndone("t1", w.root)] });
+        expect(text(w.root)).toBe("a\n");
+        expect(existsSync(path.join(other, "manifest.json"))).toBe(true);
+      });
+
+      it.each<[string, (w: World, folder: string) => string]>([
+        ["lock", (_, folder) => writerLock(folder)],
+        ["project's merge lock", (w) => mergeLockFile(w.root, w.data)],
+      ])("goes while another process holds that session's subagent's %s", async (_, at) => {
+        const w = world();
+        const id = withCopy(w);
+        const lock = at(w, await ordinary(w));
+        mkdirSync(path.dirname(lock), { recursive: true });
+        writeFileSync(lock, String(living()));
+        await run(w);
+        expect([has(w, id), text(w.root), existsSync(lock)]).toEqual([GONE, "the subagent's\n", true]);
+      });
+
+      // Of the loop's own subagents, whose records name its copy, so the loop waits for the launch's repair.
+      it.each<[string, (w: World, id: string) => Promise<{ into: string; by: string }>]>([
+        ["the project folder", async (w, id) => {
+          put(path.join(w.root, "a.txt"), "a\n");
+          await cutShort(w, id, w.root);
+          return { into: w.root, by: "t1" };
+        }],
+        ["the copy of the subagent that started it", async (w, id) => {
+          const from = (await writer(w, id)).work;
+          writeFileSync(path.join(from, "a.txt"), "the first one's\n");
+          await cutShort(w, id, from, await writer(w, id, from, { id: "t2", parent: "t1" }));
+          return { into: from, by: "t2" };
+        }],
+      ])("is left whole while its own subagent's merge into %s is still to be undone, and goes once a launch's repair has said so", async (_, made) => {
+        const w = world();
+        const id = withCopy(w);
+        const { into, by } = await made(w, id);
+        const kept = [recordFolder(w.loops, id), copyOf(w, id), into];
+        const before = all(kept);
+        expect((await run(w)).filter(([what]) => what === "rm")).toEqual([]);
+        expect(all(kept)).toEqual(before);
+        expect(await launchRepair(w)).toEqual({ lines: [mergeUndone(by, into)] });
+        await run(w);
+        expect(has(w, id)).toEqual(GONE);
+      });
+
+      it("has another session's merge into its own copy undone, and goes", async () => {
+        const w = world();
+        const [id, other] = [withCopy(w), randomUUID()];
+        const into = path.join(copyOf(w, id), "work");
+        const { folder } = await cutShort(w, other, into, await writer(w, other, into));
+        expect(path.basename(path.dirname(folder))).toBe(other);
+        const seen: string[] = [];
+        await run(w, { docker: async (args) => (args[0] === "rm" && seen.push(text(into)), ok()) });
+        expect(seen).toEqual(["a\n"]);
+        expect([has(w, id), text(path.join(folder, "work"))]).toEqual([GONE, "the subagent's\n"]);
+      });
+
+      // Review of piece 37, finding 1: a copy with half a merge in it must not be offered for review. `named`: whether the
+      // records name the loop's copy; a nested one's does not when its parent's could not say, and the loop then goes at once.
+      it.each([
+        ["with no change of its own", "a\n", true, []],
+        ["with a change of its own", "the first one's\n", true, ["t1"]],
+        ["whose nested one's record does not name the loop's copy", "the first one's\n", false, ["t1"]],
+      ] as const)("does not offer for review its subagent's copy %s while a nested one's merge into it is half done", async (_, own, named, kept) => {
+        const w = world();
+        const id = withCopy(w);
+        const t1 = await writer(w, id);
+        writeFileSync(path.join(t1.work, "a.txt"), own);
+        const t2 = await writer(w, id, t1.work, { id: "t2", parent: "t1" });
+        if (!named) {
+          const { copy, project, ...record } = JSON.parse(readFileSync(path.join(t2.folder, "record.json"), "utf8"));
+          expect([copy, project]).toEqual([id, w.root]);
+          writeFileSync(path.join(t2.folder, "record.json"), JSON.stringify(record));
+        }
+        await cutShort(w, id, t1.work, t2);
+        const listed = async () => (await keptCopies(id, w.data)).map((k) => k.record.id).sort();
+
+        await run(w);
+        expect([has(w, id), text(t1.work), await listed()]).toEqual([named ? WHOLE : GONE, "the subagent's\n", []]);
+        const [err, never] = [[] as string[], async () => throws()];
+        expect(await reviewCommand([`${id}/t1`], { out: () => {}, err: (line) => void err.push(line), data: w.data, run: yes, ask: never, open: never })).toBe(1);
+        expect(err).toEqual([`No copy named ${id}/t1 is waiting; tachi review lists them.`]);
+
+        expect(await launchRepair(w)).toEqual({ lines: [mergeUndone("t2", t1.work)] });
+        await run(w);
+        expect([has(w, id), existsSync(t1.folder), await listed()]).toEqual([GONE, kept.length > 0, [...kept, "t2"]]);
+        if (kept.length) expect(text(t1.work)).toBe(own);
+      });
+
+      it("goes when its own subagent's merge into the copy of the one that started it had ended", async () => {
+        const w = world();
+        const id = withCopy(w);
+        const into = (await writer(w, id)).work;
+        writeFileSync(path.join(into, "a.txt"), "the first one's\n");
+        const nested = await writer(w, id, into, { id: "t2", parent: "t1" });
+        const plan = await checkMerge(nested, { host: into }, { protectedOf: () => undefined });
+        expect((await writeMerge(nested, { host: into }, into, plan, { backups: { root: w.dir, rel: "backups" } })).kind).toBe("done");
+        await run(w);
+        expect([has(w, id), existsSync(nested.folder), readFileSync(path.join(into, "a.txt"), "utf8")]).toEqual([GONE, false, "the subagent's\n"]);
+      });
+    });
+
     // Another program's process id, until the test ends.
     const living = (): number => {
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
@@ -891,29 +1022,29 @@ describe("the clean-up of old loops", () => {
       return child.pid!;
     };
 
-    it.each<[string, (w: World, id: string) => string]>([
+    it.each<[string, (w: World, id: string) => string | Promise<string>]>([
       ["the copy's own lock", (w, id) => copyLock(copyOf(w, id))],
+      ["the lock of its own subagent's copy", async (w, id) => writerLock((await writer(w, id)).folder)],
       ["the merge lock of its work folder", (w, id) => mergeLockFile(path.join(copyOf(w, id), "work"), w.data)],
-    ])("waits while another process holds %s, saying nothing, and then goes", async (_, at) => {
+    ])("is left whole while another process holds %s, not waited for, and goes once it is free; the next loop is not kept back", async (_, at) => {
       const w = world();
-      const id = withCopy(w);
-      const lock = at(w, id);
+      withCopy(w);
+      withCopy(w);
+      const [id, next] = loopIds(w.loops) as [string, string]; // in the order the clean-up takes them
+      const lock = await at(w, id);
       mkdirSync(path.dirname(lock), { recursive: true });
       writeFileSync(lock, String(living()));
-      let tries = 0;
-      const watched = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
-        if (signal === 0) tries++;
-        return Reflect.apply(kill, process, [pid, signal]);
-      }) as typeof process.kill);
-      onTestFinished(() => watched.mockRestore());
-      const cleaned = run(w);
-      await vi.waitFor(() => expect(tries).toBeGreaterThan(0));
-      expect(has(w, id)).toEqual(WHOLE);
+      const removals = async () => (await run(w)).filter(([what]) => what === "rm");
+      const its = () => [recordFolder(w.loops, id), copyOf(w, id)].map(under);
+      const before = its();
+      expect(await removals()).toEqual([removal(next)]);
+      expect(its()).toEqual(before);
+      expect(has(w, next)).toEqual(GONE);
+      expect(lockIs(lockFolder(w.loops, id))).toBe("free");
       unlinkSync(lock);
-      expect(await cleaned).toEqual([removal(id)]);
+      expect(await removals()).toEqual([removal(id)]);
       expect(has(w, id)).toEqual(GONE);
     });
-    const kill = process.kill;
 
     // Each answer comes well inside the limit, also on a machine 3.4 times slower (vitest.config.ts), and all together after it.
     it("goes when Docker is slow but answers each time, however long that takes in all", async () => {
@@ -995,6 +1126,95 @@ describe("the clean-up of old loops", () => {
         expect(await untouched(w, { docker, limit: 2_000 })).toEqual([removal(id)]);
         expect(pid).toBeGreaterThan(0);
         await vi.waitFor(() => expect(alive(pid)).toBe(false));
+      });
+    });
+
+    // Piece 33. Other Tachikoma processes (loopExpiry-child.ts), each held at a known point until a file is there.
+    describe("and another process", () => {
+      const HELPER = path.resolve("tests/core/loopExpiry-child.ts");
+      const workOf = (w: World, id: string) => path.join(copyOf(w, id), "work");
+      const lockOf = (w: World, id: string) => mergeLockFile(workOf(w, id), w.data);
+      const goOf = (w: World) => path.join(w.dir, "go");
+      const text = (folder: string) => readFileSync(path.join(folder, "a.txt"), "utf8");
+
+      // `first`: the helper's first line, or why there was none. `closed`: all it printed, once it has ended.
+      const helper = (what: "repair" | "expiry" | "lock", w: World, id: string) => {
+        const args = [what, w.data, workOf(w, id), goOf(w), String(DAYS), String(NOW.getTime())];
+        const child = spawn(process.execPath, ["--import", "tsx", HELPER, ...args], { stdio: "pipe" });
+        children.push(child);
+        let [out, err] = ["", ""];
+        const line = new Promise<string>((resolve) => child.stdout.on("data", (d) => (out += d).includes("\n") && resolve(out.split("\n")[0]!)));
+        child.stderr.on("data", (d) => (err += d));
+        const closed = new Promise<{ code: number | null; out: string[]; err: string }>((resolve) => {
+          child.on("close", (code) => resolve({ code, out: out.split("\n").slice(0, -1), err }));
+        });
+        return { pid: child.pid!, first: Promise.race([line, closed.then((got) => `ended: ${got.err}`)]), closed };
+      };
+      const report = (said: string[], asked: readonly string[]) => JSON.stringify({ said, asked });
+      // What the merge repair asks Docker before it takes any lock: the boxes and the networks left behind.
+      const SWEEP = ["ps -a", "network ls"];
+
+      // A merge into the loop's copy cut short, a.txt changed, by a subagent whose process is gone; the subagent's folder.
+      const cut = async (w: World, id: string) => {
+        const c = await writer(w, id);
+        writeFileSync(path.join(c.folder, "record.json"), JSON.stringify({ ...c.record, pid: NO_PID }));
+        return (await cutShort(w, id, workOf(w, id), c)).folder;
+      };
+
+      // Each once the holder of the loop's lock. It is held at the merge repair's question about the copy, every lock taken
+      // and nothing changed yet, while the other one runs from beginning to end.
+      it.each<["repair" | "expiry", "repair" | "expiry", string[]]>([
+        ["repair", "expiry", []],
+        ["expiry", "repair", SWEEP],
+      ])("expiry: a killed merge-lock holder, repair and expiry together, the %s first", async (one, other, asks) => {
+        const w = world();
+        const id = withCopy(w);
+        const its = await cut(w, id);
+        mkdirSync(path.dirname(lockOf(w, id)), { recursive: true });
+        writeFileSync(lockOf(w, id), String(NO_PID)); // left by the killed one
+
+        const winner = helper(one, w, id);
+        expect(await winner.first).toBe("held");
+        expect(lockIs(lockFolder(w.loops, id))).toBe("busy");
+        expect(readFileSync(lockOf(w, id), "utf8")).toBe(String(winner.pid));
+        const before = under(w.dir);
+        const loser = helper(other, w, id);
+        expect(await loser.first).toBe(report([], asks));
+        expect(await loser.closed).toEqual({ code: 0, out: [report([], asks)], err: "" });
+        expect(under(w.dir)).toEqual(before);
+        expect(text(workOf(w, id))).toBe("the subagent's\n");
+
+        writeFileSync(goOf(w), "");
+        // The last question is about the subagent's own copy, which is kept; the clean-up then removes the loop's container.
+        const all = [...SWEEP, "ps -q", "ps -q"];
+        const did = one === "repair" ? report([mergeUndone("t1", workOf(w, id))], all) : report([], [...all, "rm -f"]);
+        expect(await winner.closed).toEqual({ code: 0, out: ["held", did], err: "" });
+        // Undone either way: a copy that still held the subagent's change would have been kept for review.
+        expect(has(w, id)).toEqual(one === "repair" ? WHOLE : GONE);
+        if (one === "repair") expect(text(workOf(w, id))).toBe("a\n");
+        expect([existsSync(path.join(its, "manifest.json")), text(path.join(its, "work"))]).toEqual([true, "the subagent's\n"]);
+        expect([lockIs(lockFolder(w.loops, id)), existsSync(lockOf(w, id))]).toEqual(["free", false]);
+        await run(w); // the next launch
+        expect(has(w, id)).toEqual(GONE);
+      });
+
+      it.each<[string, boolean, string[]]>([
+        ["its own repair does not wait", true, SWEEP],
+        ["the clean-up does not wait for a merge lock", false, []],
+      ])("expiry: %s", async (_, outstanding, asks) => {
+        const w = world();
+        const id = withCopy(w);
+        if (outstanding) await cut(w, id);
+        const holder = helper("lock", w, id);
+        expect(await holder.first).toBe("held");
+        const asked = await untouched(w); // would never come back if it waited: only then is the holder let go
+        expect(asked.map((args) => args.slice(0, 2).join(" "))).toEqual(asks);
+        expect([readFileSync(lockOf(w, id), "utf8"), alive(holder.pid)]).toEqual([String(holder.pid), true]);
+        expect(lockIs(lockFolder(w.loops, id))).toBe("free");
+        writeFileSync(goOf(w), "");
+        expect(await holder.closed).toEqual({ code: 0, out: ["held", report([], [])], err: "" });
+        await run(w);
+        expect(has(w, id)).toEqual(GONE);
       });
     });
   });

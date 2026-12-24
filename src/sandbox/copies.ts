@@ -6,7 +6,7 @@
 import { type Dirent, readFileSync, realpathSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { withLock } from "../auth/lock.js";
+import { withLock, withLockOnce } from "../auth/lock.js";
 import { protectionOf } from "../clilib.js";
 import { dataDir, listed, named } from "../core/datadir.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "../core/loopLock.js";
@@ -340,9 +340,10 @@ const isOnly = (found: Dirent[], name: string, kind: "isFile" | "isDirectory") =
 // Retires a loop's copy for the clean-up of old loops, the caller holding the loop's lock (release 13a, the plan of its part
 // 2b, D19): "removed" when it had nothing to review, "kept" when it has, "absent" when there is none. Everything else is
 // "failed", never a throw, with nothing said: a copy that is not this loop's or cannot be looked for or counted, a container
-// Docker does not say it removed, and a removal cut anywhere. Under the copy's own lock, then its work/'s merge lock, it is
-// asked again whose copy it is, and the loop's container is removed by the name its launch gave it (cli.tsx), so nothing
-// writes to the copy while it is counted. No lock is made for a copy that is not there. `remove`: a test's stand-in.
+// Docker does not say it removed, a removal cut anywhere, and a lock that is held: each is tried once, never waited for, as
+// one a crash left may hold the number of another program (piece 37). Under the copy's own lock, then its work/'s merge lock,
+// it is asked again whose copy it is, and the loop's container is removed by the name its launch gave it (cli.tsx), so
+// nothing writes to the copy while it is counted. No lock is made for a copy that is not there. `remove`: a test's stand-in.
 export async function retireCopy(
   data: string, loops: string, id: string, run: DockerRun, remove: (folder: string) => Promise<void> = removeCopy,
 ): Promise<"kept" | "removed" | "absent" | "failed"> {
@@ -363,7 +364,7 @@ export async function retireCopy(
       if (removed) return "removed";
       return typeof left === "object" ? "kept" : "failed";
     };
-    return await withLock(copyLock(first.folder), () => inMergeLock(path.join(first.folder, "work"), retire, { data }));
+    return await withLockOnce(copyLock(first.folder), () => inMergeLock(path.join(first.folder, "work"), retire, { data, once: true }));
   } catch {
     return "failed";
   }
