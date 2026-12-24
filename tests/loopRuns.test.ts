@@ -702,7 +702,6 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect(h.sent).toHaveLength(2);
   });
 
-  // A later round's prompt is Tachikoma's note (answers.md item 57), so the hook for the user's prompts never gets it.
   // No subagent's copy can be looked at here, which stops only a loop carried on in its kept copy.
   it("an ordinary run in copy mode goes on, saying nothing, when the merge repair fails", async () => {
     const h = await harness();
@@ -715,6 +714,7 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     ]);
   });
 
+  // A later round's prompt is Tachikoma's note (answers.md item 57), so the hook for the user's prompts never gets it.
   it("until: a later round is not the user's words", async () => {
     const h = await harness();
     const [script, prompts] = [path.join(h.top, "hook.mjs"), path.join(h.top, "prompts")];
