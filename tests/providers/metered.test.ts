@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR, usageUnits } from "../../src/core/budget.js";
+import { inLoop, type LoopContext } from "../../src/core/loopContext.js";
 import { Ledger, LedgerBlocked } from "../../src/core/loopLedger.js";
 import type { CompletionRequest, Turn } from "../../src/core/types.js";
 import { Meter, type Meterable } from "../../src/providers/metered.js";
@@ -103,6 +104,7 @@ function recorded(b: Budget) {
     },
     snapshot: () => b.snapshot(),
     stopRefusal: (optional) => b.stopRefusal(optional),
+    ledger: undefined,
   };
   return { m, log };
 }
@@ -519,5 +521,76 @@ describe("Meter: a loop's ledger", () => {
     const mt = meter([reply()]);
     await mt.run(req, sdk(mt.fetch, { read: async (res) => ((m.ledger = undefined), JSON.parse(await res.text()) as Turn) }));
     expect(log.filter((l) => l.startsWith("settled"))).toHaveLength(1);
+  });
+});
+
+// Release 13a plan, part 2c, piece 1 (its D4): the real budget, which gives the ledger of the loop a request is made in.
+describe("Meter: a request made inside a loop's work", () => {
+  // `send`: one call of `id`'s through a meter on `b`. `loop`: a loop's context on `b`, the kinds of row its ledger wrote
+  // and what its stop was told, its limits being the budget's own (the plan's D3).
+  const send = async (b: Budget, id = OPUS) => {
+    const meter = new Meter(b, id, fakeFetch({ [URL1]: [reply()] }).fetch);
+    await meter.run(req, sdk(meter.fetch));
+  };
+  function loop(b: Budget) {
+    const rows: string[] = [];
+    const stops: string[] = [];
+    const ledger = new Ledger({
+      add: (row) => rows.push(row.row),
+      time: () => 0,
+      stop: (reason) => stops.push(reason),
+      limits: () => {
+        const { time, requests, cost } = b.snapshot();
+        return { time: time.max, requests: requests.max, cost: cost.max };
+      },
+    });
+    ledger.ready();
+    const context: LoopContext = { kind: "until", ledger, budget: b };
+    return { rows, stops, ledger, context };
+  }
+
+  it("writes its two rows to that loop's ledger, and one made outside writes none", async () => {
+    const b = new Budget();
+    const l = loop(b);
+    await send(b);
+    expect(l.rows).toEqual([]);
+    await inLoop(l.context, () => send(b));
+    expect(l.rows).toEqual(["sent", "settled"]);
+    await send(b);
+    expect([l.rows, b.snapshot().requests.used]).toEqual([["sent", "settled"], 3]);
+  });
+
+  it("writes its rows to a ledger set outright on the budget, as -p sets it, not to the loop's it is in", async () => {
+    const b = new Budget();
+    const [set, l] = [loop(b), loop(b)];
+    b.ledger = set.ledger;
+    await inLoop(l.context, () => send(b));
+    expect([set.rows, l.rows]).toEqual([["sent", "settled"], []]);
+    b.ledger = undefined;
+    await inLoop(l.context, () => send(b));
+    expect([set.rows, l.rows]).toEqual([["sent", "settled"], ["sent", "settled"]]);
+  });
+
+  it("writes no row when it is another budget's, made inside the loop's work", async () => {
+    const l = loop(new Budget());
+    const other = await inLoop(l.context, async () => {
+      const made = new Budget();
+      await send(made);
+      return made;
+    });
+    expect([l.rows, other.snapshot().requests.used]).toEqual([[], 1]);
+  });
+
+  it("blocks the loop's ledger by costing nothing under a cost limit alone, and one made outside does not", async () => {
+    const b = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const l = loop(b);
+    await send(b, "ollama:llama3");
+    expect([l.ledger.blocked, l.stops]).toEqual([undefined, []]);
+    await inLoop(l.context, () => send(b, "ollama:llama3"));
+    expect([l.ledger.blocked, l.stops]).toEqual(["free", ["free"]]);
+    // The loop's next one is refused; one made outside still goes.
+    expect(await inLoop(l.context, () => send(b)).catch((e: unknown) => e)).toBeInstanceOf(LedgerBlocked);
+    await send(b);
+    expect(l.rows).toEqual(["sent", "settled"]);
   });
 });
