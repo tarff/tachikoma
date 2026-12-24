@@ -1995,7 +1995,9 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     onTestFinished(() => chmodSync(record, 0o666));
     const r = h.resume([id, "--max-rounds", "2"]);
     expect([await r.closed, r.stdout()]).toEqual([1, ""]);
-    expect(errorIn(r.stderr().trimEnd(), recordNotWritten)).toContain(record); // that line alone
+    const shown = lines(r.stderr());
+    expect(shown).toHaveLength(1); // that line alone
+    expect(errorIn(shown[0], recordNotWritten)).toContain(record);
     expect([readFileSync(record, "utf8"), mended(), h.sent.length, checksRun(h)]).toEqual([before, [""], 1, 1]);
   });
 
