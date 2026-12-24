@@ -18,7 +18,7 @@ import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
   carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyOf, LOOP_IN_PRINT,
-  LOOP_USAGE, loopFinished, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
+  containerStays, LOOP_USAGE, loopFinished, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
@@ -29,6 +29,7 @@ import { mergeUnderWay, mergeUndone } from "../src/core/writerText.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
+import { NOT_RUNNING } from "../src/sandbox/image.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { startLog } from "../src/sandbox/mergeLog.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
@@ -1943,6 +1944,79 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(lines(r.stderr())).toEqual(["Starting the sandbox...", expect.stringContaining("made-up failure.")]);
     expect([loop.left(), copies(h), h.sent.length]).toEqual([before, [loop.id], 1]);
     expect(loop.calls()).toContainEqual(["start begun"]);
+  });
+
+  // Release 13a, part 2b, piece 22: a launch that ends before the loop runs again leaves the copy, the user's edit in it, the record
+  // and the conversation as they were, so the loop can be carried on once the cause is gone.
+  describe("a resume in copy mode that fails", () => {
+    const STARTING = "Starting the sandbox...";
+    const without = (h: Harness, name: string) => rmSync(path.join(h.top, "box", name)); // Docker no longer does this
+    const kinds = (texts: string[]) => texts.filter(Boolean).map((line) => (JSON.parse(line) as { t: string }).t);
+
+    // The conversation was opened meanwhile by another model with the sandbox off, so a loop that goes on writes in it that its own
+    // model and sandbox are back. A crash then tore its last line, which is mended at each opening.
+    it("resume: Docker fails on a torn session, and nothing is kept", async () => {
+      const h = await harness();
+      const { id, tree, left: all, calls } = await copyOutOfRounds(h, 0);
+      const conversation = path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`);
+      const at = new Date().toISOString();
+      const other = [{ t: "lead", at, lead: "openai:other" }, { t: "system", at, system: "another", box: false, setup: { sandbox: "off", git: "none" } }];
+      appendFileSync(conversation, other.map((line) => `${JSON.stringify(line)}\n`).join(""));
+      const { mended } = tear(conversation);
+      const [copy, record] = all();
+      h.box("name-taken");
+      const r = h.resume([id, "--max-rounds", "2"]);
+      expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+      expect(lines(r.stderr())).toEqual([STARTING, expect.stringContaining("is already in use by container")]);
+      expect([tree(), all()[1], mended(), h.sent.length]).toEqual([copy, record, [""], 1]);
+      without(h, "name-taken");
+      // The raised limit was not kept, so the loop has none left until it is typed again.
+      const [before, asked] = [all(), calls().length];
+      expect(await answer(h.resume([id]))).toEqual([1, "", `${nothingLeft(id, "rounds", "1", "1", "2")}\n`]);
+      expect([all(), calls().length]).toEqual([before, asked]);
+      const on = h.resume([id, "--max-rounds", "2"]);
+      expect([await on.closed, on.stdout()]).toEqual([0, "done\n"]);
+      expect(lines(on.stderr())).toEqual(expect.arrayContaining([carryingOn(id, 2, 2), checkLine(2, 2, "passed")]));
+      expect([tree(), kinds(mended()).slice(0, 3), h.sent.length]).toEqual([copy, ["lead", "system", "message"], 2]);
+    });
+
+    // First the line and code of any launch (tests/cli.test.ts has them), with Docker asked only whether it runs; then the container an
+    // earlier run may have left still has the copy, so no other starts over it.
+    it("resume: Docker is not running, then the removal fails", async () => {
+      const h = await harness();
+      const loop = await copyOutOfRounds(h);
+      const before = loop.left();
+      h.box("down");
+      expect(await answer(h.resume([loop.id, "--max-rounds", "2"]))).toEqual([1, "", `${NOT_RUNNING}\n`]);
+      expect([loop.left(), loop.calls().map(([verb]) => verb)]).toEqual([before, ["version"]]);
+      without(h, "down");
+      h.box("rm-fails");
+      const line = containerStays(loop.id, "docker: Error response from daemon: made-up failure to remove.");
+      expect(await answer(h.resume([loop.id, "--max-rounds", "2"]))).toEqual([1, "", `${STARTING}\n${line}\n`]);
+      expect([loop.left(), h.sent.length]).toEqual([before, 1]);
+      expect(loop.calls().filter(([verb]) => verb === "rm" || verb === "run")).toEqual([["rm", "-f", `tachikoma-loop-${loop.id}`]]);
+    });
+
+    it("resume: Ctrl-C while the box starts", async () => {
+      const h = await harness();
+      const loop = await copyOutOfRounds(h, 0);
+      const before = loop.left();
+      h.box("hold-start");
+      const r = h.resume([loop.id, "--max-rounds", "2"]);
+      await h.until(() => expect(loop.calls()).toContainEqual(["start begun"]));
+      h.ctrlC();
+      expect(await answer(r)).toEqual([CTRL_C, "", `${STARTING}\n`]);
+      expect([loop.left(), h.sent.length]).toEqual([before, 1]);
+      rmSync(path.join(h.top, "ctrl-c")); // or the next launch would be pressed too
+      without(h, "hold-start");
+      const on = h.resume([loop.id, "--max-rounds", "2"]);
+      expect([await on.closed, on.stdout()]).toEqual([0, "done\n"]);
+      expect(lines(on.stderr())).toEqual(expect.arrayContaining([carryingOn(loop.id, 2, 2), checkLine(2, 2, "passed")]));
+      expect([loop.tree(), records(h), h.sent.length]).toEqual([before[0], [], 2]);
+      // Docker may have made the container whose start was cut off, so it is removed by its name before the next start.
+      const box = `tachikoma-loop-${loop.id}`;
+      expect(loop.calls().flatMap((c) => (c[0] === "rm" ? [c.at(-1)] : c[0] === "run" ? ["run"] : []))).toEqual([box, "run", box, "run", "b0x"]);
+    });
   });
 
   it("resume: copy mode, a merge cut short is undone first, and said", async () => {
