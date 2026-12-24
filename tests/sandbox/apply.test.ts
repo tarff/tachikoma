@@ -991,6 +991,47 @@ describe("a copy's file that changed after it was applied", () => {
     expect(await paths(w)).toEqual([]);
   });
 
+  it("is not listed for ever when a crash cut its delete and a folder was put at its path since", async () => {
+    const w = world({});
+    w.box("new", "one\n");
+    await applyAll(w);
+    gone(w, "new");
+    w.box("new/in.txt", "in\n");
+    const [deleted] = (await review(w)).changes;
+    await expect(applyChange(deleted!, w.ctx, false, { step: crashAt("done") })).rejects.toThrow("crash");
+    await applyAll(w);
+    expect(w.read("new/in.txt")).toBe("in\n");
+    expect(await paths(w)).toEqual([]);
+  });
+
+  it("is taken as deleted while the user's own folder is at its path, its first delete never made, and is listed once the file is back", async () => {
+    const w = world({ "a.txt": "a\n" });
+    gone(w, "a.txt");
+    await expect(applyChange(await w.change("a.txt"), w.ctx, false, { step: crashAt("rename") })).rejects.toThrow("crash");
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+    unlinkSync(w.at("a.txt"));
+    w.user("a.txt/mine.txt", "the user's\n");
+    expect(await paths(w)).toEqual([]);
+    expect(await applyAll(w)).toEqual([]);
+    expect(w.read("a.txt/mine.txt")).toBe("the user's\n");
+    rmTree(w.at("a.txt"));
+    w.user("a.txt", "a\n");
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+  });
+
+  it("is still listed, and nothing done through it, when a link to a folder is where a delete was begun", async () => {
+    const w = world({ "a.txt": "a\n" });
+    gone(w, "a.txt");
+    await expect(applyChange(await w.change("a.txt"), w.ctx, false, { step: crashAt("done") })).rejects.toThrow("crash");
+    writeFileSync(path.join(w.outside, "kept.txt"), "outside\n");
+    symlinkSync(w.outside, w.at("a.txt"), "junction");
+    expect(await appliedSoFar("s1", w.data)).toEqual([{ path: "a.txt", result: "conflict", why: "changed since" }]);
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+    expect((await applyAll(w)).map((o) => o.result)).toEqual(["refused"]);
+    expect(lstatSync(w.at("a.txt")).isSymbolicLink()).toBe(true);
+    expect(readdirSync(w.outside)).toEqual(["kept.txt"]);
+  });
+
   it("is not looked for through a link whose name differs from its folder's only in letter case", async () => {
     const w = world({});
     w.box("new/x.txt", "one\n");

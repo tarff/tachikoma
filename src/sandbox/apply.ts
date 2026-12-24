@@ -276,7 +276,11 @@ const heldAs = (now: Now) => (now.kind === "file" ? marked(now.sha256, now.exec)
 // The same of the copy's file of a change, `file`. A deleted one is not looked for: where names differ only in letter
 // case, a disk that ignores it gives the file of the new name, which the box added, for the old.
 const heldIn = async (file: string, c: Change) => (c.kind === "deleted" ? "" : heldAs(await stateOf(file)));
-// In heldAs's place where a log cannot tell it: nothing is held as this, so the path is listed, and is a conflict.
+// In heldAs's place where the log cannot tell what the project was last given: an apply after the first was begun and not
+// logged done, as after a crash or when another program held the file open, and the user changed the file since. Nothing
+// is held as this, so the path stays listed, also with the copy's file as the snapshot had it, and is a conflict, which a
+// merge marks line by line. Taken as never applied, a merge from the snapshot would say "applied" and leave out a line
+// the copy put back.
 const UNTOLD = "?";
 
 // The permission bits of the file apply writes, set only as it is made (no file's permissions are ever changed after):
@@ -460,8 +464,9 @@ export async function appliedSoFar(session: string, data = dataDir()): Promise<O
 }
 
 // appliedSoFar's outcomes, each with what the copy held when the project was last given it (`copy`, heldAs): none when
-// nothing was applied or the row is an earlier version's, which does not say, and UNTOLD when a later apply was begun and
-// it cannot be told whether it was finished. A later apply that never happened leaves the earlier one's outcome.
+// nothing was applied or the row is an earlier version's, which does not say, and UNTOLD when a later apply was begun
+// and, after a crash or a failure, never logged done, and the file now holds neither what was there before it nor what it
+// was to put there. A later apply that never happened leaves the earlier one's outcome.
 async function begunSoFar(session: string, data: string): Promise<{ outcome: Outcome; copy?: string }[]> {
   const copies = path.join(data, "copies", session);
   const text = await readFile(path.join(copies, "applied.jsonl"), "utf8").catch(missing);
@@ -484,7 +489,8 @@ async function begunSoFar(session: string, data: string): Promise<{ outcome: Out
     }
     const file = path.join(root, ...rel.split("/"));
     const st = await lstat(file).catch(missing);
-    const now = !st ? "" : st.isFile() ? await hashFile(file) : undefined;
+    // A folder where a delete was begun: the file is gone, whoever took it away. A link there is not a folder.
+    const now = !st || (row.after === "" && st.isDirectory()) ? "" : st.isFile() ? await hashFile(file) : undefined;
     if (now === row.after) out.push({ outcome: { path: rel, result: "applied" }, copy: row.copy });
     else if (now === row.before && done) out.push({ outcome: { path: rel, result: "applied" }, copy: done.copy });
     else if (now === row.before) out.push({ outcome: { path: rel, result: "skipped", why: NOT_APPLIED } });
