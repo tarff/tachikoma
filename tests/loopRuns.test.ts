@@ -18,7 +18,7 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
   loopFinished, loopNotStarted, NEEDS_COMMAND,
-  NEEDS_LIMIT, noRequest, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
+  NEEDS_LIMIT, noRequest, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
@@ -1406,6 +1406,24 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect([await r.closed, h.sent.length, said(r, recordNotWritten)]).toEqual([1, 1, 1]);
     expect(loopEvents(r)).toEqual([{ ended: "record", resume: id }]);
     expect(left(h).state).toMatchObject({ ended: "notWritten", totals: [{ how: "notWritten", used: { requests: 1, unknown: 1 } }] });
+  });
+
+  // The line says that the record was kept, so nothing may be written to it after that.
+  it("every: the loop's record is damaged in a round, and kept as it is", async () => {
+    let answer!: (reply: Reply) => void;
+    const h = await harness(() => new Promise<Reply>((resolve) => (answer = resolve)));
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id } = left(h);
+    const file = recordFile(recordFolder(loops(h), id));
+    const damaged = `damaged\n${readFileSync(file, "utf8")}`;
+    writeFileSync(file, damaged);
+    answer({ text: "done" });
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([1, "done\n", 1]);
+    const [line, ...more] = lines(r.stderr());
+    errorIn(line, (error) => recordNotRead(id, error));
+    expect(more).toEqual([notFinished(id)]);
+    expect(readFileSync(file, "utf8")).toBe(damaged);
   });
 
   // Each reaches the loop's process alone, so its round only loses the channel, and the loop's process waits until it has ended.
