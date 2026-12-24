@@ -1562,10 +1562,16 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect(roundsLeft(h, id)).toEqual([]);
   });
 
-  // Windows may end the round with its loop's process, before it can write its ending (answers.md item 40).
+  // The round must see by itself that its loop has gone. Windows would end it with the loop's process (answers.md item 40), so here
+  // it is started detached, which keeps it from that. One that goes on is ended by the harness, by the id it wrote down.
   it("every: the loop's process is killed in a round", async () => {
     const h = await harness(() => new Promise<Reply>(() => {}));
-    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"]);
+    const module = imported(`import child from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      const { spawn } = child;
+      child.spawn = (file, args, o) => spawn(file, args, o?.env?.TACHI_LOOP_ROUND ? { ...o, detached: true } : o);
+      syncBuiltinESMExports();`);
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"], { imports: [module] });
     await h.until(() => expect(h.sent).toHaveLength(1));
     const { id, round, pid } = running(h);
     const exited = new Promise((resolve) => r.child.on("exit", (_code, sig) => resolve(sig)));
@@ -1574,6 +1580,6 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     await h.until(() => expect(alive(pid)).toBe(false));
     expect([h.sent.length, underLock(h, id, () => "taken")]).toEqual([1, "taken"]);
     expect(left(h).state).toMatchObject({ state: "unfinished", ended: "cutOff", uncounted: [round], totals: [] });
-    expect([null, { how: "loopGone", reason: null }]).toContainEqual(running(h).ended);
+    expect(running(h).ended).toEqual({ how: "loopGone", reason: null });
   });
 });
