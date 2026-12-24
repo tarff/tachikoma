@@ -27,9 +27,9 @@ export function loopArgs(line: string): LoopArgs {
   for (let flag = FLAG.exec(rest); flag; flag = FLAG.exec(rest)) {
     const name = flag[1] as keyof typeof typed;
     rest = rest.slice(flag[0].length);
-    // Another flag where the value belongs: the value is missing.
+    // A flag where the value belongs, a mistyped one too: the value is missing. A command that begins with -- goes in quotes.
     const quoted = name === "until" && /^["']/.test(rest);
-    const value = FLAG.test(rest) ? [""] : (quoted ? QUOTED : /^\S*/).exec(rest);
+    const value = rest.startsWith("--") ? [""] : (quoted ? QUOTED : /^\S*/).exec(rest);
     if (!value) return { refused: WINDOW_USAGE };
     typed[name] = quoted ? value[2]!.replaceAll(`\\${value[1]}`, value[1]!) : value[0]!;
     rest = rest.slice(value[0]!.length).trimStart();
