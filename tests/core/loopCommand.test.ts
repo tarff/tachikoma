@@ -1,32 +1,36 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync,
+  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
-import { findLoop, listLoops, loopArgs, loopIds, readById, resumeLimits } from "../../src/core/loopCommand.js";
-import { lockFolder, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
+import { diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, resumeLimits } from "../../src/core/loopCommand.js";
+import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
   type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
+import { sessionsDir } from "../../src/core/sessions.js";
+import { Transcript } from "../../src/core/transcript.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { when } from "../../src/sandbox/copies.js";
 import { tempDir } from "../helpers.js";
 
-// What a test does just before a folder is listed or a file's date is asked, as another process could at that moment.
-const fs = vi.hoisted(() => ({ before: undefined as ((call: "readdirSync" | "lstatSync", at: string) => void) | undefined }));
+// What a test does just before a folder is listed, a file is read or its date is asked, as another process could at that moment.
+type Told = "readdirSync" | "lstatSync" | "readFileSync";
+const fs = vi.hoisted(() => ({ before: undefined as ((call: Told, at: string) => void) | undefined }));
 vi.mock("node:fs", async (original) => {
   const real = await original<typeof import("node:fs")>();
-  const told = (call: "readdirSync" | "lstatSync") => (at: string, ...rest: unknown[]) => {
+  const told = (call: Told) => (at: string, ...rest: unknown[]) => {
     fs.before?.(call, at);
     return (real[call] as (...args: unknown[]) => unknown)(at, ...rest);
   };
-  return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync") };
+  return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync"), readFileSync: told("readFileSync") };
 });
 
-// Release 13a plan of part 2b, pieces 2, 4 and 5. The records are written here by hand, each test's in a data folder of its own.
+// Release 13a plan of part 2b, pieces 2, 4, 5 and 7. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -825,5 +829,262 @@ describe("the limits a loop is carried on with", () => {
         expect(resume(more, 0, models)).toMatchObject({ limits: { ...NO_LIMITS, cost: 100, ...more } });
     }
     expect(resume()).toEqual(on(id, { cost: 100 }, 1, "1"));
+  });
+});
+
+describe("what an until-done loop needs on disk", () => {
+  const OTHER = "a1b2c3d4-0000-4000-8000-00000000abcd";
+  const GONE = (id: string) => ({ refused: `Loop ${id} cannot be carried on: its saved session is gone.` }); // W37
+  const DISCARDED = (id: string) => ({ refused: `Loop ${id} cannot be carried on: its copy was discarded.` }); // W32
+  // W33
+  const APPLIED = (id: string) => ({
+    refused: `Loop ${id} cannot be carried on: a review began to apply its copy, so later edits to those files might never be shown. The copy stays for tachi review ${id}.`,
+  });
+  const link = (to: string, at: string) => symlinkSync(to, at, "junction");
+  const cut = (at: string) => rmSync(at, { recursive: true });
+
+  // A session's file as Tachikoma writes one, with one prompt.
+  function conversation(file: string, id: string, project: string): void {
+    const saved = new Transcript(file, path.join(path.dirname(file), id, "pictures"), { inherits: true });
+    saved.write({ t: "start", v: 1, id, project, lead: "openai:a", version: "0.13.0", print: true, system: "Be brief.", tools: [] });
+    saved.write({ t: "message", message: { role: "user", parts: [{ type: "text", text: "fix the tests" }] } });
+    expect(saved.failed).toBeNull();
+  }
+  // An unfinished loop with all it needs: its record, its conversation and, in copy mode, its copy. Beside them a folder that
+  // is not the loop's, for links to lead to, with a marker and what would pass for the loop's copy.
+  function made(sandbox: LoopOptions["sandbox"] = "copy", root?: string) {
+    const dir = realpathSync.native(tempDir("tachi-loopdisk-"));
+    const project = root ?? path.join(dir, "project");
+    if (!root) mkdirSync(project);
+    const data = path.join(dir, "data");
+    const loops = loopsDir(project, data);
+    const id = loop(loops, { options: { ...OPTIONS, sandbox } });
+    const sessions = sessionsDir(project, data);
+    const file = path.join(sessions, `${id}.jsonl`);
+    conversation(file, id, project);
+    const copy = path.join(data, "copies", id);
+    const manifest = { session: id, pid: 0, root: project, at: "2026-12-24T00:00:00.000Z", entries: {}, leftOut: [] };
+    const aside = path.join(dir, "aside");
+    for (const folder of sandbox === "copy" ? [copy, aside] : [aside]) {
+      for (const part of ["base", "work"]) mkdirSync(path.join(folder, part), { recursive: true });
+      writeFileSync(path.join(folder, "work", "a.txt"), "edited\n");
+      writeFileSync(path.join(folder, "manifest.json"), JSON.stringify(manifest));
+    }
+    writeFileSync(path.join(aside, "marker"), "not the loop's\n");
+    return { dir, project, data, loops, id, sessions, file, copy, manifest, aside, at: (name: string) => path.join(copy, name) };
+  }
+  type Made = ReturnType<typeof made>;
+  // The answer, with everything in the test's folder as before.
+  function asked(m: Made, loops = m.loops) {
+    const state = readById(loops, m.id) as LoopState;
+    expect(state.state).toBe("unfinished");
+    const before = under(m.dir);
+    const answer = diskRefusal(loops, state);
+    expect(under(m.dir)).toEqual(before);
+    return answer;
+  }
+  // The folder moved away and a link in its place, which leads nowhere until `back` puts the folder where it leads.
+  function linkedAway(m: Made, folder: string): { back: () => void } {
+    const [away, elsewhere] = [path.join(m.dir, "away"), path.join(m.dir, "elsewhere")];
+    renameSync(folder, elsewhere);
+    link(away, folder);
+    return { back: () => renameSync(elsewhere, away) };
+  }
+  // The first line of the loop's session's file, changed.
+  function first(m: Made, over: object): void {
+    const [line, ...rest] = readFileSync(m.file, "utf8").split("\n");
+    writeFileSync(m.file, [JSON.stringify({ ...JSON.parse(line!), ...over }), ...rest].join("\n"));
+  }
+  afterEach(() => {
+    fs.before = undefined;
+  });
+
+  it.each(["copy", "live", "off"] as const)("is all there for a loop with the sandbox set to %s", (sandbox) => {
+    const m = made(sandbox);
+    expect(existsSync(m.copy)).toBe(sandbox === "copy");
+    expect(asked(m)).toBeUndefined();
+  });
+
+  it("is all there through a data folder, or a folder of Tachikoma's own in it, that is a link", () => {
+    for (const folder of [(m: Made) => path.join(m.data, "sessions"), (m: Made) => m.sessions, (m: Made) => path.join(m.data, "copies")]) {
+      const m = made();
+      linkedAway(m, folder(m)).back();
+      expect(asked(m)).toBeUndefined();
+    }
+    const m = made();
+    const data = path.join(m.dir, "data link");
+    link(m.data, data);
+    expect(asked(m, loopsDir(m.project, data))).toBeUndefined();
+  });
+
+  it("is all there when the conversation names the project folder by another route, and when a later line of it is damaged", () => {
+    const m = made();
+    const route = path.join(m.dir, "route");
+    link(m.project, route);
+    first(m, { project: route });
+    writeFileSync(m.file, `${readFileSync(m.file, "utf8")}not a line\n{"t":"mess`);
+    expect(asked(m)).toBeUndefined();
+  });
+
+  describe.each(["copy", "off"] as const)("the conversation, with the sandbox set to %s", (sandbox) => {
+    it.each<[string, (m: Made) => void]>([
+      ["there is no folder of sessions", (m) => cut(path.join(m.data, "sessions"))],
+      ["the project has none", (m) => cut(m.sessions)],
+      ["its file is not there", (m) => rmSync(m.file)],
+      ["its file has another session's name", (m) => renameSync(m.file, path.join(m.sessions, `${OTHER}.jsonl`))],
+      ["a folder is in its file's place", (m) => {
+        rmSync(m.file);
+        mkdirSync(m.file);
+      }],
+      ["its file is a link to a folder", (m) => {
+        rmSync(m.file);
+        link(m.aside, m.file);
+      }],
+      ["its file is a link that leads nowhere", (m) => {
+        rmSync(m.file);
+        link(path.join(m.dir, "nowhere"), m.file);
+      }],
+      ["its file is empty", (m) => writeFileSync(m.file, "")],
+      ["its first line is damaged", (m) => writeFileSync(m.file, readFileSync(m.file, "utf8").slice(1))],
+      ["its first line is missing", (m) => writeFileSync(m.file, readFileSync(m.file, "utf8").split("\n").slice(1).join("\n"))],
+      ["its file is another session's, copied under the loop's id", (m) => {
+        rmSync(m.file);
+        conversation(m.file, OTHER, m.project);
+      }],
+      ["its first line names the loop in other letters", (m) => first(m, { id: m.id.toUpperCase() })],
+      ["its first line names another project folder", (m) => first(m, { project: m.aside })],
+      ["its first line names a project folder that is not there", (m) => first(m, { project: path.join(m.dir, "nowhere") })],
+    ])("is gone when %s", (_, change) => {
+      const m = made(sandbox);
+      change(m);
+      expect(asked(m)).toEqual(GONE(m.id));
+    });
+  });
+
+  it("is a conversation that is gone when its file is a link to a file", (ctx) => {
+    const m = made();
+    renameSync(m.file, path.join(m.aside, "session.jsonl"));
+    try {
+      symlinkSync(path.join(m.aside, "session.jsonl"), m.file, "file");
+    } catch {
+      return ctx.skip("this machine cannot make a link to a file without more rights");
+    }
+    expect(asked(m)).toEqual(GONE(m.id));
+  });
+
+  // Such a path leads to whatever folder Tachikoma runs in, so it says nothing of whose conversation this is.
+  it.each(["", "."])("is a conversation that is gone when its project folder is %j, though Tachikoma runs in that project", (project) => {
+    const m = made("off", process.cwd());
+    expect(asked(m)).toBeUndefined();
+    first(m, { project });
+    expect(asked(m)).toEqual(GONE(m.id));
+  });
+
+  // What copyOfLoop (tests/sandbox/copies.test.ts) says "none" or "notThisLoops" of.
+  const says = (m: Made, over: object) => writeFileSync(m.at("manifest.json"), JSON.stringify({ ...m.manifest, ...over }));
+  const inPlaceOf = (name: string, put: (m: Made, at: string) => void) => (m: Made) => {
+    cut(m.at(name));
+    put(m, m.at(name));
+  };
+  it.each<[string, (m: Made) => void]>([
+    ["there is no folder of copies", (m) => cut(path.join(m.data, "copies"))],
+    ["there is no copy of its name", (m) => cut(m.copy)],
+    ["its copy has no manifest", (m) => rmSync(m.at("manifest.json"))],
+    ["its copy's manifest names another session", (m) => says(m, { session: OTHER })],
+    ["its copy's manifest names another project folder", (m) => says(m, { root: m.aside })],
+    ["its copy's manifest names no full path", (m) => says(m, { root: "." })],
+    ["its copy's manifest lacks what the review needs", (m) => says(m, { entries: null })],
+    ["its copy's manifest is damaged", (m) => writeFileSync(m.at("manifest.json"), '{"session":')],
+    ["its copy's manifest is a link", inPlaceOf("manifest.json", (m, at) => link(m.aside, at))],
+    ["its copy's manifest is a folder", inPlaceOf("manifest.json", (_, at) => mkdirSync(at))],
+    ["its copy's work folder is a link", inPlaceOf("work", (m, at) => link(path.join(m.aside, "work"), at))],
+    ["its copy's work folder is a link that leads nowhere", inPlaceOf("work", (m, at) => link(path.join(m.dir, "nowhere"), at))],
+    ["its copy's work folder is a file", inPlaceOf("work", (_, at) => writeFileSync(at, "a file"))],
+    ["its copy has no work folder", (m) => cut(m.at("work"))],
+    ["its copy's work folder has other letters", (m) => renameSync(m.at("work"), m.at("Work"))],
+    ["its copy is a link", inPlaceOf(".", (m) => link(m.aside, m.copy))],
+    ["its copy is a link that leads nowhere", inPlaceOf(".", (m) => link(path.join(m.dir, "nowhere"), m.copy))],
+    ["its copy is a file", inPlaceOf(".", (m) => writeFileSync(m.copy, "a file"))],
+  ])("is a copy that was discarded when %s", (_, change) => {
+    const m = made();
+    change(m);
+    expect(asked(m)).toEqual(DISCARDED(m.id));
+  });
+
+  it.each<[string, (m: Made) => void]>([
+    ["has one row", (m) => writeFileSync(m.at("applied.jsonl"), '{"path":"a.txt","state":"pending","before":"1","after":"2"}\n')],
+    ["is empty", (m) => writeFileSync(m.at("applied.jsonl"), "")],
+    ["is torn", (m) => writeFileSync(m.at("applied.jsonl"), '{"path":"a.t')],
+    ["is a link that leads nowhere", (m) => link(path.join(m.dir, "nowhere"), m.at("applied.jsonl"))],
+    ["has other letters", (m) => writeFileSync(m.at("Applied.jsonl"), "")],
+  ])("is a copy that a review began to apply when the file of what was applied %s", (_, change) => {
+    const m = made();
+    change(m);
+    expect(asked(m)).toEqual(APPLIED(m.id));
+  });
+
+  it("is looked at in order: the conversation, the copy, then a begun review", () => {
+    const m = made();
+    writeFileSync(m.at("applied.jsonl"), "");
+    says(m, { session: OTHER });
+    const text = readFileSync(m.file, "utf8");
+    rmSync(m.file);
+    expect(asked(m)).toEqual(GONE(m.id));
+    writeFileSync(m.file, text);
+    expect(asked(m)).toEqual(DISCARDED(m.id));
+    says(m, {});
+    expect(asked(m)).toEqual(APPLIED(m.id));
+  });
+
+  it.each(["live", "off"] as const)("is the conversation alone with the sandbox set to %s, whatever is among the copies", (sandbox) => {
+    const m = made(sandbox);
+    mkdirSync(m.copy, { recursive: true });
+    writeFileSync(m.at("applied.jsonl"), "");
+    expect(asked(m)).toBeUndefined();
+    linkedAway(m, path.join(m.data, "copies"));
+    expect(asked(m)).toBeUndefined();
+  });
+
+  // The system's own line, which names the folder that could not be listed.
+  const outOfReach = (folder: string) => ({ refused: `ENOENT: no such file or directory, scandir '${folder}'` });
+
+  it.each<[string, (m: Made) => string]>([
+    ["the folder of sessions", (m) => path.join(m.data, "sessions")],
+    ["the project's folder of sessions", (m) => m.sessions],
+  ])("is not said to be gone while %s is a link whose place is away: the system's line is given", (_, folder) => {
+    for (const sandbox of ["copy", "off"] as const) {
+      const m = made(sandbox);
+      const { back } = linkedAway(m, folder(m));
+      expect(asked(m)).toEqual(outOfReach(folder(m)));
+      back();
+      expect(asked(m)).toBeUndefined();
+    }
+  });
+
+  it("is not said to be discarded while the folder of copies is a link whose place is away: the system's line is given", () => {
+    const m = made();
+    const { back } = linkedAway(m, path.join(m.data, "copies"));
+    expect(asked(m)).toEqual(outOfReach(path.join(m.data, "copies")));
+    back();
+    expect(asked(m)).toBeUndefined();
+  });
+
+  // `nth`: which look at that path fails, or every one.
+  it.each<[string, "readdirSync" | "readFileSync", (m: Made) => string, number?]>([
+    ["the folder of sessions cannot be listed", "readdirSync", (m) => m.sessions],
+    ["the conversation cannot be read", "readFileSync", (m) => m.file],
+    ["the copy's folder cannot be listed", "readdirSync", (m) => m.copy],
+    ["the copy's folder can no longer be listed for a begun review", "readdirSync", (m) => m.copy, 2],
+  ])("gives the system's line when %s", (_, call, where, nth) => {
+    const m = made();
+    const state = readById(m.loops, m.id) as LoopState;
+    let looks = 0;
+    fs.before = (now, at) => {
+      if (now !== call || at !== where(m) || (++looks !== nth && nth)) return;
+      throw Object.assign(new Error("EPERM: made-up refusal"), { code: "EPERM" });
+    };
+    expect(diskRefusal(m.loops, state)).toEqual({ refused: "EPERM: made-up refusal" });
+    fs.before = undefined;
+    expect(asked(m)).toBeUndefined();
   });
 });

@@ -1,18 +1,19 @@
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
-import { when } from "../sandbox/copies.js";
+import { copyOfLoop, listed, when } from "../sandbox/copies.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "./budgetText.js";
-import { lockFolder, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
 import { tidyLoop } from "./loopOwner.js";
 import { foldersIn, type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
 import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRules.js";
 import {
-  carryingOn, costAlone, HOW, inUse, limitFigures, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow, NEEDS_LIMIT, NO_LOOPS,
-  noSuchLoop, nothingLeft, onHold, parseRounds, sharedName, unreadRow,
+  carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow,
+  NEEDS_LIMIT, NO_LOOPS, noSuchLoop, nothingLeft, onHold, parseRounds, sessionGone, sharedName, unreadRow,
 } from "./loopText.js";
 import { visible } from "./permissions.js";
 import { lookInto } from "./timerLoop.js";
+import { readOutline, sessionPaths } from "./transcript.js";
 import { errorText } from "./types.js";
 
 // The parts of `tachi loop` and `tachi loop resume` (release 13a, the plan of its part 2b). `loops` is the project's folder
@@ -182,4 +183,36 @@ export function resumeLimits(
   const model = localUnderCostAlone(limits, models);
   if (model !== undefined) return { refused: costAlone(FLAG_NAMES.cost, model) };
   return { limits, round, line: carryingOn(id, round, limits.rounds ?? undefined) };
+}
+
+// Why an until-done loop cannot be carried on with what is on disk, or undefined when it can: its conversation, then with a
+// sandbox that copies the project its copy, which no review may have begun to apply. `loops` is what loopsDir gives. Nothing
+// is changed. Only what is seen not to be there is said to be gone; whatever cannot be looked at, as when a folder is a link
+// whose place is away, gives the system's own line. The lines name the loop by its id and are not escaped.
+export function diskRefusal(loops: string, loop: LoopState): { refused: string } | undefined {
+  const { id, options } = loop.start;
+  const data = path.dirname(path.dirname(loops)); // spelled as in `loops`, which copyOfLoop compares as text
+  try {
+    if (!hasConversation(data, loops, id)) return { refused: sessionGone(id) };
+    if (options.sandbox !== "copy") return undefined;
+    const copy = copyOfLoop(data, loops, id);
+    if (typeof copy === "string") return { refused: copyDiscarded(id) };
+    // The review's list of what it applied (src/sandbox/apply.ts), in any letter case, as on Windows each leads there.
+    const begun = listed(copy.folder, data).some((e) => e.name.toLowerCase() === "applied.jsonl");
+    return begun ? { refused: copyApplied(id) } : undefined;
+  } catch (err) {
+    return { refused: errorText(err) };
+  }
+}
+
+// Whether the loop's session is there as an ordinary file whose first line names this loop and a project with this folder of
+// loops. Throws when that cannot be seen.
+function hasConversation(data: string, loops: string, id: string): boolean {
+  const sessions = path.join(data, "sessions", path.basename(loops)); // named as its folder of loops is
+  if (!listed(sessions, data).find((e) => e.name === `${id}.jsonl`)?.isFile()) return false;
+  const { file } = sessionPaths(sessions, id);
+  const start = readOutline(file)?.start;
+  if (!start) readFileSync(file); // throws for one that cannot be read, which readOutline does not tell from a damaged one
+  // A path that is not a full one leads to wherever Tachikoma runs, so it names no project.
+  return start?.id === id && path.isAbsolute(start.project) && loopsDir(start.project, data) === loops;
 }
