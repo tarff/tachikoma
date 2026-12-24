@@ -955,6 +955,65 @@ describe("a copy's file that changed after it was applied", () => {
     expect(names(w)).toEqual(oneName(w) ? [] : ["README.md"]);
   });
 
+  it("is kept when the copy takes back a rename in letter case whose delete was never made, skipped or the file deleted by the user", async (t) => {
+    for (const [by, from, to] of [["skip", "Readme.md", "README.md"], ["user", "Readme.md", "README.md"], ["skip", "src/a.md", "Src/a.md"]] as const) {
+      const w = world({ [from]: "a\n" });
+      needGit(t, w);
+      const [old, now] = [from.split("/")[0]!, to.split("/")[0]!];
+      rename(w, old, now);
+      if (by === "user") unlinkSync(w.at(from));
+      expect(await applyChange(await w.change(to), w.ctx, true, { env: w.env })).toEqual({ path: to, result: "applied" });
+      rename(w, now, old);
+      expect(await paths(w)).toEqual(oneName(w) ? [] : [`deleted ${to}`]);
+      // A change of the copy's after it is applied as any other.
+      w.box(from, "two\n");
+      expect(await paths(w)).toEqual(oneName(w) ? [`changed ${from}`] : [`deleted ${to}`, `changed ${from}`]);
+      await applyAll(w);
+      if (oneName(w) || by === "skip") expect(w.read(from)).toBe("two\n");
+      if (!oneName(w)) expect(existsSync(w.at(to))).toBe(false);
+    }
+  });
+
+  it("is not deleted when its name, or its folder's, in other letter case is a path to be applied by hand", async () => {
+    for (const rel of ["A.TXT", "A.TXT/in.txt"])
+      for (const ignoresCase of [true, false]) {
+        const w = world({ "a.txt": "a\n" });
+        w.ctx.manifest.ignoresCase = ignoresCase;
+        gone(w, "a.txt");
+        unlinkSync(w.at("a.txt")); // by the user, so its delete is a conflict and never begun
+        w.box(rel, "one\n");
+        expect(await applyChange(await w.change(rel), w.ctx)).toEqual({ path: rel, result: "applied" });
+        if (rel === "A.TXT") gone(w, rel);
+        else rmTree(path.join(w.ctx.work, "A.TXT"));
+        w.box("a.txt/in.txt", "one\n");
+        expect(await paths(w)).toEqual(ignoresCase ? ["type a.txt"] : [`deleted ${rel}`, "type a.txt"]);
+        if (!ignoresCase) continue; // the test's own disk may not tell the two apart
+        await applyAll(w);
+        expect(w.read(rel)).toBe("one\n");
+      }
+  });
+
+  it("is listed as deleted again when its second apply, a delete, was cut before the swap, and is a conflict once the user edits it", async () => {
+    for (const [step, mine, listed, outcome] of [
+      ["rename", undefined, ["deleted a.txt"], "applied"],
+      ["rename", "the user's\n", ["deleted a.txt"], "conflict"],
+      ["done", undefined, [], undefined],
+      ["done", "a\n", ["deleted a.txt"], "conflict"], // as the snapshot had it
+    ] as const) {
+      const w = world({ "a.txt": "a\n" });
+      w.box("a.txt", "one\n");
+      await applyAll(w);
+      gone(w, "a.txt");
+      const [c] = (await review(w)).changes;
+      await expect(applyChange(c!, w.ctx, false, { step: crashAt(step) })).rejects.toThrow("crash");
+      if (mine !== undefined) w.user("a.txt", mine);
+      expect(await paths(w)).toEqual(listed);
+      expect((await applyAll(w)).map((o) => o.result)).toEqual(outcome === undefined ? [] : [outcome]);
+      expect(text(w.at("a.txt"))).toBe(mine);
+      expect(text(w.backup("a.txt"))).toBe("a\n");
+    }
+  });
+
   // The project and the copy can be on two kinds of disk, as with WSL and a project on /mnt/c: the project's is the one
   // that counts, as the snapshot recorded it.
   it("is listed as deleted under its old name only where the project's folder tells letter case apart, whatever the copy's does", async (t) => {
@@ -965,6 +1024,8 @@ describe("a copy's file that changed after it was applied", () => {
       rename(w, "Readme.md", "README.md");
       expect(await applyChange(await w.change("README.md"), w.ctx, true, { env: w.env })).toEqual({ path: "README.md", result: "applied" });
       expect(await paths(w)).toEqual(listed);
+      rename(w, "README.md", "Readme.md"); // taken back
+      expect(await paths(w)).toEqual(ignoresCase ? [] : ["deleted README.md"]);
     }
   });
 

@@ -509,12 +509,16 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
   const [found, before] = await Promise.all([changes(manifest, work), begunSoFar(session, path.dirname(path.dirname(folder)))]);
   const at = (rel: string) => path.join(work, ...rel.split("/"));
   const begun = new Map(before.map((b) => [b.outcome.path, b]));
-  // Whether the copy's file of that path was renamed only in letter case and its new name applied, or begun on, where the
-  // project ignores letter case: it holds one file for both, which a delete of the old name would take. An early manifest
-  // does not say whether it does; the copy's own disk is then asked.
+  // The snapshot's files the copy still has under their own names, less those whose delete was applied: in lower case.
+  const away = new Set([...found.changes.filter((c) => c.kind !== "changed").map((c) => c.path), ...before.filter((b) => b.copy === "").map((b) => b.outcome.path)]);
+  const kept = new Set(Object.entries(manifest.entries).filter(([p, was]) => was.type === "file" && !away.has(p)).map(([p]) => p.toLowerCase()));
+  // Whether the copy's file of that path was renamed only in letter case and its new name applied, or begun on, or is the
+  // snapshot's own, never deleted, where the project ignores letter case: it holds one file for both, which a delete of
+  // the old name would take. An early manifest does not say whether it does; the copy's own disk is then asked.
   const isFile = async (rel: string) => (await lstat(at(rel)).catch(missing))?.isFile() === true;
   const renamed = async (rel: string) => {
     if (!(manifest.ignoresCase ?? (await isFile(rel)))) return false;
+    if (kept.has(rel.toLowerCase())) return true;
     for (const { outcome: o, copy } of before) {
       if (copy !== "" && o.path !== rel && o.path.toLowerCase() === rel.toLowerCase() && (await isFile(o.path))) return true;
     }
@@ -531,10 +535,12 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
   }
   // What was applied and is no change now: the copy's file is as the snapshot had it, or, for one the snapshot did not
   // have, gone. Told by the manifest, as changes() goes by the exact names in work/ (heldIn). Nothing under a path that
-  // became a link or changed its type is listed, as that is applied by hand, whole.
-  const byHand = found.changes.filter((c) => !("binary" in c)).map((c) => `${c.path}/`);
+  // became a link or changed its type is listed, as that is applied by hand, whole, in any letter case where the project
+  // ignores it.
+  const cased = (rel: string) => (manifest.ignoresCase ? `${rel}/`.toLowerCase() : `${rel}/`);
+  const byHand = found.changes.filter((c) => !("binary" in c)).map((c) => cased(c.path));
   for (const [rel, { copy }] of begun) {
-    if (copy === undefined || byHand.some((p) => rel.startsWith(p))) continue;
+    if (copy === undefined || byHand.some((p) => cased(rel).startsWith(p))) continue;
     const was = Object.hasOwn(manifest.entries, rel) ? manifest.entries[rel] : undefined;
     const file = was?.type === "file" ? was : undefined;
     if ((file ? marked(file.sha256, file.exec) : "") === copy) continue;

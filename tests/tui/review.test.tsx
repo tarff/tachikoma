@@ -452,6 +452,14 @@ describe("The diff of a change listed again after it was applied", SLOW, () => {
     expect(texts(await diffOf(c, w))).toEqual(["no lines to show"]);
   });
 
+  it("checks the project's file's size against Node's longest string before reading it", async () => {
+    const w = world({ "a.txt": "a\n" });
+    const c = await again(w, () => w.box("a.txt", "1\n"), () => w.box("a.txt", "2\n"));
+    w.user("a.txt", "1\nmine\n");
+    expect(await diffOf(c, w, 6)).toEqual([{ text: "too large to show: 7 bytes before, 2 after" }]);
+    expect(texts(await diffOf(c, w, 7))).toEqual(["@@ -1,2 +1 @@", "-1", "-mine", "+2"]);
+  });
+
   it("says why nothing can be applied, and reads nothing, where the project has a link or a folder now", async () => {
     const link = (part: string) => `${part} is a link, and apply never writes through one`;
     const rows: [(w: World) => void | Promise<void>, string][] = [
