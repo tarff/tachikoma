@@ -5,7 +5,7 @@ import type { OsLock } from "../memory/oslock.js";
 import type { BudgetOptions, LimitKind, TimeCounts } from "./budget.js";
 import { limitLine } from "./budgetText.js";
 import type { Ledger } from "./loopLedger.js";
-import { recordFolder, roundFolder, roundLockFolder, waitForRound } from "./loopLock.js";
+import { recordFolder, roundFolder, roundLockFolder, take, waitForRound } from "./loopLock.js";
 import type { RoundMessage } from "./loopOwner.js";
 import {
   addRow, createRecord, type HandedRow, type LoopHow, type LoopState, readLoop, readRound, recordFile, type RecordHooks,
@@ -69,13 +69,16 @@ export async function closeRound(
 }
 
 // A round's record, read under its lock; "missing" only for a folder createRecord never finished: empty, or holding just
-// its temporary file. Throws when it cannot be read, or was handed to a round with another id.
+// its temporary file. Throws when it cannot be read, or was handed to a round with another id, and, with nothing behind it
+// read, when it is a link: "closed" would be written through one. Its name is looked for as lookOver looks for `rounds`.
 function readClosing(folder: string, round: string): RoundState | "missing" {
   const file = recordFile(folder);
+  const inside = readdirSync(folder, { withFileTypes: true });
+  const link = inside.find((e) => e.name.toLowerCase() === path.basename(file) && e.isSymbolicLink());
+  if (link) throw new Error(`${path.join(folder, link.name)} is a link`);
   const state = readRound(folder);
   if (state === "missing") {
     const temp = `${path.basename(file)}.tmp`; // createRecord's
-    const inside = readdirSync(folder, { withFileTypes: true });
     if (inside.some((e) => e.name !== temp || !e.isFile())) statSync(file); // throws, as it is not there
   } else if (state.handed.id !== round) throw new Error(`${file}, line 1: id is not valid`);
   return state;
@@ -205,6 +208,47 @@ async function closeAndCount(
   if (closed === "stopped") return closed;
   if (closed !== "notThere" && "unreadable" in closed) return closed;
   return countRound(loops, id, round, closed, { time: time(), message }, hooks);
+}
+
+// What looking into a loop's rounds found: the names of the round folders there, those of rounds not counted that still hold
+// their lock, and the locks taken, for the caller to let go, none unless it asked to keep them. `unreadable`: why the loop
+// cannot go on.
+export type LookedInto = { found: string[]; alive: string[]; locks: OsLock[] } | { unreadable: string };
+
+// Looks into the rounds of a loop, given as just read, as countLeft would find them, but writes, removes and waits for
+// nothing: the look-over, then the record of each round not counted, read with its lock held. A round that holds its lock is
+// not read, nor is one counted already, whose record is needed no more. Throws, with every lock let go, when a round's lock
+// cannot be taken for a reason other than being held.
+export function lookInto(loops: string, id: string, loop: LoopState, keep = false): LookedInto {
+  const locks: OsLock[] = [];
+  let kept = false;
+  try {
+    const alive: string[] = [];
+    let found: string[];
+    try {
+      found = lookOver(recordFolder(loops, id), [...loop.uncounted, ...loop.totals.map((row) => row.id)]);
+    } catch (err) {
+      return { unreadable: errorText(err) };
+    }
+    for (const round of loop.uncounted) {
+      if (!found.includes(round)) continue; // so no lock is tried for a name that only a row gives
+      const lock = take(roundLockFolder(loops, id, round));
+      if (lock === "busy") {
+        alive.push(round);
+        continue;
+      }
+      if (lock !== "missing") locks.push(lock); // else the round can never run (ownRound)
+      try {
+        readClosing(roundFolder(loops, id, round), round);
+      } catch (err) {
+        return { unreadable: errorText(err) };
+      }
+    }
+    kept = keep;
+    return { found, alive, locks: keep ? locks : [] };
+  } finally {
+    if (!kept) for (const lock of locks) lock.release();
+  }
 }
 
 // The names of the round folders found. Throws unless `rounds` in this loop's folder is a real folder, or not there, and holds
