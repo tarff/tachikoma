@@ -17,7 +17,7 @@ import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { ignoresCase } from "../../src/sandbox/mounts.js";
 import { type Manifest, PENDING } from "../../src/sandbox/snapshot.js";
 import { heldCopies, keptCopies, recoverWriters as repair, writerCopy } from "../../src/sandbox/writerCopy.js";
-import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
+import { NO_PID, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 
 // Release 12b plan, step 17 (design, section 2, "After a crash"): a writer's merge cut short at a test hook, as a crash
 // would cut it, then recovered as a later launch would recover it. The checks on the executable bit are in
@@ -400,11 +400,8 @@ describe("recovering a writer's merge cut short (release 12b plan, step 17)", ()
 
 // Release 12b plan, step 31 (choice 10): what a launch does, before its sandbox is set up, with the writer copies of
 // sessions that have ended. Each copy is made by writerCopy in a data folder of the test's own, as a writer's is, its
-// record then given the number of a process that is gone, as a crash leaves it. Not that of one which ran and ended
-// here: Windows gives such a number to a new process, at times within seconds, and the launch then rightly leaves the
-// copy alone (release 13a, piece 2b-38: these tests failed so now and then). This number is far above any a system
-// gives out (Linux's highest is 4,194,304), as in tests/memory/hub.test.ts.
-const gonePid = async () => 2_147_000_000;
+// record then given the number of a process that is gone, as a crash leaves it.
+const gonePid = async () => NO_PID;
 // This process space's label, as the sweep reads it (executor.ts).
 const HOST = [os.hostname(), process.platform, ...(process.platform === "linux" ? [readlinkSync("/proc/self/ns/pid")] : [])].join("/");
 

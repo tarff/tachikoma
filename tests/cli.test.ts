@@ -50,7 +50,7 @@ import { SearchProcess } from "../src/search/process.js";
 import { SEARCH_WORDS } from "../src/search/words.js";
 import { shownFile } from "../src/settings.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
-import { removeTree, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, USERS } from "./helpers.js";
+import { NO_PID, removeTree, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, USERS } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
 // The build every start runs (cleanup plan, step 14d): each run of this file builds Tachikoma, once before its first
@@ -3952,10 +3952,9 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     mkdirSync(path.join(folder, "base"), { recursive: true });
     mkdirSync(path.join(folder, "work"));
     writeFileSync(path.join(folder, "work", "new.txt"), "new\n");
-    const gone = spawnSync(process.execPath, ["-e", ""]).pid; // a process that ran and is gone
     const to = path.join(path.dirname(data), "elsewhere");
-    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t1", description: "add", pid: gone, to }));
-    const manifest = { session: "s0", pid: gone, root: to, at: new Date().toISOString(), entries: {}, leftOut: [] };
+    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t1", description: "add", pid: NO_PID, to }));
+    const manifest = { session: "s0", pid: NO_PID, root: to, at: new Date().toISOString(), entries: {}, leftOut: [] };
     writeFileSync(path.join(folder, "manifest.pending.json"), JSON.stringify(manifest));
     const log = path.join(path.dirname(data), "docker.log");
     const r = await copyRun("ok", false, { TACHI_DATA_DIR: data, TACHI_TEST_STANDIN_LOG: log });

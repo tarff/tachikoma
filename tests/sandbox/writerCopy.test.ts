@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,13 +13,12 @@ import type { TreeEntry } from "../../src/exec/workspace.js";
 import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
 import { changes } from "../../src/sandbox/changes.js";
 import { type DockerRun, launch } from "../../src/sandbox/docker.js";
-import { alive } from "../../src/sandbox/executor.js";
 import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { addRow, startLog } from "../../src/sandbox/mergeLog.js";
 import { type Manifest, removeCopy, snapshot } from "../../src/sandbox/snapshot.js";
 import { endWriters, heldCopies, keep, keptCopies, recoverWriters, removeWriter, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
-import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
+import { NO_PID, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, TREE } from "../helpers.js";
 
 // Release 12b plan, step 7: a writer's copy folder, taken on the host, in Tachikoma's data folder at
 // writers/<session>/<tN>/.
@@ -942,18 +940,6 @@ describe("endWriters (a session's end)", () => {
 // writers' changes go. The other process is a real one: tests/core/loopLock-child.ts holds a loop's lock, and
 // auth/lock.ts, run by a node of its own, a writer's.
 const missing: DockerRun = async () => "missing";
-// The process id of a process that ran and is gone, as the launch asks it (executor.ts, alive), asked as
-// tests/sandbox/mergeRecover.test.ts asks it.
-const gonePid = async () => {
-  const child = spawn(process.execPath, ["-e", ""]);
-  await once(child, "close");
-  const limit = Date.now() + RETRY_LIMIT_MS;
-  while (alive(child.pid!)) {
-    if (Date.now() > limit) throw new Error(`process ${child.pid} has closed but is still alive after ${RETRY_LIMIT_MS} ms`);
-    await new Promise((resolve) => setTimeout(resolve, RETRY_PAUSE_MS));
-  }
-  return child.pid!;
-};
 
 async function loopWorld() {
   const w = world({ "a.txt": "a\n", "z.txt": "z\n" });
@@ -963,7 +949,7 @@ async function loopWorld() {
   const { work } = await snapshot(w.root, "lp1", w.data);
   const copy = path.dirname(work);
   renameSync(path.join(copy, "manifest.pending.json"), path.join(copy, "manifest.json")); // kept, as at the session's start
-  const gone = await gonePid();
+  const gone = NO_PID;
   // A writer's copy of `from` (the loop's copy by default) in session `session`, its record changed by `record`; its process
   // is gone unless `record` names another. It holds a change to both files.
   const copyOf = async (id: string, o: { session?: string; from?: string; parent?: string; copy?: string; record?: Record<string, unknown> } = {}) => {

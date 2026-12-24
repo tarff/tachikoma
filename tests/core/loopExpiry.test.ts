@@ -22,7 +22,7 @@ import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { copyLock, removeCopy } from "../../src/sandbox/snapshot.js";
 import { keptCopies, recoverWriters, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
-import { tempDir } from "../helpers.js";
+import { NO_PID, tempDir } from "../helpers.js";
 
 // Release 13a plan of part 2b, piece 29. The records are written here by hand, each test's in a data folder of its own, which is
 // all the clean-up is ever given. The days, dates and limits below are test fixtures, not product settings.
@@ -678,15 +678,10 @@ describe("the clean-up of old loops", () => {
     };
 
     // A subagent's copy of the loop's copy, or of `from`, its process gone, with a.txt changed in it; its folder.
-    const gone = async () => {
-      const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-      await new Promise((resolve) => child.on("close", resolve));
-      return child.pid!;
-    };
     const writer = async (w: World, id: string, from = path.join(copyOf(w, id), "work"), more: { id?: string; parent?: string } = {}) => {
       const got = await writerCopy(from, { session: id, id: "t1", description: "does it", ...more }, w.data, { free: async () => Infinity });
       if ("refused" in got) throw new Error(got.refused);
-      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: await gone() }));
+      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: NO_PID }));
       writeFileSync(path.join(got.work, "a.txt"), "the subagent's\n");
       return got;
     };
@@ -1137,8 +1132,6 @@ describe("the clean-up of old loops", () => {
     // Piece 33. Other Tachikoma processes (loopExpiry-child.ts), each held at a known point until a file is there.
     describe("and another process", () => {
       const HELPER = path.resolve("tests/core/loopExpiry-child.ts");
-      // The number of a process that is gone, above any a system gives out, as in tests/sandbox/mergeRecover.test.ts.
-      const NO_PID = 2_147_000_000;
       const workOf = (w: World, id: string) => path.join(copyOf(w, id), "work");
       const lockOf = (w: World, id: string) => mergeLockFile(workOf(w, id), w.data);
       const goOf = (w: World) => path.join(w.dir, "go");
