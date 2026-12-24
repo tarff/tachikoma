@@ -703,6 +703,18 @@ describe("a -p loop", { timeout: 60_000 }, () => {
   });
 
   // A later round's prompt is Tachikoma's note (answers.md item 57), so the hook for the user's prompts never gets it.
+  // No subagent's copy can be looked at here, which stops only a loop carried on in its kept copy.
+  it("an ordinary run in copy mode goes on, saying nothing, when the merge repair fails", async () => {
+    const h = await harness();
+    blocked(path.join(h.data, "writers"));
+    const r = h.tachi([...LEAD, "--sandbox", "copy", "-p", "hi"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    expect(lines(r.stderr())).toEqual([
+      `Copying ${h.proj} for the sandbox...`, "Starting the sandbox...", expect.stringContaining(`Sandbox: copy of ${h.proj} (1 file, `),
+      "Removing the copy (1 file)...", "Nothing changed in the copy, so it was removed.",
+    ]);
+  });
+
   it("until: a later round is not the user's words", async () => {
     const h = await harness();
     const [script, prompts] = [path.join(h.top, "hook.mjs"), path.join(h.top, "prompts")];
@@ -1900,7 +1912,8 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const asked = h.calls().length;
     return { id, copy, tree, left: () => [tree(), ...texts()], calls: () => h.calls().slice(asked) };
   };
-  // A writer's folder of this loop's, whose process is gone, with this record.
+  // A writer's folder of this loop's, with this record. The repair of the loop's own resume looks at it whatever process the record
+  // names, also one that is still running.
   const writerOf = (h: Harness, id: string, name: string, record: string) => {
     const folder = path.join(h.data, "writers", id, name);
     mkdirSync(folder, { recursive: true });
@@ -2259,7 +2272,8 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     };
 
     // The request the crash cut off may have been paid for, so it counts: one of the two is left, where two rounds would have fitted.
-    // It comes in round 1 again, in the copy in which nothing was changed yet.
+    // It comes in round 1 again, in the copy in which nothing was changed yet. Unfinished again, the loop keeps that copy, though there
+    // is nothing to review in it.
     it("resume: killed in a request, cut before its first edit", async () => {
       const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
       boxCheck(h, 1, 1);
@@ -2275,6 +2289,8 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       const parts = carriedOnPrompt("fix it", "copy").map((part) => (part as { text: string }).text.trim());
       for (const words of parts) expect(lastText(h.sent[1]!)).toContain(words);
       expect([h.sent.length, left(h).state.used.requests, copies(h), h.calls().filter((c) => c[0] === "run").length]).toEqual([2, 2, [id], 2]);
+      const copy = path.join(h.data, "copies", id);
+      expect([existsSync(path.join(copy, MANIFEST)), readdirSync(path.join(copy, "work"))]).toEqual([true, ["notes.txt"]]);
     });
 
     // 40 minutes of the hour were used in a request, then a day went by. The model is told what is left, and 30 minutes more are too many.
