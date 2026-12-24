@@ -9559,7 +9559,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
   // With `o.worker`, a fork skill's subagent runs on it and is waited for, as with -p (step 18).
   async function setup(o: {
     says?: Says[]; turns: Turn[]; no?: boolean; fails?: boolean; recall?: SessionRecall;
-    make?: (spec: string) => Provider; lead?: Provider; fallback?: Provider; worker?: Provider;
+    make?: (spec: string) => Provider; lead?: Provider; fallback?: Provider; worker?: Provider; transcript?: Transcript;
   }) {
     const own = await tempDir("tachi-typed-");
     const script = path.join(own, "hook.cjs");
@@ -9626,6 +9626,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       ...(hooked && { hooks: hooked }),
       ...(o.recall && { recall: o.recall }),
       ...(o.fallback && { fallback: o.fallback }),
+      ...(o.transcript && { transcript: o.transcript }),
     });
     const lines = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []);
     const inputs = () => lines().map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -9694,6 +9695,43 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     expect(s.session.prompts).toEqual(["/alpha now"]);
     await s.session.send([note!, line!]);
     expect(s.lead.seen[1]!.at(-1)!.parts).toEqual([note, line]);
+  });
+
+  // A loop carried on sends its prompt after a note, and with sandbox off or live before another (loopText.ts,
+  // carriedOnPrompt; W42).
+  describe("with a note before the typed line", () => {
+    const text = (words: string): Part => ({ type: "text", text: words });
+    const note = (words: string): Part => ({ type: "text", text: words, from: "note" });
+    const [first, last] = [note("carried on\n"), note("\nfiles may have changed")];
+    const picture: Part = { type: "image", id: 1, mediaType: "image/png", data: Buffer.from("a picture") };
+
+    it.each<[string, Part[], Part[], string]>([
+      ["and one after it", [first, text("/alpha now")], [last], "/alpha now"],
+      ["and none after it", [first, text("/alpha now")], [], "/alpha now"],
+      ["and a picture last in the line", [first, text("/alpha now "), picture], [last], "/alpha now [Image #1]"],
+    ])("sends the skill's text right after the line, whose words and number alone are the prompt's, saved too: %s", async (_name, before, after, words) => {
+      const dir = await tempDir("tachi-typed-saved-");
+      const transcript = new Transcript(path.join(dir, "s.jsonl"), path.join(dir, "s", "pictures"));
+      transcript.write({
+        t: "start", v: 1, id: "s", project: "/work", lead: "fake:a", version: "0.8.0", print: true, system: "t", tools: [],
+      });
+      const s = await setup({ turns: [reply("ok")], transcript });
+      expect(await s.typed([...before, ...after], skillOf("alpha"), "now")).toBeUndefined();
+      const skill = { type: "text", text: "Base directory for this skill: /skills/alpha\n\nalpha now: out of echo alpha\n", from: "skill" };
+      // Copied as the stand-in model copies what it is sent, which makes a picture's Buffer a plain array.
+      expect(s.lead.seen[0]!.at(-1)!.parts).toEqual(structuredClone([...before, skill, ...after]));
+      expect([s.session.prompts, s.session.numbers]).toEqual([[words], [1]]);
+      const back = readTranscript(transcript.file, transcript.pictures);
+      if ("problem" in back) throw new Error(back.problem);
+      expect([back.prompts, back.numbers, back.messages]).toEqual([[words], [1], s.session.messages]);
+    });
+
+    it("sends the parts as given when no skill is typed", async () => {
+      const s = await setup({ turns: [reply("ok")] });
+      await s.session.send([first, text("fix it"), last]);
+      expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([first, text("fix it"), last]);
+      expect([s.session.prompts, s.session.numbers]).toEqual([["fix it"], [1]]);
+    });
   });
 
   it.each([
