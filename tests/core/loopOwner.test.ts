@@ -79,7 +79,8 @@ function round(id: string, more: Partial<HandedRow> = {}, withLock = true): stri
   const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = OPTIONS;
   if (withLock) mkdirSync(roundLockFolder(LOOPS, id, "r1"), { recursive: true });
   createRecord(LOOPS, id, {
-    row: "handed", id: "r1", prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: 100 }, deadline: null, note: null,
+    row: "handed", id: "r1", prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: 100 },
+    before: { requests: 0, units: 0, unknown: 0, time: 0, counted: [] }, deadline: null, note: null,
     options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts }, ...more,
   });
   return roundFolder(LOOPS, id, "r1");

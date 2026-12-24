@@ -7,6 +7,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { privateDir } from "../src/auth/private.js";
 import { Budget, UNITS_PER_DOLLAR } from "../src/core/budget.js";
+import { budgetLines, limitLine } from "../src/core/budgetText.js";
 import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
@@ -59,6 +60,7 @@ import {
   leadOf,
   leadSession,
   loopEnd,
+  loopFigures,
   loopLines,
   loopRefusal,
   loopResult,
@@ -2986,6 +2988,69 @@ describe("a round's limits", () => {
   });
 });
 
+// The approved lines with the whole loop's figures, though the round's budget has only its share (answers.md item 178 (b)).
+describe("a round's figures as the user reads them", () => {
+  const CENT = UNITS_PER_DOLLAR / 100;
+  const SECOND = 1000;
+  const BEFORE = { requests: 4, units: 4 * CENT, unknown: 0, time: 7 * SECOND + 600, counted: [] };
+  // A round's budget with this share of the loop's limits.
+  const share = (limits: { time?: number; requests?: number; cost?: number }, counts: "wall" | "working" = "wall") => {
+    let now = 0;
+    const budget = new Budget({ limits, counts, now: () => now, setTimer: () => 0, clearTimer: () => {} });
+    return { budget, at: (ms: number) => void (now = ms) };
+  };
+
+  it("say the loop's request limit, all used", () => {
+    const { budget } = share({ requests: 1 });
+    budget.takeRequest();
+    const s = loopFigures(budget.snapshot(), BEFORE);
+    expect(limitLine("requests", s, "wall", true)).toBe("The request limit ran out: 5 of 5 requests.");
+    expect(budgetLines(s, "wall")[1]).toBe("Requests: 5 of 5, 0 left");
+    expect(budget.snapshot().requests).toEqual({ used: 1, max: 1 }); // the budget keeps its share
+  });
+
+  it("say the loop's cost limit, passed by the last charge", () => {
+    const { budget } = share({ cost: CENT });
+    budget.settle({ units: 2 * CENT });
+    const s = loopFigures(budget.snapshot(), BEFORE);
+    expect(limitLine("cost", s, "wall", true)).toBe("The cost limit ran out: $0.06 of $0.05.");
+    expect(budgetLines(s, "wall")[2]).toBe("Cost: $0.06 confirmed of $0.05, $0.00 left");
+  });
+
+  it.each([["wall", "wall-clock time"], ["working", "working time"]] as const)("say the loop's time limit: %s", (counts, words) => {
+    const { budget, at } = share({ time: 4 * SECOND + 400 }, counts);
+    budget.turn();
+    at(4 * SECOND + 400);
+    const s = loopFigures(budget.snapshot(), BEFORE);
+    expect(limitLine("time", s, counts, true)).toBe(`The time limit ran out: 12s of 12s (${words}).`);
+    expect(budgetLines(s, counts)[0]).toBe(`Time: 12s of 12s, 0s left (${words})`);
+  });
+
+  it("add up what was used where the loop has no limit, with what was not reported", () => {
+    const { budget } = share({});
+    budget.takeRequest();
+    budget.settle("unknown");
+    const before = { requests: 2, units: 5 * CENT, unknown: 1, time: 120 * SECOND, counted: [{ id: "t1", units: 3 * CENT }] };
+    expect(budgetLines(loopFigures(budget.snapshot(), before), "wall")).toEqual([
+      "Time: 2m, no limit (wall-clock time)",
+      "Requests: 3, no limit",
+      "Cost: $0.05 confirmed, no limit, and 2 requests whose charge was not reported, with $0.03 counted for t1, whose cost was not reported",
+    ]);
+  });
+
+  it("keep the round's own sums set aside, and its own lost ones after those before it", () => {
+    const { budget } = share({ time: 60 * SECOND, cost: 6 * CENT });
+    const lost = budget.startClaude("t2", "key");
+    if ("refused" in lost) throw new Error("refused");
+    lost.end("lost");
+    budget.set("cost", 10 * CENT);
+    budget.startClaude("t3", "key");
+    const s = loopFigures(budget.snapshot(), { ...BEFORE, counted: [{ id: "t1", units: CENT }] });
+    expect(s.counted).toEqual([{ id: "t1", units: CENT }, { id: "t2", units: 6 * CENT }]);
+    expect(s.aside).toEqual([{ id: "t3", units: 4 * CENT }]);
+  });
+});
+
 describe("a round's prompt", () => {
   it("is the user's text alone when no note was left", () => {
     expect(roundPrompt("check the issues", null)).toBe("check the issues");
@@ -3166,7 +3231,8 @@ describe("a round's chosen wait", () => {
     const loops = tempDir("tachi-round-wait-");
     createRecord(loops, "loop-1", {
       row: "handed", id: "round-1", prompt: "go", range: { shortest: 10 * MINUTE, longest: 120 * MINUTE }, rounds: true,
-      limits: { time: null, requests: null, cost: null }, deadline: null, note: null, options: HANDED,
+      limits: { time: null, requests: null, cost: null }, before: { requests: 0, units: 0, unknown: 0, time: 0, counted: [] },
+      deadline: null, note: null, options: HANDED,
     });
     const folder = roundFolder(loops, "loop-1", "round-1");
     addRow(folder, { row: "began", pid: 1, time: 0 });

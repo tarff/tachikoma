@@ -382,6 +382,7 @@ export function beforeRound(
       range: longest === null ? null : { shortest, longest },
       rounds: limits.rounds !== null,
       limits: { time: limits.time === null ? null : limits.time - time, requests: left.requests, cost: left.cost },
+      before: { ...loop.used, time },
       deadline: clock.deadline,
       note: loop.totals.at(-1)?.note ?? null,
       options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },

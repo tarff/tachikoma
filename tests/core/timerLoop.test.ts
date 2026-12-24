@@ -37,7 +37,8 @@ const OPTIONS: LoopOptions = {
 };
 const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = OPTIONS;
 const HANDED: Omit<HandedRow, "row" | "id"> = {
-  prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: 100 }, deadline: null, note: null,
+  prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: 100 },
+  before: { requests: 0, units: 0, unknown: 0, time: 0, counted: [] }, deadline: null, note: null,
   options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },
 };
 
@@ -1305,8 +1306,8 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
     it("hands the first round the whole limits, the prompt and the safety options", () => {
       const options = { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts };
       expect(handed(record({ limits: { rounds: 3, time: 60 * MIN, requests: 5, cost: 100 } }))).toEqual({
-        prompt: "look", range: null, rounds: true, limits: { time: 60 * MIN, requests: 5, cost: 100 }, deadline: null, note: null,
-        options,
+        prompt: "look", range: null, rounds: true, limits: { time: 60 * MIN, requests: 5, cost: 100 },
+        before: { requests: 0, units: 0, unknown: 0, time: 0, counted: [] }, deadline: null, note: null, options,
       });
     });
 
@@ -1326,12 +1327,26 @@ describe("whether a timer loop goes on, and what its next round is handed", () =
       expect(got.options).toEqual({ ...safety, timeCounts: "wall" });
     });
 
-    it("hands the second round what the first left, and nothing used", () => {
+    it("hands the second round what the first left, and what was used before it", () => {
       const loop = record({ limits: { time: 60 * MIN, requests: 5, cost: 100 } }, { requests: 2, units: 30, time: 20 * MIN });
       const got = handed(loop);
       expect(got.limits).toEqual({ time: 40 * MIN, requests: 3, cost: 70 });
       expect(got.rounds).toBe(false);
-      expect(Object.keys(got).sort()).toEqual(["deadline", "limits", "note", "options", "prompt", "range", "rounds"]);
+      expect(got.before).toEqual({ requests: 2, units: 30, unknown: 0, time: 20 * MIN, counted: [] });
+      expect(Object.keys(got).sort()).toEqual(["before", "deadline", "limits", "note", "options", "prompt", "range", "rounds"]);
+    });
+
+    it("hands on all that every round before it used, with the time the loop's clock gives", () => {
+      const counted = (units: number) => [{ id: "t1", units }];
+      const rounds: Ran[] = [
+        { requests: 2, units: 30, unknown: 1, time: 3 * MIN, counted: counted(10) },
+        { requests: 3, units: 40, unknown: 2, time: 4 * MIN, counted: counted(20) },
+      ];
+      const spent = { requests: 5, units: 70, unknown: 3, counted: [...counted(10), ...counted(20)] };
+      const limits = { time: 60 * MIN, requests: 9, cost: 100 };
+      const wall = record({ limits, counts: "wall" }, ...rounds);
+      expect(handed(wall, clockOf(record({ limits, counts: "wall" }), 30 * MIN).clock).before).toEqual({ ...spent, time: 30 * MIN });
+      expect(handed(record({ limits }, ...rounds)).before).toEqual({ ...spent, time: 7 * MIN });
     });
 
     it("hands on the limits in force after a resume, not the first launch's", () => {

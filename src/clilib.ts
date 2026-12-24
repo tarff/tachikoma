@@ -6,7 +6,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { withLock } from "./auth/lock.js";
 import { privateDir } from "./auth/private.js";
-import type { Budget, LimitKind, Reason } from "./core/budget.js";
+import type { Budget, BudgetSnapshot, BudgetUsed, LimitKind, Reason } from "./core/budget.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
@@ -645,6 +645,20 @@ export function roundLimits(
   return {
     limits: { ...(time !== null && { time }), ...(requests !== null && { requests }), ...(cost !== null && { cost }) },
     rounds: rounds || undefined,
+  };
+}
+
+// A round's figures as its lines show them (answers.md item 178 (b)): the whole loop's, with what the loop had used before
+// the round. The round's limits are what that left, so each of the loop's own is the two together. Its budget is unchanged.
+export function loopFigures(s: BudgetSnapshot, before: BudgetUsed): BudgetSnapshot {
+  const whole = ({ used, max }: BudgetSnapshot["time"], had: number) => ({ used: had + used, max: max === undefined ? max : had + max });
+  return {
+    ...s,
+    time: whole(s.time, before.time),
+    requests: whole(s.requests, before.requests),
+    cost: whole(s.cost, before.units),
+    unknown: before.unknown + s.unknown,
+    counted: [...before.counted, ...(s.counted ?? [])],
   };
 }
 
