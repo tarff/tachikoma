@@ -20,7 +20,7 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, type LastCheck, LOOP_IN_PRINT,
   containerStays, lockInUse, LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
-  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noLeadNow, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
+  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noLeadNow, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sandboxStays, savedModelGone, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
@@ -2833,6 +2833,64 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     const none = h.resume([id]);
     expect([await none.closed, none.stdout(), none.stderr()]).toEqual([1, "", `${noLeadNow(path.join("~", ".tachikoma", SETTINGS))}\n`]); // no help after it
     expect([rowsOf(h, id), roundsLeft(h, id), h.sent.length, underLock(h, id, () => "taken")]).toEqual([counted, [], 1, "taken"]);
+  });
+
+  // Appends to `seen` who ran it and which of a round's two variables it was given, as the project's hook, and as its MCP server.
+  const seesRound = (h: Harness) => {
+    const [script, seen] = [path.join(h.top, "sees.mjs"), path.join(h.top, "seen")];
+    writeFileSync(script, `import { appendFileSync } from "node:fs";
+      appendFileSync(${JSON.stringify(seen)}, process.argv[2] + Object.keys(process.env).filter((name) => name.startsWith("TACHI_LOOP")) + "\\n");`);
+    const run = (who: string) => ({ command: process.execPath, args: [script, who] });
+    return { run, hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", ...run("hook") }] }] }, seen: () => lines(readFileSync(seen, "utf8")).sort() };
+  };
+
+  // A round of a loop carried on is a launch of its own, and says the same after the same lines, but nothing of a copy, as each round
+  // has its own. The first launch's rounds say nothing of it, also when the variable was set for that launch.
+  it("resume: timer, a round's lines that advise another sandbox or network", async () => {
+    const h = await harness();
+    const { hooks, seen } = seesRound(h);
+    settings(h, { hooks, mcpServers: { far: { type: "http", url: "https://example.invalid/mcp" } } });
+    const first = h.tachi([...LEAD, "--sandbox", "copy", "--every", "1h", "--max-rounds", "2", "-p", "look"], { env: { TACHI_LOOP_RESUMED: "1" } });
+    await h.until(() => expect(own(first)).toEqual([roundLine(1, 2, "finished")]));
+    h.ctrlC();
+    expect(await first.closed).toBe(CTRL_C);
+    rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
+    const off = expect.stringMatching(/^note: MCP servers marked "host" and remote servers are off: .* Start with --network on to use them\.$/);
+    expect(lines(first.stderr())).toContainEqual(off);
+    expect(first.stderr()).not.toContain(sandboxStays(false));
+    const { id } = left(h);
+    h.box("missing");
+    const refused = h.resume([id]);
+    expect([await refused.closed, refused.stdout()]).toEqual([1, ""]);
+    expect(lines(refused.stderr())).toEqual([carryingOn(id, 2, 2), NOT_INSTALLED, sandboxStays(false), noRequest(2, id)]);
+    rmSync(path.join(h.top, "box", "missing"));
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    expect(lines(r.stderr()).filter((line) => line.includes("MCP") || line.includes(sandboxStays(false)))).toEqual([off, `note: ${sandboxStays(false)}`]);
+    expect([h.sent.length, seen()]).toEqual([2, ["hook", "hook"]]);
+    expect(JSON.stringify(h.calls())).not.toContain("TACHI_LOOP"); // nor the box
+  });
+
+  // The fallback was typed when the loop was started, so it is saved with it; the worker is the settings file's, read afresh.
+  it("resume: timer, a round's model that is not set up now", async () => {
+    const h = await harness();
+    const { run, hooks, seen } = seesRound(h);
+    const env = { OPENROUTER_API_KEY: "" };
+    const first = h.tachi([...LEAD, "--fallback", "openrouter:spare", "--sandbox", "off", ...EVERY, "1", "-p", "look"], { env });
+    expect(await first.closed).toBe(1);
+    const { id } = left(h);
+    const reason = "Set OPENROUTER_API_KEY to use openrouter";
+    expect(lines(first.stderr())).toEqual([`--fallback: ${reason}`, noRequest(1, id)]);
+    const go = async (line: string, how = {}) => {
+      const r = h.resume([id], how);
+      expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([1, "", [carryingOn(id, 1, 1), line, noRequest(1, id)]]);
+    };
+    await go(savedModelGone(id, "fallback", "openrouter:spare", reason), { env });
+    settings(h, { worker: "nocolon" });
+    await go('settings.json: "worker": Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "nocolon")');
+    writeFileSync(path.join(settingsDir(h.home), SETTINGS), JSON.stringify({ hooks, mcpServers: { sees: run("server") } }));
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout(), h.sent.length, seen()]).toEqual([0, "done\n", 1, ["hook", "server"]]);
   });
 
   it("resume: timer, the record cannot be written", async () => {
