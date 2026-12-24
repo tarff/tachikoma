@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -12,16 +12,16 @@ import { visible } from "../../src/core/permissions.js";
 import { mergeUnderWay } from "../../src/core/writerText.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
-import { appliedSomething, boxCheck, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
+import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keep, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
-import { removeTree, tempDir } from "../helpers.js";
+import { removeTree, shortName, tempDir } from "../helpers.js";
 
-// Told of each path statSync is asked about and each renameSync puts in place, before the real call; the tests of a
-// loop's copy use them. A throw comes out as the call's own.
-const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {} }));
+// Told of each path statSync is asked about, each renameSync puts in place and each folder readdirSync lists, before the
+// real call; the tests of a loop's copy use them. A throw comes out as the call's own.
+const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {}, list: (_: string) => {} }));
 vi.mock("node:fs", async (original) => {
   const real = await original<typeof import("node:fs")>();
   const statSync = (...args: Parameters<typeof real.statSync>) => {
@@ -32,7 +32,11 @@ vi.mock("node:fs", async (original) => {
     calls.rename(String(args[1]));
     return real.renameSync(...args);
   };
-  return { ...real, statSync, renameSync };
+  const readdirSync = (...args: Parameters<typeof real.readdirSync>) => {
+    calls.list(String(args[0]));
+    return real.readdirSync(...args);
+  };
+  return { ...real, statSync, renameSync, readdirSync };
 });
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -1344,5 +1348,267 @@ describe("a loop's copy", { timeout: 60_000 }, () => {
     for (const opts of [{}, { answer: true }]) for (const args of [[], ["s1"], ["talk/t1"], ["s1", "--discard"]]) await reviewCommand(args, io(w.data, opts).io);
     expect(existsSync(c.folder)).toBe(false);
     expect(existsSync(path.join(w.data, "loops"))).toBe(false);
+  });
+});
+
+// Release 13a plan of part 2b, piece 6: a resume mounts what copyOfLoop calls the loop's, and the clean-up may remove it.
+describe("whether a copy is this loop's", () => {
+  const ID = "4be0c1d2-6f3a-4b5c-8d7e-9fa0b1c2d3e4";
+  const OTHER = "a1b2c3d4-0000-4000-8000-00000000abcd";
+
+  // Everything under this folder, links not followed: each file with its bytes, each link with where it leads.
+  const under = (dir: string) =>
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .map((e) => {
+        const at = path.join(e.parentPath, e.name);
+        return [at, e.isSymbolicLink() ? `-> ${readlinkSync(at)}` : e.isFile() ? readFileSync(at, "base64") : "folder"];
+      })
+      .sort();
+  // The loop's copy, with an edit of the box's in it, its project's folder of loops, and beside them a folder that is not
+  // the loop's, for links to lead to: it holds a marker, and a manifest and a work/ that would pass.
+  const made = () => {
+    const w = world();
+    const c = w.copy(ID, { "a.txt": "made-up a\n" }, { changed: { "a.txt": "edited\n" } });
+    const sibling = path.join(w.dir, "sibling");
+    mkdirSync(path.join(sibling, "work"), { recursive: true });
+    writeFileSync(path.join(sibling, "marker"), "not the loop's\n");
+    writeFileSync(path.join(sibling, "manifest.json"), JSON.stringify(c.manifest));
+    return { ...w, ...c, sibling, loops: loopsDir(c.root, w.data), at: (name: string) => path.join(c.folder, name) };
+  };
+  type Made = ReturnType<typeof made>;
+  // The answer, with everything in the test's folder as before.
+  const asked = (m: Made, loops = m.loops, data = m.data) => {
+    const before = under(m.dir);
+    const got = copyOfLoop(data, loops, ID);
+    expect(under(m.dir)).toEqual(before);
+    return got;
+  };
+  const its = (m: Made, over: Partial<Manifest> = {}, data = m.data) => ({
+    folder: path.join(data, "copies", ID),
+    manifest: JSON.parse(JSON.stringify({ ...m.manifest, ...over })),
+  });
+  const says = (m: Made, over: object) => writeFileSync(m.at("manifest.json"), JSON.stringify({ ...m.manifest, ...over }));
+  const link = (to: string, at: string) => symlinkSync(to, at, "junction");
+  const cut = (at: string) => rmSync(at, { recursive: true });
+  const cased = process.platform === "win32" || process.platform === "darwin";
+
+  it("gives its folder and its manifest when it is", () => {
+    const m = made();
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it("is so by any route to the project folder: a link to it, its other letter case, its short name", () => {
+    const m = made();
+    const linked = path.join(m.dir, "linked");
+    link(m.root, linked);
+    const short = shortName(m.dir, path.basename(m.root));
+    for (const route of [linked, ...(cased ? [m.root.toUpperCase()] : []), ...(short ? [path.join(m.dir, short)] : [])]) {
+      expect(asked(m, loopsDir(route, m.data))).toEqual(its(m)); // the launch's route
+      says(m, { root: route }); // the manifest's
+      expect(asked(m)).toEqual(its(m, { root: route }));
+      says(m, {});
+    }
+  });
+
+  it("is so when the project folder is gone, its path saved as the real one", () => {
+    const m = made();
+    cut(m.root);
+    expect(loopsDir(m.root, m.data)).toBe(m.loops);
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it("is so through a data folder, or a folder of copies, that is a link", () => {
+    const m = made();
+    const data = path.join(m.dir, "data link");
+    link(m.data, data);
+    expect(asked(m, loopsDir(m.root, data), data)).toEqual(its(m, {}, data));
+    renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
+    link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it.each<[string, (m: Made) => void]>([
+    ["there is no folder of copies", (m) => cut(path.join(m.data, "copies"))],
+    ["it has no entry of the loop's name", (m) => renameSync(m.folder, path.join(m.data, "copies", OTHER))],
+    ["its folder is empty", (m) => {
+      cut(m.folder);
+      mkdirSync(m.folder);
+    }],
+    ["its folder holds an edit but no manifest", (m) => unlinkSync(m.at("manifest.json"))],
+    ["its launch had not kept it yet", (m) => renameSync(m.at("manifest.json"), m.at("manifest.pending.json"))],
+  ])("is none when %s", (_, change) => {
+    const m = made();
+    change(m);
+    expect(asked(m)).toBe("none");
+  });
+
+  it.each<[string, object]>([
+    ["names another session", { session: OTHER }],
+    ["names no session", { session: undefined }],
+    ["names the session in other letters", { session: ID.toUpperCase() }],
+    ["names no project folder", { root: undefined }],
+    ["has no date", { at: 0 }],
+    ["has no entries", { entries: null }],
+    ["has no list of what was left out", { leftOut: {} }],
+  ])("is not this loop's when its manifest %s", (_, over) => {
+    const m = made();
+    says(m, over);
+    expect(asked(m)).toBe("notThisLoops");
+  });
+
+  it("is not this loop's when its manifest names another project folder, there or gone", () => {
+    const m = made();
+    const root = path.join(m.dir, "another project");
+    says(m, { root });
+    expect(asked(m)).toBe("notThisLoops");
+    mkdirSync(root);
+    expect(asked(m)).toBe("notThisLoops");
+    expect(asked(m, loopsDir(root, m.data))).toEqual(its(m, { root }));
+  });
+
+  // Such a path leads to whatever folder Tachikoma runs in, so it says nothing of whose copy this is.
+  it.each(["", "."])("is not this loop's when its manifest's project folder is %j, though Tachikoma runs in that project", (root) => {
+    const m = made();
+    says(m, { root });
+    expect(asked(m, loopsDir(process.cwd(), m.data))).toBe("notThisLoops");
+  });
+
+  it.each(["", "not a manifest", "null", "[]", '{"session":'])("is not this loop's when its manifest holds %j", (text) => {
+    const m = made();
+    writeFileSync(m.at("manifest.json"), text);
+    expect(asked(m)).toBe("notThisLoops");
+  });
+
+  // On Windows and macOS the name in other letters leads there too. The manifest's link leads to a folder, as not every
+  // machine can make one to a file; the test after these has that one, which followed would pass, as the other two would.
+  const places: [string, (m: Made) => string, string, (m: Made) => string][] = [
+    ["its folder", (m) => m.folder, ID.toUpperCase(), (m) => m.sibling],
+    ["its manifest", (m) => m.at("manifest.json"), "Manifest.json", (m) => m.sibling],
+    ["its work folder", (m) => m.at("work"), "Work", (m) => path.join(m.sibling, "work")],
+  ];
+  describe.each(places)("%s", (_, where, other, to) => {
+    const spelled = (m: Made) => [where(m), path.join(path.dirname(where(m)), other)];
+
+    it.each([["its own letters", 0], ["other letters", 1]] as const)("is not this loop's as a link, in %s", (_, n) => {
+      const m = made();
+      cut(where(m));
+      link(to(m), spelled(m)[n]!);
+      expect(asked(m)).toBe("notThisLoops");
+    });
+
+    it.each([["its own letters", 0], ["other letters", 1]] as const)("is not this loop's as a link that leads nowhere, in %s", (_, n) => {
+      const m = made();
+      cut(where(m));
+      link(path.join(m.dir, "nowhere"), spelled(m)[n]!);
+      expect(asked(m)).toBe("notThisLoops");
+    });
+
+    it("is not this loop's as the real one under other letters, which Tachikoma never makes", () => {
+      const m = made();
+      renameSync(where(m), spelled(m)[1]!);
+      expect(asked(m)).toBe("notThisLoops");
+    });
+
+    it("is not this loop's as another kind of thing", () => {
+      const m = made();
+      const folder = lstatSync(where(m)).isDirectory();
+      cut(where(m));
+      if (folder) writeFileSync(where(m), "a file");
+      else mkdirSync(where(m));
+      expect(asked(m)).toBe("notThisLoops");
+    });
+  });
+
+  it("is not this loop's when its manifest is a link to a file", (ctx) => {
+    const m = made();
+    unlinkSync(m.at("manifest.json"));
+    try {
+      symlinkSync(path.join(m.sibling, "manifest.json"), m.at("manifest.json"), "file");
+    } catch {
+      return ctx.skip("this machine cannot make a link to a file without more rights");
+    }
+    expect(asked(m)).toBe("notThisLoops");
+  });
+
+  it("is not this loop's without a work folder", () => {
+    const m = made();
+    cut(m.at("work"));
+    expect(asked(m)).toBe("notThisLoops");
+  });
+
+  // Where the two are two things, the link must not hide behind the real one.
+  it("is not this loop's with a link in other letters beside the real one", (ctx) => {
+    if (cased) return ctx.skip("the two names are one here");
+    for (const [, where, other, to] of places) {
+      const m = made();
+      link(to(m), path.join(path.dirname(where(m)), other));
+      expect(asked(m)).toBe("notThisLoops");
+    }
+  });
+
+  it("is not said to be none when the folder of copies cannot be listed: the error comes out", () => {
+    const m = made();
+    cut(path.join(m.data, "copies"));
+    writeFileSync(path.join(m.data, "copies"), "a file");
+    expect(() => asked(m)).toThrow("ENOTDIR");
+  });
+
+  it("is not said to be none when the folder of copies is a link whose place is away, and is the loop's again once it is back", () => {
+    for (const name of ["copies", "Copies"]) {
+      const m = made();
+      const away = path.join(m.dir, "away");
+      renameSync(path.join(m.data, "copies"), path.join(m.dir, "elsewhere"));
+      link(away, path.join(m.data, name));
+      expect(() => asked(m)).toThrow("ENOENT");
+      if (name !== "copies" && !cased) continue; // two names here, so the copy is not found by this one
+      renameSync(path.join(m.dir, "elsewhere"), away);
+      expect(asked(m)).toEqual(its(m));
+    }
+  });
+
+  it("is none when there is no data folder", () => {
+    const m = made();
+    cut(m.data);
+    expect(asked(m)).toBe("none");
+  });
+
+  // What happens to the copy just before its own folder is listed, its name found in the folder of copies.
+  const atItsListing = (m: Made, act: () => void) => {
+    calls.list = (folder) => {
+      if (folder !== m.folder) return;
+      calls.list = () => {};
+      act();
+    };
+    onTestFinished(() => void (calls.list = () => {}));
+  };
+
+  it("is not said to be none when its own folder may not be listed: the error comes out", () => {
+    const m = made();
+    atItsListing(m, () => {
+      throw Object.assign(new Error("EPERM: made-up refusal"), { code: "EPERM" });
+    });
+    expect(() => asked(m)).toThrow("EPERM: made-up refusal");
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it("is none when its folder goes while it is looked at", () => {
+    const m = made();
+    atItsListing(m, () => cut(m.folder));
+    expect(copyOfLoop(m.data, m.loops, ID)).toBe("none");
+    expect(existsSync(m.folder)).toBe(false);
+  });
+
+  it.each<[string, (m: Made) => void]>([
+    ["its folder becomes a link that leads nowhere", (m) => {
+      renameSync(m.folder, path.join(m.dir, "moved"));
+      link(path.join(m.dir, "nowhere"), m.folder);
+    }],
+    ["the place a linked folder of copies leads to goes", (m) => renameSync(path.join(m.dir, "bigger place"), path.join(m.dir, "away"))],
+  ])("is not said to be none when %s while it is looked at", (_, change) => {
+    const m = made();
+    renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
+    link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
+    atItsListing(m, () => change(m));
+    expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("ENOENT");
   });
 });

@@ -3,7 +3,7 @@
 // of one copy take turns, and only once no box of its session is running for a live session (release 7 design: review and
 // apply "run on the host only after the box has stopped"). Docker is reached only through a DockerRun (choice 69), and the
 // terminal through `ask` and `open`, so tests touch neither.
-import { realpathSync } from "node:fs";
+import { type Dirent, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { withLock } from "../auth/lock.js";
@@ -252,7 +252,7 @@ async function writerLine(w: WriterKept, data: string, io: ReviewIo, nested: boo
 }
 
 // Local time, to the minute, the same on every system.
-function when(iso: string): string {
+export function when(iso: string): string {
   const d = new Date(iso);
   const two = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
@@ -284,13 +284,65 @@ async function copyNamed(name: string, data: string): Promise<ReviewCopy | undef
 
 async function manifestIn(folder: string): Promise<Manifest | undefined> {
   try {
-    const m = JSON.parse(await readFile(path.join(folder, MANIFEST), "utf8")) as Manifest;
-    const ok = typeof m?.root === "string" && typeof m.at === "string" && typeof m.entries === "object" && m.entries !== null && Array.isArray(m.leftOut);
-    return ok ? m : undefined;
+    return manifestOf(await readFile(path.join(folder, MANIFEST), "utf8"));
   } catch {
     return undefined;
   }
 }
+
+// The manifest this text holds, or undefined when it lacks what the review needs; text that is no JSON throws.
+function manifestOf(text: string): Manifest | undefined {
+  const m = JSON.parse(text) as Manifest;
+  const ok = typeof m?.root === "string" && typeof m.at === "string" && typeof m.entries === "object" && m.entries !== null && Array.isArray(m.leftOut);
+  return ok ? m : undefined;
+}
+
+// Whether the copy of this name is the loop's whose record is in `loops` (loopLock.ts, loopsDir, given the same `data`):
+// its folder and manifest when it is, "none" when there is no such copy, else "notThisLoops" (release 13a, the plan of its
+// part 2b, D17). A resume mounts what this calls the loop's, and the clean-up may remove it. So its folder, manifest and
+// work/ must be the real things, not links, and its manifest must name this loop and a project whose folder of loops is
+// `loops`: whoever holds the loop's lock then holds the one `tachi review` takes for the copy (takeLoop). The folder of
+// copies itself may be a link. A folder that is there but cannot be listed throws, as that does not say the copy is gone.
+export function copyOfLoop(data: string, loops: string, id: string): { folder: string; manifest: Manifest } | "none" | "notThisLoops" {
+  const copies = path.join(data, "copies");
+  const folder = path.join(copies, id);
+  const top = path.dirname(copies); // the data folder, spelled as in the paths below it
+  const its = named(listed(copies, top), id);
+  if (!its.length) return "none";
+  if (!isOnly(its, id, "isDirectory")) return "notThisLoops";
+  const inside = listed(folder, top);
+  const file = named(inside, MANIFEST);
+  if (!file.length) return "none";
+  if (!isOnly(file, MANIFEST, "isFile") || !isOnly(named(inside, "work"), "work", "isDirectory")) return "notThisLoops";
+  let manifest: Manifest | undefined;
+  try {
+    manifest = manifestOf(readFileSync(path.join(folder, MANIFEST), "utf8"));
+  } catch {
+    return "notThisLoops";
+  }
+  // A path that is not a full one leads to wherever Tachikoma runs, so it names no project.
+  const ours = manifest?.session === id && path.isAbsolute(manifest.root) && loopsDir(manifest.root, data) === loops;
+  return manifest && ours ? { folder, manifest } : "notThisLoops";
+}
+
+// What a folder in the data folder `top`, or `top` itself, lists: nothing only when it is not there. One whose name is still
+// listed, a link whose place is away, is there, so the error comes out. The listing tells that, as lstat can follow a link.
+function listed(folder: string, top: string): Dirent[] {
+  try {
+    return readdirSync(folder, { withFileTypes: true });
+  } catch (err) {
+    const gone = (err as NodeJS.ErrnoException).code === "ENOENT" && (folder === top || !named(listed(path.dirname(folder), top), path.basename(folder)).length);
+    if (gone) return [];
+    throw err;
+  }
+}
+
+// The entries of this name in any letter case, as on Windows and macOS each leads there.
+const named = (entries: Dirent[], name: string) => entries.filter((e) => e.name.toLowerCase() === name.toLowerCase());
+
+// Whether that is one thing alone, of this kind, in the letters Tachikoma gives it. The kind is the listing's, which gives
+// a link as a link.
+const isOnly = (found: Dirent[], name: string, kind: "isFile" | "isDirectory") => found.length === 1 && found[0]!.name === name && found[0]![kind]();
 
 // Whether the copy's box is out of the way (release 7 plan, Task 21), asked of Docker by the session's label
 // (DockerExecutor.start): "busy" while a box runs and the session's process is alive, as that session may still be
