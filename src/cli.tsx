@@ -87,12 +87,13 @@ import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
+import { listLoops } from "./core/loopCommand.js";
 import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type StartRow } from "./core/loopRecord.js";
 import {
   HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT,
-  loopNotStarted, recordNotWritten,
+  LOOP_USAGE, loopNotStarted, recordNotWritten,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -385,6 +386,18 @@ if (verb === "review") {
   } catch (err) {
     console.error(prose(errorText(err)));
     process.exit(1);
+  }
+}
+
+// `tachi loop` lists this folder's loops that did not finish, then exits (release 13a, part 2b, piece 17). The lines come
+// escaped (loopCommand.ts).
+if (verb === "loop") {
+  if (process.argv.length > 3) fail(LOOP_USAGE);
+  try {
+    for (const line of listLoops(loopsDir(process.cwd()))) console.log(line);
+    process.exit(0);
+  } catch (err) {
+    fail(prose(errorText(err)));
   }
 }
 
