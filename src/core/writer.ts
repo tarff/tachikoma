@@ -104,13 +104,15 @@ export interface WriterBox {
 // The writer a merge is for (step 20): its id and description, its W76 state to set (none: its session's own line),
 // and what the judge is handed after the lead's calls, its session's own calls (Own). `signal`: the writer's stop that
 // cancels its merge (step 21; Tasks): its own stop, Esc in a turn that waits for it and the window's close, never a
-// spending limit's stop (A22).
+// spending limit's stop (A22). `stopped`: called when the user stops the merge at its own question (Ctrl-C), just before it
+// is cancelled (release 13a plan-stage2c, piece 5a: a loop's round, whose loop that ends).
 export interface Merger {
   id: string;
   description: string;
   stage(state?: keyof typeof WRITER_STATES): void;
   own?: Own;
   signal?: AbortSignal;
+  stopped?: () => void;
 }
 
 // A kept copy's folders the lead's file tools may read and never write (step 6's places; step 20): its work/ and its
@@ -255,7 +257,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
   const after = (line: string) => `${answer}\n\n${line}`;
   const notAt = async (why: string) => ({ text: (kept: boolean) => after(nothingMerged(id, why, kept)), keep: await holdsChanges(copy) });
   const stop = new AbortController();
-  const owner: Owner = { name: `${id} (${description})`, signal: stop.signal, stop: () => stop.abort(), id };
+  const owner: Owner = { name: `${id} (${description})`, signal: stop.signal, stop: () => (w.stopped?.(), stop.abort()), id };
   const cancel = () => stop.abort();
   if (w.signal?.aborted) cancel();
   else w.signal?.addEventListener("abort", cancel, { once: true });

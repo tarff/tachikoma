@@ -2339,6 +2339,21 @@ describe("a loop's round", { timeout: 15_000 }, () => {
     return [{ event: "PostToolUse", matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
   }
 
+  // Holds the lock the round's copy is kept or removed under, so the round is still ending once its model's work is over:
+  // `waits` until it is, `free` lets it end.
+  async function holdCopy(w: World) {
+    const lock = writerLock(w.copyOf());
+    const taken = () => vi.mocked(withLock).mock.calls.filter(([l]) => l === lock).length;
+    let free!: () => void;
+    const held = withLock(lock, () => new Promise<void>((resolve) => (free = resolve)));
+    await vi.waitFor(() => expect(free).toBeTypeOf("function"));
+    const before = taken();
+    return {
+      waits: () => vi.waitFor(() => expect(taken()).toBe(before + 1), { timeout: COPY_WAIT_MS }),
+      free: () => (free(), held),
+    };
+  }
+
   const ENDS: [string, { turns?: (Turn | Error)[]; hook?: true; stop?: true }, string, string, object][] = [
     ["finished", { turns: [add, reply("done")] }, "done", "merged: done", {}],
     ["failed", { turns: [new Error("rate limited")] }, "failed", `rate limited\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}`, {}],
@@ -2468,17 +2483,11 @@ describe("a loop's round", { timeout: 15_000 }, () => {
     await asked(worker, 1);
     worker.answer(add);
     await asked(worker, 2);
-    const lock = writerLock(w.copyOf());
-    const taken = () => vi.mocked(withLock).mock.calls.filter(([l]) => l === lock).length;
-    let free!: () => void;
-    const held = withLock(lock, () => new Promise<void>((resolve) => (free = resolve)));
-    await vi.waitFor(() => expect(free).toBeTypeOf("function"));
-    const before = taken();
+    const copy = await holdCopy(w);
     worker.answer(callTool("c2", "report_stuck", { reason: "no way on" }));
-    await vi.waitFor(() => expect(taken()).toBe(before + 1), { timeout: COPY_WAIT_MS });
+    await copy.waits();
     expect(w.tasks.stop("t1")).toBe(true);
-    free();
-    await held;
+    await copy.free();
     expect(await t.done).toEqual({ state: "stopped", text: `no way on\n\n${STUCK}`, stuck: "no way on" });
     expect(t.round).toEqual({ stoppedBy: "user", stuck: "no way on" });
   });
@@ -2507,6 +2516,31 @@ describe("a loop's round", { timeout: 15_000 }, () => {
     expect((await t.done).state).toBe("stopped");
     expect(t.round).toEqual({ stoppedBy: "tool" });
     expect(w.tasks.take()).toEqual([]);
+  });
+
+  // D10: a loop ends for the user's stop and goes on after a hook's.
+  it("loop round: one a hook stopped, which the user stops too while it is still ending, names the user", async () => {
+    const worker = new Held();
+    const w = await world({ worker, hooks: stopHook() });
+    const t = start(w);
+    await asked(worker, 1);
+    const copy = await holdCopy(w);
+    worker.answer(add);
+    await copy.waits();
+    expect(w.tasks.stop("t1")).toBe(true);
+    await copy.free();
+    expect(await t.done).toMatchObject({ state: "stopped", text: `t1 was stopped by a hook: enough\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}` });
+    expect(t.round).toEqual({ stoppedBy: "user" });
+  });
+
+  it.each([["user", "tool"], ["tool", "user"]] as const)("loop round: of a stop by the %s and then by the %s, the first stands", async (first, second) => {
+    const worker = new Held();
+    const w = await world({ worker });
+    const t = start(w);
+    await asked(worker, 1);
+    expect([w.tasks.stop("t1", first), w.tasks.stop("t1", second)]).toEqual([true, false]);
+    expect((await t.done).state).toBe("stopped");
+    expect(t.round).toEqual({ stoppedBy: first });
   });
 
   it("loop round: Ctrl-C at a question of its model's work is the user's stop", async () => {

@@ -925,7 +925,10 @@ export class Tasks {
         return r;
       }
       const merge = this.#stops.get(t.id)!.merge.signal;
-      const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}) };
+      // Ctrl-C at its merge's question stops the merge alone, by the merge's own owner (mergeCopy), so a round is told here.
+      const { round: end } = t;
+      const stopped = end ? { stopped: () => void (end.stoppedBy ??= "user") } : {};
+      const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}), ...stopped };
       // Stopped, by any stop or a spending limit's ending (W31), or failed: never merged, W71 said after its words (#run).
       let answer = r?.state === "done" && !signal.aborted ? r.text : undefined;
       if (answer !== undefined && !mine.holds) {
@@ -946,11 +949,6 @@ export class Tasks {
         text = await finish(kit, copy, answer, writer, why, t.parent === undefined ? undefined : this.#nested(t.parent, kit));
       } finally {
         if (t.stage) stage(undefined);
-      }
-      // Ctrl-C at its merge's question stops the merge alone, through the merge's own owner (writer.ts, mergeCopy), so for
-      // a loop's round that stop is read from the merge's words: nothing else cancels a merge while `merge` still stands.
-      if (t.round && !merge.aborted && [true, false].some((kept) => text.endsWith(nothingMerged(t.id, NOT_MERGED.cancelled, kept)))) {
-        t.round.stoppedBy ??= "user";
       }
       if (answer === undefined) {
         this.#unmerged.set(t.id, text);
