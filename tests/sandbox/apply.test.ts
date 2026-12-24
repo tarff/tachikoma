@@ -806,6 +806,114 @@ describe("a copy's file that changed after it was applied", () => {
     expect(await paths(w)).toEqual(["changed b.txt"]);
   });
 
+  // Where names differ only in letter case, a disk that ignores it finds the new file under the old name too; where both
+  // names can be there, the same rows are right, as only one is.
+  const rename = (w: World, from: string, to: string) => renameSync(path.join(w.ctx.work, from), path.join(w.ctx.work, to));
+  const names = (w: World) => readdirSync(w.root).filter((name) => name !== ".tachikoma");
+
+  it("keeps the project's file when one renamed only in letter case changes after it was applied", async () => {
+    const w = world({ "Readme.md": "a\n" });
+    rename(w, "Readme.md", "README.md");
+    expect(await paths(w)).toEqual(["added README.md", "deleted Readme.md"]);
+    expect((await applyAll(w)).map((o) => o.result)).toEqual(["applied", "applied"]);
+    expect(await paths(w)).toEqual([]);
+    w.box("README.md", "two\n");
+    expect(await paths(w)).toEqual(["added README.md"]);
+    expect(await applyAll(w)).toEqual([{ path: "README.md", result: "applied" }]);
+    expect(names(w)).toEqual(["README.md"]);
+    expect(w.read("README.md")).toBe("two\n");
+    expect(await paths(w)).toEqual([]);
+  });
+
+  it("keeps the project's files when a folder renamed only in letter case has one change after it was applied", async () => {
+    const w = world({ "src/a.txt": "a\n", "src/b.txt": "b\n" });
+    rename(w, "src", "Src");
+    await applyAll(w);
+    expect(await paths(w)).toEqual([]);
+    w.box("Src/a.txt", "two\n");
+    expect(await paths(w)).toEqual(["added Src/a.txt"]);
+    expect(await applyAll(w)).toEqual([{ path: "Src/a.txt", result: "applied" }]);
+    expect([w.read("Src/a.txt"), w.read("Src/b.txt")]).toEqual(["two\n", "b\n"]);
+    expect(await paths(w)).toEqual([]);
+  });
+
+  it("is renamed in the project when an added file applied before is renamed only in letter case, its text changed or not", async () => {
+    for (const text of ["one\n", "two\n"]) {
+      const w = world({});
+      w.box("new.txt", "one\n");
+      await applyAll(w);
+      rename(w, "new.txt", "New.txt");
+      w.box("New.txt", text);
+      expect(await paths(w)).toEqual(["added New.txt", "deleted new.txt"]);
+      expect((await applyAll(w)).map((o) => o.result)).toEqual(["applied", "applied"]);
+      expect(names(w)).toEqual(["New.txt"]);
+      expect(w.read("New.txt")).toBe(text);
+      expect(await paths(w)).toEqual([]);
+    }
+  });
+
+  it("is renamed back in the project when the copy takes back a rename in letter case that was applied", async () => {
+    for (const text of ["a\n", "two\n"]) {
+      const w = world({ "Readme.md": "a\n" });
+      rename(w, "Readme.md", "README.md");
+      await applyAll(w);
+      rename(w, "README.md", "Readme.md");
+      w.box("Readme.md", text);
+      expect(await paths(w)).toEqual(["deleted README.md", `${text === "a\n" ? "added" : "changed"} Readme.md`]);
+      expect((await applyAll(w)).map((o) => o.result)).toEqual(["applied", "applied"]);
+      expect(names(w)).toEqual(["Readme.md"]);
+      expect(w.read("Readme.md")).toBe(text);
+      expect(await paths(w)).toEqual([]);
+    }
+  });
+
+  // Whether the test's disk ignores letter case, as Windows' and macOS's do: the project then holds one file for both names.
+  const oneName = (w: World) => existsSync(path.join(w.copies, "WORK"));
+
+  it("is not deleted under its old name once a rename in letter case was applied without the delete", async (t) => {
+    for (const had of [true, false]) {
+      const w = world(had ? { "new.txt": "a\n" } : {});
+      needGit(t, w);
+      w.box("new.txt", "one\n");
+      await applyAll(w);
+      rename(w, "new.txt", "New.txt");
+      expect(await paths(w)).toEqual(["added New.txt", "deleted new.txt"]);
+      if (existsSync(w.backup("new.txt"))) unlinkSync(w.backup("new.txt")); // moved, as a refusal over it asks
+      const [added] = (await review(w)).changes; // the delete skipped, or failed as another program held the file
+      expect(await applyChange(added!, w.ctx, true, { env: w.env })).toEqual({ path: "New.txt", result: "applied" });
+      expect(await paths(w)).toEqual(oneName(w) ? [] : ["deleted new.txt"]);
+      await applyAll(w);
+      expect(w.read("New.txt")).toBe("one\n");
+      // Gone from the copy too, it is a delete again.
+      gone(w, "New.txt");
+      expect(await paths(w)).toContain("deleted New.txt");
+      await applyAll(w);
+      expect(names(w)).toEqual([]);
+    }
+  });
+
+  it("is listed as deleted once, not for ever, when a folder is at its path", async () => {
+    const w = world({});
+    w.box("new", "one\n");
+    await applyAll(w);
+    gone(w, "new");
+    w.box("new/in.txt", "in\n");
+    expect(await paths(w)).toEqual(["deleted new", "added new/in.txt"]);
+    expect((await applyAll(w)).map((o) => o.result)).toEqual(["applied", "applied"]);
+    expect(w.read("new/in.txt")).toBe("in\n");
+    expect(await paths(w)).toEqual([]);
+  });
+
+  it("is not looked for through a link whose name differs from its folder's only in letter case", async () => {
+    const w = world({});
+    w.box("new/x.txt", "one\n");
+    await applyAll(w);
+    rmTree(path.join(w.ctx.work, "new"));
+    writeFileSync(path.join(w.outside, "x.txt"), "outside\n"); // other text, so read through the link it would be a change
+    symlinkSync(w.outside, path.join(w.ctx.work, "New"), "junction");
+    expect(await paths(w)).toEqual(["link New", "deleted new/x.txt"]);
+  });
+
   // The review of this piece's finding, by the real merge: the reviewer's own trial.
   it("is listed, counted and applied when a writer's newer file was merged into a copy kept for a conflict", async () => {
     const w = world({ "a.txt": "a\n", "b.txt": "b\n" });

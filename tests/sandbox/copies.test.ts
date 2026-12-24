@@ -13,7 +13,7 @@ import { visible } from "../../src/core/permissions.js";
 import { mergeUnderWay } from "../../src/core/writerText.js";
 import { commandEnv, system32 } from "../../src/exec/env.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
-import { toReview } from "../../src/sandbox/apply.js";
+import { applyChange, toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, retireCopy, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keep, recoverWriters, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
@@ -1837,6 +1837,21 @@ describe("whether a copy is this loop's", () => {
       const answer: DockerRun = async () => (writeFileSync(m.at("work/a.txt"), "the last edit\n"), ok());
       expect(await retire(m, { answer })).toEqual({ answer: "kept", asked: [REMOVAL] });
       expect(readFileSync(m.at("work/a.txt"), "utf8")).toBe("the last edit\n");
+    });
+
+    // A review that applied a.txt and was cut short before it removed the copy.
+    it("is kept when a file that was applied has changed in it since, and is removed when none has", async () => {
+      for (const [since, want] of [["the last edit\n", "kept"], [undefined, "removed"]] as const) {
+        const m = made();
+        const [change, ...more] = (await toReview(m.manifest, m.folder, ID)).changes;
+        expect(more).toEqual([]);
+        expect(await applyChange(change!, { root: m.root, work: m.at("work"), base: m.at("base"), session: ID, manifest: m.manifest })).toEqual({ path: "a.txt", result: "applied" });
+        expect(readFileSync(path.join(m.root, "a.txt"), "utf8")).toBe("edited\n");
+        if (since !== undefined) writeFileSync(m.at("work/a.txt"), since);
+        const before = all(m);
+        expect(await retire(m)).toEqual({ answer: want, asked: [REMOVAL] });
+        expect(all(m)).toEqual(want === "kept" ? before : besides(m, before));
+      }
     });
 
     it.each<[string, (m: Made) => void]>([

@@ -87,7 +87,7 @@ export async function applyChange(c: Change, ctx: ApplyContext, merge = false, o
       : c.kind === "added" ? now.kind === "none" : now.kind === "file" && was?.type === "file" && now.sha256 === was.sha256 && now.exec === was.exec;
   const from = path.join(ctx.work, ...c.path.split("/"));
   const log = path.join(path.dirname(ctx.work), "applied.jsonl");
-  const job: Job = { root, rel: c.path, session: ctx.session, log, opts, folds, copy: heldAs(await stateOf(from)), again };
+  const job: Job = { root, rel: c.path, session: ctx.session, log, opts, folds, copy: await heldIn(from, c), again };
   if (same) return replace(job, now, c.kind === "deleted" ? undefined : { file: await boxFile(from), mode: modeFor(now, c.execAfter ?? false) });
   if (c.binary) return conflict(BINARY);
   if (!merge) return conflict(CHANGED_SINCE);
@@ -271,7 +271,11 @@ export async function stateOf(file: string | undefined): Promise<Now> {
 // What a log row records for a real path: a file's hash, or empty for nothing there; undefined for anything else.
 const hashOf = (now: Now) => (now.kind === "file" ? now.sha256 : now.kind === "none" ? "" : undefined);
 // What a log row records of the copy's own path: the same, and " x" after the hash of an executable file.
-const heldAs = (now: Now) => (now.kind === "file" && now.exec ? `${now.sha256} x` : hashOf(now));
+const marked = (sha256: string, exec: boolean) => (exec ? `${sha256} x` : sha256);
+const heldAs = (now: Now) => (now.kind === "file" ? marked(now.sha256, now.exec) : hashOf(now));
+// The same of the copy's file of a change, `file`. A deleted one is not looked for: where names differ only in letter
+// case, a disk that ignores it gives the file of the new name, which the box added, for the old.
+const heldIn = async (file: string, c: Change) => (c.kind === "deleted" ? "" : heldAs(await stateOf(file)));
 // In heldAs's place where a log cannot tell it: nothing is held as this, so the path is listed, and is a conflict.
 const UNTOLD = "?";
 
@@ -499,6 +503,11 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
   const [found, before] = await Promise.all([changes(manifest, work), begunSoFar(session, path.dirname(path.dirname(folder)))]);
   const at = (rel: string) => path.join(work, ...rel.split("/"));
   const begun = new Map(before.map((b) => [b.outcome.path, b]));
+  // Whether the copy's file of that path was renamed only in letter case, on a disk that ignores it, and applied under the
+  // new name: the project holds one file for both, which a delete of the old name listed again would take.
+  const renamed = async (rel: string) =>
+    before.some((b) => b.outcome.result === "applied" && b.copy !== "" && b.outcome.path !== rel && b.outcome.path.toLowerCase() === rel.toLowerCase()) &&
+    (await lstat(at(rel)).catch(missing))?.isFile() === true;
   const listed: Change[] = [];
   for (const c of found.changes) {
     const b = begun.get(c.path);
@@ -506,18 +515,21 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
     if (c.ignored) continue;
     if (b?.copy === undefined) {
       if (b?.outcome.result !== "applied") listed.push(c);
-    } else if (heldAs(await stateOf(at(c.path))) !== b.copy) listed.push({ ...c, applied: b.copy });
+    } else if ((await heldIn(at(c.path), c)) !== b.copy && !(c.kind === "deleted" && (await renamed(c.path)))) listed.push({ ...c, applied: b.copy });
   }
-  // What was applied and is no change now, the copy's file being as the snapshot had it again. Nothing under a path that
-  // became a link or changed its type is looked at, as that is applied by hand, whole.
+  // What was applied and is no change now: the copy's file is as the snapshot had it, or, for one the snapshot did not
+  // have, gone. Told by the manifest, as changes() goes by the exact names in work/ (heldIn). Nothing under a path that
+  // became a link or changed its type is listed, as that is applied by hand, whole.
   const byHand = found.changes.filter((c) => !("binary" in c)).map((c) => `${c.path}/`);
   for (const [rel, { copy }] of begun) {
     if (copy === undefined || byHand.some((p) => rel.startsWith(p))) continue;
-    const now = await stateOf(at(rel));
-    if (heldAs(now) === copy) continue;
+    const was = Object.hasOwn(manifest.entries, rel) ? manifest.entries[rel] : undefined;
+    const file = was?.type === "file" ? was : undefined;
+    if ((file ? marked(file.sha256, file.exec) : "") === copy) continue;
+    if (!file && (await renamed(rel))) continue;
     const execBefore = copy === "" ? undefined : copy.endsWith(" x");
-    if (now.kind !== "file") listed.push({ kind: "deleted", path: rel, binary: false, execBefore, ignored: false, applied: copy });
-    else listed.push({ kind: copy === "" ? "added" : "changed", path: rel, binary: await binaryAt(at(rel)), execBefore, execAfter: now.exec, ignored: false, applied: copy });
+    if (!file) listed.push({ kind: "deleted", path: rel, binary: false, execBefore, ignored: false, applied: copy });
+    else listed.push({ kind: copy === "" ? "added" : "changed", path: rel, binary: await binaryAt(at(rel)), execBefore, execAfter: file.exec, ignored: false, applied: copy });
   }
   return {
     changes: listed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
