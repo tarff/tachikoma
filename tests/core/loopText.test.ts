@@ -164,6 +164,10 @@ describe("loopText: a loop's lines with -p (W17 to W25, W72, W78, W79)", () => {
     expect(T.roundLine(2, undefined, "stopped")).toBe("Round 2: stopped.");
   });
 
+  it("says when a timer loop's next round starts", () => {
+    expect(T.waitingLine(2, "2026-12-25 09:05")).toBe("Waiting: round 2 starts at 2026-12-25 09:05.");
+  });
+
   it("says a round sent no request, the last sentence only when the loop has a name to carry on", () => {
     const line = "Round 2 sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.";
     expect(T.noRequest(2, "ab12")).toBe(`${line} Once the cause is mended: tachi loop resume ab12`);

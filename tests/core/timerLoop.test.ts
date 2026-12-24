@@ -23,6 +23,7 @@ import {
 import { errorText } from "../../src/core/types.js";
 import { system32 } from "../../src/exec/env.js";
 import type { OsLock } from "../../src/memory/oslock.js";
+import { when } from "../../src/sandbox/copies.js";
 import { fileTempDir, tempDir } from "../helpers.js";
 
 // Release 13a plan, part 2a, pieces 3 to 6, 8 and 9 (R3, C2 and C3). Every limit, time and charge below is a test fixture, not a
@@ -1377,6 +1378,50 @@ describe("a timer loop's schedule", () => {
     expect(clock.time).toBe(90 * MIN);
   });
 
+  it.each<[string, typeof RANGE | typeof EVERY_30, number, number | null, number | null, number[]]>([
+    ["one interval", EVERY_30, 5, null, null, [30]],
+    ["one interval, a start skipped while the round ran", EVERY_30, 70, null, null, [90]],
+    ["the wait the model chose", RANGE, 5, 45, null, [45]],
+    ["the longest wait with none chosen", RANGE, 5, null, null, [120]],
+    ["a deadline after the start", EVERY_30, 5, null, 31, [30]],
+    ["nothing with a deadline at the same moment", EVERY_30, 5, null, 30, []],
+    ["nothing with a deadline before the start", EVERY_30, 5, null, 20, []],
+    ["nothing with a deadline that passed", EVERY_30, 5, null, 4, []],
+    ["nothing when the start is met as the round ends", EVERY_30, 60, null, null, []],
+    ["nothing when the chosen wait has passed", RANGE, 25, 10, null, []],
+  ])("tells the next start once, as the wait begins: %s", async (_, every, ended, chose, deadline, at) => {
+    const { clock, schedule } = after5(every);
+    clock.time = ended * MIN;
+    const told: number[] = [];
+    const wait = schedule.wait(chose && chose * MIN, deadline && deadline * MIN, never(), (start) => void told.push(start / MIN));
+    expect(told).toEqual(at);
+    clock.finish();
+    await wait;
+    expect(told).toEqual(at);
+  });
+
+  it("tells no start before the first round, nor after a stop", async () => {
+    const told: number[] = [];
+    const tell = (start: number) => void told.push(start);
+    await timerSchedule(EVERY_30, new FakeClock()).wait(null, null, never(), tell);
+    await after5().schedule.wait(null, null, AbortSignal.abort(), tell);
+    expect(told).toEqual([]);
+  });
+
+  it.each<[string, (clock: FakeClock) => void, number]>([
+    ["set forward", (clock) => clock.fire(26 * MIN), 30],
+    ["set back", (clock) => clock.fire(2 * MIN), 30],
+    ["asleep past the start", (clock) => clock.sleep(195 * MIN), 201],
+  ])("tells the start once though the clock is then %s", async (_, change, at) => {
+    const { clock, schedule } = after5();
+    const told: number[] = [];
+    const wait = schedule.wait(null, null, never(), (start) => void told.push(start / MIN));
+    change(clock);
+    clock.finish();
+    expect(await now(wait)).toBe("start");
+    expect([told, clock.time / MIN]).toEqual([[30], at]);
+  });
+
   // Between rounds nothing else keeps the loop's process alive, so this timer must (the budget's does not).
   it("by default uses the system's clock and a timer that keeps the process alive", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -1825,9 +1870,9 @@ describe("a timer loop's rounds", () => {
         loops: LOOPS, id, clock, ledger, counts, hooks, say, signal: stop.signal, start: startRound,
         schedule: {
           begin: schedule.begin,
-          async wait(chose, deadline, signal) {
+          async wait(chose, deadline, signal, tell) {
             chosen.push(chose);
-            const wait = schedule.wait(chose, deadline, signal);
+            const wait = schedule.wait(chose, deadline, signal, tell);
             given.waiting?.();
             const how = await wait;
             given.waited?.();
@@ -1865,13 +1910,15 @@ describe("a timer loop's rounds", () => {
     readdirSync(dir, { recursive: true, withFileTypes: true })
       .map((e) => [path.join(e.parentPath, e.name), e.isFile() ? readFileSync(path.join(e.parentPath, e.name), "utf8") : ""])
       .sort();
+  // The line as round `n`'s wait begins, which starts so many minutes after the launch.
+  const waits = (n: number, minutes: number) => `Waiting: round ${n} starts at ${when(new Date(LAUNCHED + minutes * MIN).toISOString())}.`;
   const limit = (kind: LimitKind, used: string, max: string) => `The ${kind === "requests" ? "request" : kind} limit ran out: ${used} of ${max}.`;
 
   it("timer: ten rounds, each at its time, and no wait after the last", async () => {
     const t = timer({ limits: { rounds: 10 } }, ...Array<Step>(10).fill(good));
     expect(await t.run()).toEqual({ how: "finished", failed: false });
-    const lines = Array.from({ length: 10 }, (_, i) => `Round ${i + 1} of 10: finished.`);
-    expect(t.said).toEqual([...lines, "The loop finished: 10 of 10 rounds."]);
+    const lines = Array.from({ length: 10 }, (_, i) => [`Round ${i + 1} of 10: finished.`, waits(i + 2, 30 * (i + 1))]).flat();
+    expect(t.said).toEqual([...lines.slice(0, -1), "The loop finished: 10 of 10 rounds."]);
     expect(t.events).toEqual(Array.from({ length: 10 }, (_, i) => ({ round: i + 1, of: 10, ended: "finished" })));
     expect(t.begun).toEqual([0, 30, 60, 90, 120, 150, 180, 210, 240, 270]);
     expect(t.chosen).toHaveLength(9);
@@ -1909,7 +1956,7 @@ describe("a timer loop's rounds", () => {
   it("timer: the time limit ends the loop in the wait, at its moment", async () => {
     const t = timer({ limits: { time: 60 * MIN }, counts: "wall", every: { shortest: 40 * MIN, longest: null } }, good, good);
     expect(await t.run()).toEqual({ how: "time", failed: false });
-    expect(t.said).toEqual(["Round 1: finished.", "Round 2: finished.", "The time limit ran out: 1h of 1h (wall-clock time)."]);
+    expect(t.said).toEqual(["Round 1: finished.", waits(2, 40), "Round 2: finished.", "The time limit ran out: 1h of 1h (wall-clock time)."]);
     expect(t.begun).toEqual([0, 40]);
     expect(t.handed.map((h) => [h.limits.time, h.deadline])).toEqual([[60 * MIN, LAUNCHED + 60 * MIN], [20 * MIN, LAUNCHED + 60 * MIN]]);
     expect(t.told).toEqual(["time"]);
@@ -1958,7 +2005,7 @@ describe("a timer loop's rounds", () => {
   it("timer: a failure message in round 2 stops the loop before round 3, with nothing said of it", async () => {
     const t = timer({}, good, { rows: [BEGAN], message: "disk full" });
     expect(await t.run()).toEqual({ how: "notWritten", failed: false });
-    expect(t.said).toEqual(["Round 1 of 3: finished."]);
+    expect(t.said).toEqual(["Round 1 of 3: finished.", waits(2, 30)]);
     expect(t.events).toHaveLength(1);
   });
 
@@ -1982,7 +2029,7 @@ describe("a timer loop's rounds", () => {
     const models = () => (++asked === 2 ? ["openai:a", null, "ollama:x", null] : PAID);
     const t = timer({ limits: { cost: 100 }, models }, good);
     expect(await t.run()).toEqual({ how: "local", failed: false });
-    expect(t.said).toEqual(["Round 1: finished.", costAlone("--max-cost", "ollama:x")]);
+    expect(t.said).toEqual(["Round 1: finished.", waits(2, 30), costAlone("--max-cost", "ollama:x")]);
     expect([t.begun, t.chosen.length, asked, t.told]).toEqual([[0], 1, 2, ["local"]]);
   });
 
@@ -1994,6 +2041,38 @@ describe("a timer loop's rounds", () => {
     expect(t.begun).toEqual([0, 45, 165]);
     expect(t.chosen).toEqual([45 * MIN, null]);
     expect(t.handed.map((h) => h.note)).toEqual([null, "look again", null]);
+  });
+
+  it("timer: each wait is said with the start it ends at, chosen or the longest, and none for a round that is due", async () => {
+    const chose = (wait: number): RoundRow => ({ row: "wait", wait: wait * MIN, note: null, time: 0 });
+    const every = { shortest: 10 * MIN, longest: 120 * MIN };
+    const t = timer({ limits: { rounds: 4 }, every },
+      { rows: [BEGAN, chose(45), ...GOOD.slice(1)] }, good, { rows: [BEGAN, chose(10), ...GOOD.slice(1)], takes: 25 * MIN }, good);
+    await t.run();
+    expect(t.begun).toEqual([0, 45, 165, 190]);
+    expect(t.said).toEqual([
+      "Round 1 of 4: finished.", waits(2, 45), "Round 2 of 4: finished.", waits(3, 165),
+      "Round 3 of 4: finished.", "Round 4 of 4: finished.", "The loop finished: 4 of 4 rounds.",
+    ]);
+  });
+
+  it("timer: the wait is said after a failed and a stuck round too, and in a loop resumed", async () => {
+    const before = timer({ limits: { rounds: 1 } }, good);
+    await before.run();
+    addRow(before.folder, { row: "running again", limits: { ...NONE, rounds: 4 }, time: 5 * MIN });
+    const t = timer({ on: before.id }, { rows: ran("failed") }, { rows: ran("stuck", { reason: "x" }) }, good);
+    await t.run();
+    expect(t.said).toEqual([
+      "Round 2 of 4: a request failed.", waits(3, 30), "Round 3 of 4: the model reported it was stuck: x", waits(4, 60),
+      "Round 4 of 4: finished.", "The loop finished: 4 of 4 rounds.",
+    ]);
+  });
+
+  it("timer: a wait too long for a date to be written is not said", async () => {
+    const every = { shortest: parseTime("2400000000h", "--every"), longest: null };
+    const t = timer({ every, waiting: () => t.stop.abort() }, good);
+    expect(await t.run()).toEqual({ how: "stopped", failed: false });
+    expect(t.said).toEqual(["Round 1 of 3: finished."]);
   });
 
   it("timer: in working time each totals row has the sum of the rounds' own times, whatever the clock says", async () => {
@@ -2043,7 +2122,7 @@ describe("a timer loop's rounds", () => {
     const t = timer({ on: before.id }, good, good);
     expect(await t.run()).toEqual({ how: "finished", failed: false });
     expect(t.handed[0]!.limits).toEqual({ time: 50 * MIN, requests: 3, cost: null });
-    expect(t.said).toEqual(["Round 1 of 2: finished.", "Round 2 of 2: finished.", "The loop finished: 2 of 2 rounds."]);
+    expect(t.said).toEqual(["Round 1 of 2: finished.", waits(2, 30), "Round 2 of 2: finished.", "The loop finished: 2 of 2 rounds."]);
     expect(t.state().totals.map((row) => row.how)).toEqual(["noResult", "finished", "finished"]);
   });
 
@@ -2204,7 +2283,7 @@ describe("a timer loop's rounds", () => {
       }, good);
       expect(await t.run()).toEqual({ how: "stopped", failed: false });
       expect(during).toEqual([["stopped"]]);
-      expect([t.said, t.begun]).toEqual([["Round 1 of 3: finished."], [0]]);
+      expect([t.said, t.begun]).toEqual([["Round 1 of 3: finished.", waits(2, 30)], [0]]);
       expect(t.minutes()).toBe(5); // the wait was not sat out
     });
 

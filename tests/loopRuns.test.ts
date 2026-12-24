@@ -63,6 +63,16 @@ const left = (h: Harness) => {
 };
 const lines = (text: string) => text.split("\n").filter(Boolean);
 const failed = (n: number, max: number, code: number) => checkLine(n, max, { code });
+// The line as the wait for a timer loop's round `n` begins, whatever its time.
+const waitLine = (n: number) => expect.stringMatching(`^Waiting: round ${n} starts at \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d\\.$`) as string;
+// A loop's lines without those of its waits, where the interval is so short that a round can be due just as its wait would
+// begin, which is then not said. Each must come right after the line of the round before.
+const unwaited = (said: string[]) =>
+  said.filter((line, i) => {
+    const n = Number(/^Waiting: round (\d+) starts at \d{4}-\d\d-\d\d \d\d:\d\d\.$/.exec(line)?.[1] ?? 0);
+    if (n) expect(said[i - 1]).toMatch(new RegExp(`^Round ${n - 1}( of \\d+)?: `));
+    return !n;
+  });
 
 // A check command of this computer's own, for the sandbox off: its Nth run prints its number and ends with the Nth of these
 // codes. Node is named by its full path, as the harness gives an empty PATH.
@@ -1391,7 +1401,7 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect(h.sent.map((request) => [(request as Request & { model: string }).model, lastText(request).includes(prompt)])).toEqual([["lead", true], ["lead", true]]);
     expect(r.stdout().split('"done"')).toHaveLength(3);
     expect(loopEvents(r)).toEqual([{ round: 1, of: 2, ended: "finished" }, { round: 2, of: 2, ended: "finished" }, { ended: "finished" }]);
-    expect(lines(r.stderr()).filter((line) => /^(The loop|Round) /.test(line))).toEqual([roundLine(1, 2, "finished"), roundLine(2, 2, "finished"), loopFinished(2, 2)]);
+    expect(unwaited(lines(r.stderr()).filter((line) => /^(The loop |Round |Waiting: )/.test(line)))).toEqual([roundLine(1, 2, "finished"), roundLine(2, 2, "finished"), loopFinished(2, 2)]);
     expect(h.calls().filter((c) => c[0] === "run" && c.some((a) => a.endsWith(":/work")))).toHaveLength(2);
     const [id] = locks(h);
     expect([records(h), locks(h).length, inFolder(roundLockFolder(loops(h), id!, "")).length]).toEqual([[], 1, 2]);
@@ -1594,17 +1604,40 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect(roundsLeft(h, id)).toEqual([]);
   });
 
+  // The loop's own process looks at the clock each minute of its wait (LOOK_EVERY), here each 20 ms, and its hour passes once "go" is
+  // there.
+  it("every: a wait is said as it begins, with when the next round starts", async () => {
+    const h = await harness();
+    const go = path.join(h.top, "go");
+    const module = imported(`import { existsSync } from "node:fs";
+      const [now, set] = [Date.now, setTimeout];
+      if (!process.env.TACHI_LOOP_ROUND) {
+        Date.now = () => now() + (existsSync(${JSON.stringify(go)}) ? 3_600_000 : 0);
+        globalThis.setTimeout = (fn, ms, ...more) => set(fn, ms === 60_000 ? 20 : ms, ...more);
+      }`);
+    const anHourOn = () => `Waiting: round 2 starts at ${when(new Date(Date.now() + 3_600_000).toISOString())}.`;
+    const earliest = anHourOn();
+    const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-rounds", "2", "-p", "look"], { imports: [module] });
+    await h.until(() => expect(lines(r.stderr())).toEqual([roundLine(1, 2, "finished"), waitLine(2)]));
+    const waiting = lines(r.stderr())[1]!;
+    expect([earliest, anHourOn()]).toContain(waiting); // the minute can turn meanwhile
+    expect([r.child.exitCode, h.sent.length]).toEqual([null, 1]);
+    writeFileSync(go, "");
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([0, "done\ndone\n", 2]);
+    expect(lines(r.stderr())).toEqual([roundLine(1, 2, "finished"), waiting, roundLine(2, 2, "finished"), loopFinished(2, 2)]);
+  });
+
   // Nothing but the wait's timer keeps the loop's process alive then: without it the process would end by itself, not with 130.
   it("every: Ctrl-C in the wait", async () => {
     const h = await harness();
     const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-rounds", "2", "-p", "look"]);
     const finished = roundLine(1, 2, "finished");
-    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[finished], 1]));
+    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[finished, waitLine(2)], 1]));
     expect(r.child.exitCode).toBeNull();
     h.ctrlC();
     expect([await r.closed, r.stdout(), h.sent.length]).toEqual([CTRL_C, "done\n", 1]);
     const { id, state } = left(h);
-    expect(lines(r.stderr())).toEqual([finished, notFinished(id)]);
+    expect(lines(r.stderr())).toEqual([finished, waitLine(2), notFinished(id)]);
     expect(state).toMatchObject({ state: "unfinished", ended: "stopped", roundsUsed: 1, uncounted: [], totals: [{ how: "finished" }] });
   });
 
@@ -1679,7 +1712,7 @@ describe("tachi loop", { timeout: 60_000 }, () => {
   it("list: a timer loop stopped by Ctrl-C in its wait", async () => {
     const h = await harness();
     const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-rounds", "3", "-p", "look"]);
-    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, 3, "finished")], 1]));
+    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, 3, "finished"), waitLine(2)], 1]));
     const { id } = left(h);
     expect(await loopCommand(h)).toEqual(one(h, id, `  every 1h  round 2 of 3  in use by process ${r.child.pid} (a running loop)`));
     h.ctrlC();
@@ -2635,7 +2668,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
   it("resume: timer, the models of now under a cost limit alone", async () => {
     const h = await harness(() => ({ text: "done", cost: 0.01 }));
     const r = h.tachi(["--lead", "openrouter:lead", "--no-memory", "--sandbox", "off", "--every", "1h", "--max-cost", "1", "-p", "look"]);
-    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, undefined, "finished")], 1]));
+    await h.until(() => expect([lines(r.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, undefined, "finished"), waitLine(2)], 1]));
     h.ctrlC();
     expect(await r.closed).toBe(CTRL_C);
     rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
@@ -2690,7 +2723,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
   };
   const roundsLeft = (h: Harness, id: string) => inFolder(path.join(recordFolder(loops(h), id), "rounds"));
   // The loop's own lines on stderr, without a round's.
-  const own = (r: Run) => lines(r.stderr()).filter((line) => /^(Carrying on|The loop|Round) /.test(line));
+  const own = (r: Run) => lines(r.stderr()).filter((line) => /^(Carrying on |The loop |Round |Waiting: )/.test(line));
 
   it("resume: timer, after a round with no result", async () => {
     const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
@@ -2701,7 +2734,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     expect([await first.closed, lines(first.stderr())]).toEqual([1, [noResult(1), notFinished(id)]]);
     const r = h.resume([id]);
     expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]); // --json is not brought back
-    expect(lines(r.stderr())).toEqual([carryingOn(id, 1, 2), roundLine(1, 2, "finished"), roundLine(2, 2, "finished"), loopFinished(2, 2)]);
+    expect(unwaited(lines(r.stderr()))).toEqual([carryingOn(id, 1, 2), roundLine(1, 2, "finished"), roundLine(2, 2, "finished"), loopFinished(2, 2)]);
     expect([h.sent.length, h.sent.map((request) => lastText(request).includes("look"))]).toEqual([3, [true, true, true]]);
     const again = h.resume([id]);
     expect([await again.closed, again.stdout(), again.stderr()]).toEqual([1, "", `${noSuchLoop(id)}\n`]);
@@ -2817,7 +2850,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     const h = await harness(() => ({ text: "done", cost: 0.01 }));
     settings(h, { lead: "openrouter:lead" });
     const first = h.tachi(["--no-memory", "--sandbox", "off", "--every", "1h", "--max-cost", "1", "-p", "look"]);
-    await h.until(() => expect([lines(first.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, undefined, "finished")], 1]));
+    await h.until(() => expect([lines(first.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, undefined, "finished"), waitLine(2)], 1]));
     h.ctrlC();
     expect(await first.closed).toBe(CTRL_C);
     rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
@@ -2851,7 +2884,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     const { hooks, seen } = seesRound(h);
     settings(h, { hooks, mcpServers: { far: { type: "http", url: "https://example.invalid/mcp" } } });
     const first = h.tachi([...LEAD, "--sandbox", "copy", "--every", "1h", "--max-rounds", "2", "-p", "look"], { env: { TACHI_LOOP_RESUMED: "1" } });
-    await h.until(() => expect(own(first)).toEqual([roundLine(1, 2, "finished")]));
+    await h.until(() => expect(own(first)).toEqual([roundLine(1, 2, "finished"), waitLine(2)]));
     h.ctrlC();
     expect(await first.closed).toBe(CTRL_C);
     rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
@@ -2902,13 +2935,13 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     const first = h.tachi(["--sandbox", "off", ...EVERY, "3", "-p", "look"]);
     expect(await first.closed).toBe(1);
     const { id } = left(h);
-    const said = lines(first.stderr());
+    const said = unwaited(lines(first.stderr()));
     expect([said[0], said[1], said.at(-1)]).toEqual([roundLine(1, 3, "finished"), expect.stringMatching(/^No lead model given\. Pass --lead, /), noRequest(2, id)]);
     expect(first.stderr()).toContain("Usage:");
     lead({ lead: "openai:lead" });
     const r = h.resume([id]);
     expect([await r.closed, r.stdout(), h.sent.length]).toEqual([1, "done\n", 2]);
-    expect(lines(r.stderr())).toEqual([
+    expect(unwaited(lines(r.stderr()))).toEqual([
       carryingOn(id, 2, 3), roundLine(2, 3, "finished"), noLeadNow(path.join("~", ".tachikoma", SETTINGS)), noRequest(3, id),
     ]);
   });
@@ -2951,7 +2984,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     await h.until(() => expect(wait()).toBeGreaterThan(ONE_MINUTE / 2));
     expect(wait()).toBeLessThan(ONE_MINUTE);
     h.ctrlC();
-    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([CTRL_C, "done\n", [carryingOn(id, 1, 3), roundLine(1, 3, "finished"), notFinished(id)]]);
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([CTRL_C, "done\n", [carryingOn(id, 1, 3), roundLine(1, 3, "finished"), waitLine(2), notFinished(id)]]);
     expect([left(h).state.ended, h.sent.length]).toEqual(["stopped", 1]);
   });
 
@@ -3026,7 +3059,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
       expect([r.stdout(), r.stderr(), rowsOf(h, id), roundsLeft(h, id), lock(), h.sent.length]).toEqual(["", "", before, [round], "busy", 1]);
       h.box("stop");
       // Then it waits an hour for its second round, with everything counted.
-      await h.until(() => expect([own(r), totalsOf(h, id).length]).toEqual([[carryingOn(id, 1, 2), roundLine(1, 2, "finished")], 2]));
+      await h.until(() => expect([own(r), totalsOf(h, id).length]).toEqual([[carryingOn(id, 1, 2), roundLine(1, 2, "finished"), waitLine(2)], 2]));
       const [first, second] = totalsOf(h, id);
       expect(first).toMatchObject({ id: round, how: "loopGone", used: { requests: 1, unknown: 1 } });
       expect(second).toMatchObject({ how: "finished", used: { requests: 1 } });

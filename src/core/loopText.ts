@@ -117,6 +117,9 @@ export function roundLine(n: number, max: number | undefined, ended: "finished" 
   return `Round ${ofMax(n, max)}: ${how}`;
 }
 
+// As a timer loop's wait for round `n` begins; `when` is written as in W28's row (approved 2026-12-25, answers.md item 344).
+export const waitingLine = (n: number, when: string) => `Waiting: round ${n} starts at ${when}.`;
+
 // W24: a loop in the window has no name to carry on, so its line ends before that.
 export const noRequest = (n: number, name?: string) =>
   `Round ${n} sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.` +
