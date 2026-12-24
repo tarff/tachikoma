@@ -11,6 +11,7 @@ import { recordFile } from "../../src/core/loopRecord.js";
 import type { Holder } from "../../src/core/loopText.js";
 import { visible } from "../../src/core/permissions.js";
 import { mergeUnderWay } from "../../src/core/writerText.js";
+import { commandEnv, system32 } from "../../src/exec/env.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, retireCopy, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
@@ -20,9 +21,9 @@ import { copyLock, type Manifest, removeCopy } from "../../src/sandbox/snapshot.
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, shortName, tempDir } from "../helpers.js";
 
-// Told of each path statSync is asked about, each renameSync puts in place and each folder readdirSync lists, before the
-// real call; the tests of a loop's copy use them. A throw comes out as the call's own.
-const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {}, list: (_: string) => {} }));
+// Told of each path statSync is asked about, each renameSync puts in place, each folder readdirSync lists and each file
+// readFileSync reads, before the real call; the tests of a loop's copy use them. A throw comes out as the call's own.
+const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {}, list: (_: string) => {}, read: (_: string) => {} }));
 vi.mock("node:fs", async (original) => {
   const real = await original<typeof import("node:fs")>();
   const statSync = (...args: Parameters<typeof real.statSync>) => {
@@ -37,7 +38,11 @@ vi.mock("node:fs", async (original) => {
     calls.list(String(args[0]));
     return real.readdirSync(...args);
   };
-  return { ...real, statSync, renameSync, readdirSync };
+  const readFileSync = (...args: Parameters<typeof real.readFileSync>) => {
+    calls.read(String(args[0]));
+    return real.readFileSync(...args);
+  };
+  return { ...real, statSync, renameSync, readdirSync, readFileSync };
 });
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -1706,6 +1711,69 @@ describe("whether a copy is this loop's", () => {
     link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
     atItsListing(m, () => change(m));
     expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("ENOENT");
+  });
+
+  // What happens just before its manifest is read, the manifest found in its folder; not for asked(), which reads it too.
+  const atItsReading = (m: Made, act: () => void) => {
+    calls.read = (file) => {
+      if (file !== m.at("manifest.json")) return;
+      calls.read = () => {};
+      act();
+    };
+    onTestFinished(() => void (calls.read = () => {}));
+  };
+
+  it("is not called another's when its manifest may not be read: the error comes out", () => {
+    const m = made();
+    atItsReading(m, () => {
+      throw Object.assign(new Error("EPERM: made-up refusal"), { code: "EPERM" });
+    });
+    expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("EPERM: made-up refusal");
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it.runIf(process.platform === "win32")("is not called another's while another program holds its manifest open: the error comes out", async () => {
+    const m = made();
+    // It lets go when its input ends, so also when this process does.
+    const script = "$f = [IO.File]::Open($env:P, 'Open', 'Read', 'None'); 'held'; [void][Console]::In.ReadLine(); $f.Close()";
+    const holder = spawn(system32("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script], {
+      env: { ...commandEnv(), P: m.at("manifest.json") },
+    });
+    const ended = new Promise<void>((resolve) => holder.on("close", () => resolve()));
+    onTestFinished(async () => {
+      holder.kill();
+      await ended;
+    });
+    await new Promise<void>((resolve, reject) => {
+      holder.stdout.on("data", (d) => String(d).includes("held") && resolve());
+      void ended.then(() => reject(new Error("the helper ended before it held the file")));
+    });
+    expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("EBUSY");
+    holder.stdin.end();
+    await ended;
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it("is none when its manifest goes just before it is read", () => {
+    const m = made();
+    atItsReading(m, () => unlinkSync(m.at("manifest.json")));
+    expect(copyOfLoop(m.data, m.loops, ID)).toBe("none");
+  });
+
+  it("is not said to be none when the place a linked folder of copies leads to goes just before its manifest is read", () => {
+    const m = made();
+    renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
+    link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
+    atItsReading(m, () => renameSync(path.join(m.dir, "bigger place"), path.join(m.dir, "away")));
+    expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("ENOENT");
+  });
+
+  it("is not said to be none when its manifest is still listed though it could not be found: the error comes out", () => {
+    const m = made();
+    atItsReading(m, () => {
+      throw Object.assign(new Error("ENOENT: made-up refusal"), { code: "ENOENT" });
+    });
+    expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("ENOENT: made-up refusal");
   });
 
   // The same plan, piece 30: the clean-up of old loops, which holds the loop's lock, removes the loop's copy by this. The
