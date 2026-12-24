@@ -582,7 +582,8 @@ if (safety) loaded.settings = roundSettings(loaded.settings, safety);
 const projectServers = readProjectFile(process.cwd(), process.env, loaded.warnings);
 for (const warning of loaded.warnings) console.error(visible(warning));
 const leadSpec = leadOf(parsed, process.env, loaded.settings);
-if (!leadSpec && carried) fail(noLeadNow(shownFile())); // a timer loop's, as an until-done one always has its saved lead
+// A timer loop carried on, or a round of one, as an until-done loop always has its saved lead.
+if (!leadSpec && (carried || ofResume)) fail(noLeadNow(shownFile()));
 if (!leadSpec) fail(`No lead model given. Pass --lead, set TACHI_LEAD, or put "lead": "<provider:model>" in ${shownFile()}.\n\n${HELP}`);
 if (parsed.print !== undefined && !parsed.print.trim()) fail("-p needs a prompt"); // a blank one would still be a paid request
 if (parsed.raw && (parsed.print === undefined || parsed.json)) fail("--raw works only with -p, and not with --json, which is already exact");

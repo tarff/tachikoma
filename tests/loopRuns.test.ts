@@ -2893,6 +2893,26 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     expect([await r.closed, r.stdout(), h.sent.length, seen()]).toEqual([0, "done\n", 1, ["hook", "server"]]);
   });
 
+  // The lead is the settings file's, and gone from it before the model answers in a round, so the next round has none: in the first
+  // launch, then in a resume. Only the resume leaves out --lead, which it does not take, and the help.
+  it("resume: timer, a round finds no lead", async () => {
+    const lead = (o: object) => writeFileSync(path.join(settingsDir(h.home), SETTINGS), JSON.stringify({ memory: false, ...o }));
+    const h: Harness = await harness(() => (lead({}), { text: "done" }));
+    settings(h, { lead: "openai:lead", memory: false });
+    const first = h.tachi(["--sandbox", "off", ...EVERY, "3", "-p", "look"]);
+    expect(await first.closed).toBe(1);
+    const { id } = left(h);
+    const said = lines(first.stderr());
+    expect([said[0], said[1], said.at(-1)]).toEqual([roundLine(1, 3, "finished"), expect.stringMatching(/^No lead model given\. Pass --lead, /), noRequest(2, id)]);
+    expect(first.stderr()).toContain("Usage:");
+    lead({ lead: "openai:lead" });
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([1, "done\n", 2]);
+    expect(lines(r.stderr())).toEqual([
+      carryingOn(id, 2, 3), roundLine(2, 3, "finished"), noLeadNow(path.join("~", ".tachikoma", SETTINGS)), noRequest(3, id),
+    ]);
+  });
+
   it("resume: timer, the record cannot be written", async () => {
     const h = await harness();
     settings(h, { lead: "openai:lead", memory: false });
