@@ -17,8 +17,8 @@ import { type BlockedFor, Ledger } from "../src/core/loopLedger.js";
 import type { LoopEnd } from "../src/core/loopOwner.js";
 import { addRow, createRecord, readRound, recordFile, type SafetyOptions, type StartRow } from "../src/core/loopRecord.js";
 import {
-  conversationNotSaved, costAlone, FREE_REQUEST, type Holder, noRequest, noteBefore, notFinished, recordNotRead, recordNotWritten,
-  STILL_FAILS, stuckLine,
+  conversationNotSaved, costAlone, FREE_REQUEST, type Holder, NEEDS_LIMIT, noRequest, noteBefore, notFinished, recordNotRead,
+  recordNotWritten, STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
@@ -68,6 +68,7 @@ import {
   loopStop,
   mcpLines,
   networkNoted,
+  NEW_SKILL_IN_PRINT,
   newSaved,
   type Opened,
   openSaved,
@@ -87,6 +88,7 @@ import {
   type Sandbox,
   sandboxReady,
   sandboxStart,
+  savedLaunch,
   savedOptions,
   screenMode,
   SITES_NOTE,
@@ -2605,6 +2607,112 @@ describe("a loop's saved options", () => {
     expect(limits({ memory: "4g" })).toStrictEqual({ memory: "4g", cpus: null, pids: null });
     expect(limits({ cpus: 2 })).toStrictEqual({ memory: null, cpus: 2, pids: null });
     expect(limits({ pids: 100 })).toStrictEqual({ memory: null, cpus: null, pids: 100 });
+  });
+
+  // The way back (part 2b, piece 10; its D5), from the start row as its record's line holds it.
+  type Launched = Parameters<typeof resolve>[0];
+  const started = (flags: Launched, env: NodeJS.ProcessEnv, settings: File): StartRow => {
+    const { limits, maxRounds, every } = resolve(flags, env, settings);
+    return JSON.parse(JSON.stringify({
+      row: "start", id: "a", name: null, prompt: flags.print,
+      repeat: every
+        ? { every: { shortest: every.shortest, longest: every.longest ?? null }, typed: typedOptions(flags) }
+        : { until: flags.until },
+      limits: { rounds: maxRounds ?? null, time: limits.time ?? null, requests: limits.requests ?? null, cost: limits.cost ?? null },
+      options: saved(flags, env, settings),
+    }));
+  };
+  const FULL: File = {
+    lead: "x:1", fallback: "x:2", worker: "x:3", judge: "x:4", workers: ["claude-code:haiku"], effort: "low",
+    mode: "project", sandbox: "live", network: "sites", allowedSites: [{ name: "example.com", port: 443 }],
+    sandboxLimits: { memory: "4g", cpus: 2, pids: 100 }, dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+    maxTasks: 3, memory: { use: "/opt/mempalace" }, search: false, timeLimitCounts: "wall",
+  };
+  // What the settings file may say by the time the loop is carried on: nothing, no lead among it; and every entry another way.
+  const NOW: [string, File][] = [
+    ["an empty settings file", {}],
+    ["every setting changed, also to looser", {
+      lead: "y:1", fallback: "y:2", worker: "y:3", judge: "y:4", workers: ["claude-code-api:opus"], effort: "max",
+      mode: "auto", sandbox: "off", network: "on", allowedSites: [{ name: "example.org", port: 8443 }],
+      sandboxLimits: { memory: "64g", cpus: 16, pids: 9999 }, dangerousCommands: { add: [], off: ["sending files out"] },
+      maxTasks: 20, memory: true, search: true, timeLimitCounts: "working", status: ["lead"], scrollSpeed: 9,
+    }],
+    ["memory and search switched off", { memory: false, search: false }],
+  ];
+  const every = { print: "look", every: "30m" };
+  const LAUNCHES: [string, Launched, File][] = [
+    ["an until-done loop with nothing named", until, { lead: "x:1" }],
+    ["a timer loop with nothing named", every, { lead: "x:1" }],
+    ["an until-done loop, all from the file", { ...until, "max-rounds": "5" }, FULL],
+    ["a timer loop, all from the file", { ...every, every: "10m-2h", "max-requests": "9" }, FULL],
+    ["one with everything typed", {
+      ...until, lead: "openai:a", fallback: "openai:b", worker: "openai:c", judge: "openai:d", workers: "claude-code", effort: "high",
+      mode: "ask", sandbox: "copy", network: "off", "max-tasks": "2", "time-counts": "working", "no-memory": true,
+      "max-rounds": "5", "max-time": "1h30m", "max-requests": "9", "max-cost": "2.50",
+    }, FULL],
+  ];
+  const cases = LAUNCHES.flatMap(([launch, flags, file]) => NOW.map(([now, settings]) => ({ launch, now, flags, file, settings })));
+
+  it.each(cases)("come back as they were: $launch, then $now", ({ flags, file, settings }) => {
+    const start = started(flags, {}, file);
+    const back = savedLaunch(start, start.limits, settings);
+    // The screen's two are not saved: they are what any -p launch has now.
+    const { segments, speed } = resolve({ print: "hi" }, {}, settings);
+    expect(back.options).toStrictEqual({ ...resolve(flags, {}, file), segments, speed });
+    expect(back.lead).toBe(start.options.lead);
+  });
+
+  it.each(cases)("lay every saved safety value over the file: $launch, then $now", ({ flags, file, settings }) => {
+    const start = started(flags, {}, file);
+    const laid = roundSettings(settings, start.options);
+    const { options, lead } = savedLaunch(start, start.limits, settings);
+    // Saved again, they are the same row: the sites, the sandbox's limits and the rules come from the settings.
+    expect(savedOptions(options, lead, laid)).toStrictEqual(start.options);
+    expect(laid).toMatchObject({ mode: options.mode, sandbox: options.sandbox, network: options.network, timeLimitCounts: options.timeCounts });
+    for (const entry of ["sandboxLimits", "dangerousCommands"] as const) expect(laid[entry]).toStrictEqual(file[entry]);
+    expect(laid.allowedSites).toStrictEqual(file.allowedSites ?? []);
+  });
+
+  it("come back with a fallback, worker and judge that an empty flag turned off still off, though the file names them", () => {
+    const start = started({ ...until, fallback: "", worker: "", judge: "" }, {}, FULL);
+    const { options } = savedLaunch(start, start.limits, NOW[1]![1]);
+    expect([options.fallback, options.worker, options.judge]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("come back with the limits now in force, not the start row's, one that is none left out", () => {
+    const start = started({ ...until, "max-rounds": "5", "max-time": "1h", "max-cost": "2" }, {}, { lead: "x:1" });
+    const now = savedLaunch(start, { rounds: 8, time: null, requests: 20, cost: 300 }, {}).options;
+    expect(now.limits).toStrictEqual({ requests: 20, cost: 300 });
+    expect(now.maxRounds).toBe(8);
+    const none = savedLaunch(start, { rounds: null, time: 60_000, requests: null, cost: null }, {}).options;
+    expect(none.limits).toStrictEqual({ time: 60_000 });
+    expect(none.maxRounds).toBeUndefined();
+  });
+
+  it("come with the flags the launch reads: the prompt and the command, or the prompt and the interval, and no other", () => {
+    const flags = (launched: Launched) => {
+      const start = started({ ...launched, sandbox: "live", worker: "openai:c" }, {}, FULL);
+      return savedLaunch(start, start.limits, {}).flags;
+    };
+    expect(flags({ ...until, print: "  -r it\n" })).toStrictEqual({ print: "  -r it\n", until: "npm test" });
+    expect(flags(every)).toStrictEqual({ print: "look", every: "30m" });
+    expect(flags({ ...every, every: "90m-2h" })).toStrictEqual({ print: "look", every: "1h30m-2h" });
+  });
+
+  it("are refused as a new loop's are: /new-skill as the first word, and no limit, for both kinds", () => {
+    const refusal = (launched: Launched) => {
+      const start = started(launched, {}, { lead: "x:1" });
+      const { flags, options } = savedLaunch(start, start.limits, {});
+      return loopRefusal(flags, options);
+    };
+    for (const loop of [until, every]) {
+      expect(refusal({ ...loop, "max-rounds": "5" })).toBeUndefined();
+      expect(refusal({ ...loop, "max-cost": "2" })).toBeUndefined();
+      for (const print of ["/new-skill", " /New-Skill for deploys"]) {
+        expect(refusal({ ...loop, print, "max-rounds": "5" }), print).toBe(NEW_SKILL_IN_PRINT);
+      }
+      expect(refusal(loop)).toBe(NEEDS_LIMIT);
+    }
   });
 });
 
