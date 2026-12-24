@@ -98,6 +98,7 @@ import {
   tidyOpened,
   tilde,
   typedInPrint,
+  typesLoop,
   typedOptions,
   unreadReason,
   waitForBackground,
@@ -2566,6 +2567,14 @@ describe("a loop's saved options", () => {
     expect(limits({ memory: "4g" })).toStrictEqual({ memory: "4g", cpus: null, pids: null });
     expect(limits({ cpus: 2 })).toStrictEqual({ memory: null, cpus: 2, pids: null });
     expect(limits({ pids: 100 })).toStrictEqual({ memory: null, cpus: null, pids: 100 });
+  });
+});
+
+// Release 13a plan, part 2a, piece 16: the first word is read as typedInPrint reads it.
+describe("typesLoop", () => {
+  it("is true of a text whose first word is /loop, in any letter case, and of no other", () => {
+    for (const text of ["/loop", "/LOOP x", "  \n/Loop\tevery 30m"]) expect(typesLoop(text), text).toBe(true);
+    for (const text of ["/looping", "fix /loop", "loop", "/loop:x", "", " "]) expect(typesLoop(text), text).toBe(false);
   });
 });
 

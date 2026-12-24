@@ -75,6 +75,7 @@ import {
   turnAnswer,
   typedInPrint,
   typedOptions,
+  typesLoop,
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
@@ -88,8 +89,8 @@ import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type StartRow } from "./core/loopRecord.js";
 import {
-  HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, loopNotStarted,
-  recordNotWritten,
+  HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT,
+  loopNotStarted, recordNotWritten,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -519,6 +520,12 @@ try {
 }
 const refusal = loopRefusal(parsed, options); // release 13a plan, step 17
 if (refusal !== undefined) fail(refusal);
+// `/loop` is the window's: with -p it is refused before anything is sent or made, in a loop too, unless the user may type a
+// skill of that name (release 13a plan, part 2a, piece 16). The registry opened to know that, which only reads, is the one
+// the launch goes on with.
+const openSkills = () => Registry.open({ home: os.homedir(), root: process.cwd(), commands: NAMES });
+const loopSkills = parsed.print !== undefined && typesLoop(parsed.print) ? await openSkills() : undefined;
+if (loopSkills && !typedInPrint(parsed.print!, (spelling) => loopSkills.find(spelling))) fail(LOOP_IN_PRINT);
 const { mode, effort, maxTasks, segments, speed, sandbox } = options;
 // Checked once the options are resolved, so the flag and the file are caught alike, each named as its source.
 // `never` only with copy mode, where nothing written reaches the folder before the user has reviewed it; live link is not
@@ -1298,7 +1305,7 @@ const commandTools = shellTools(tasks, { shell: box ? "bash" : shellFor().name, 
 // plan, steps 5 and 12), and the lead's `skill` tool over it: a skill's commands are asked about through the session's
 // own gate and run where the shell tool runs, and the tools its `disallowed-tools` take away go for the rest of the
 // turn.
-const registry = await Registry.open({ home: os.homedir(), root, commands: NAMES });
+const registry = loopSkills ?? (await openSkills());
 const skill = skillTool({
   registry,
   uses: new Map(),

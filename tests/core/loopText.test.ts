@@ -54,6 +54,7 @@ describe("loopText: refusals at the start (W9 to W16, W71)", () => {
     );
     expect(T.ROUNDS_WITHOUT_LOOP).toBe("--max-rounds works only with --until or --every.");
     expect(T.NEEDS_COMMAND).toBe("--until needs a command");
+    expect(T.LOOP_IN_PRINT).toBe("/loop works only in a session. With -p, use --until or --every.");
     expect(T.loopNotStarted("EACCES")).toBe(
       "The loop did not start: its conversation could not be saved (EACCES), so it could not be carried on later.",
     );
