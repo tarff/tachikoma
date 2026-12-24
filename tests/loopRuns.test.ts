@@ -1,7 +1,7 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
@@ -11,16 +11,17 @@ import { exitSignals } from "../src/clilib.js";
 import type { BudgetSnapshot } from "../src/core/budget.js";
 import { limitLine } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
+import { LedgerBlocked } from "../src/core/loopLedger.js";
 import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockFolder, take } from "../src/core/loopLock.js";
-import { tidyLoop } from "../src/core/loopOwner.js";
+import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT,
-  notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut, sessionInUse, STARTS_NEW, STILL_FAILS, stuckLine,
+  noteBefore, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut, sessionInUse, STARTS_NEW, STILL_FAILS, stuckLine, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
-import { closeRound, makeRound } from "../src/core/timerLoop.js";
+import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
@@ -940,7 +941,8 @@ const SAFE: SafetyOptions = {
   mode: "ask", sandbox: "off", network: "off", allowedSites: [], sandboxLimits: null, dangerousCommands: null, timeCounts: "wall",
 };
 const ONE_MINUTE = 60_000;
-interface Given { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
+const LOOP_GONE = new LedgerBlocked("loopGone", "").message;
+interface Given extends Partial<Pick<HandedRow, "range" | "note">> { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
 function madeRound(h: Harness, given: Given, at = loops(h)) {
   const id = "loop";
   const options = { ...SAFE, ...given.options };
@@ -987,6 +989,9 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
       renameSync(folder, at);
       mkdirSync(roundLockFolder(loops(h), id, "other"));
     }
+    // This project has the same round, ready to run, so only the folder's place is wrong.
+    const own = why === "a folder outside the data folder" ? roundFolder(loops(h), id, round) : undefined;
+    if (own) cpSync(elsewhere!, loops(h), { recursive: true });
     const files = () => readdirSync(elsewhere ?? h.proj, { recursive: true }).sort();
     const before = files();
     let r: Run;
@@ -1000,7 +1005,8 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     } else r = h.round(at, ROUND);
     expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "", "", 0]);
     expect([readFileSync(recordFile(at), "utf8"), files()]).toEqual([kept, before]); // elsewhere, nor a lock's file
-    expect(inFolder(h.data)).toEqual(why === "a folder outside the data folder" ? [] : ["loops"]); // nor a session or a copy
+    if (own) expect(readFileSync(recordFile(own), "utf8")).toBe(record);
+    expect(inFolder(h.data)).toEqual(["loops"]); // nor a session or a copy
   });
 
   it("round: runs with what it was handed, and ends by itself", async () => {
@@ -1110,5 +1116,157 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     const error = errorIn(r.stderr().trimEnd(), recordNotWritten);
     expect(error).toContain(file);
     expect([r.messages, state().pid]).toEqual([[{ notWritten: error }], null]);
+  });
+
+  // Between the launch's own listeners no other one is there: before the sandbox is made ready, on or off, and once its box has
+  // started, until the session. A press that nothing hears changes nothing here, and the round would go on to its request.
+  it.each([
+    ["with the sandbox off", "off", "repair"], ["before the sandbox is made ready", "copy", "repair"], ["after the box's start", "copy", "box"],
+  ] as const)("round: Ctrl-C before its session, %s", async (_when, sandbox, at) => {
+    const h = await harness();
+    const press = imported(`import fs from "node:fs/promises"; import { syncBuiltinESMExports } from "node:module";
+      const press = () => process.emit("SIGINT", "SIGINT");
+      const { readdir } = fs;
+      const { off } = process;
+      if (${JSON.stringify(at)} === "repair") fs.readdir = async (folder, ...rest) => {
+        if (folder === ${JSON.stringify(path.join(h.data, "writers"))}) press(); // the merge repair's first step
+        return readdir(folder, ...rest);
+      };
+      else process.off = (name, fn) => {
+        off.call(process, name, fn);
+        if (name === "SIGINT" && fn.name === "quit") press();
+        return process;
+      };
+      syncBuiltinESMExports();`);
+    const { folder, state } = madeRound(h, { options: { mode: sandbox === "copy" ? "never" : "ask", sandbox } });
+    const r = h.round(folder, ROUND, { imports: [press] });
+    expect([await r.closed, r.stdout(), h.sent.length, copies(h)]).toEqual([CTRL_C, "", 0, []]);
+    expect(state().ended).toEqual({ how: "stopped", reason: null });
+    expect(h.calls().some((c) => c[0] === "run")).toBe(at === "box"); // the exit handlers, which end it, ran: the row, the copy
+  });
+
+  // The signal's exit waits for search's close, held here until a Ctrl-C, so the round's own end comes first. The reply that
+  // comes meanwhile would lead to another request.
+  it("round: a signal in a reply stops it while its exit waits", async () => {
+    let answer!: (reply: Reply) => void;
+    const first = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness((n) => (n === 1 ? first : { text: "done" }));
+    const sig = exitSignals(process.platform).at(-1)!;
+    const { module, send, outlived } = signal(h, sig);
+    const held = imported(`const { Search } = await import(process.env.TACHI_TEST_BUILD + "search/search.js");
+      const { close } = Search.prototype;
+      let signals = false; // the next close is the signal's
+      process.once(${JSON.stringify(sig)}, () => (signals = true));
+      Search.prototype.close = function () {
+        if (!signals) return close.call(this);
+        signals = false;
+        return new Promise((resolve) => process.once("SIGINT", resolve));
+      };
+      setInterval(() => {}, 1000);`);
+    const { folder, state } = madeRound(h, {});
+    const r = h.round(folder, ROUND, { imports: [module, held] });
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    send();
+    await h.until(() => expect(outlived()).toBe(true));
+    answer(READS);
+    await h.until(() => expect(state().ended).not.toBeNull());
+    h.ctrlC();
+    expect([await r.closed, r.stdout(), h.sent.length, state().ended]).toEqual([128 + constants.signals[sig], "", 1, { how: "stopped", reason: null }]);
+  });
+
+  it("round: the note and the wait", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [{ name: "next_wait", args: { wait: "2m", note: "look at b" } }] } : { text: "done" }));
+    const [script, seen] = [path.join(h.top, "prompts.mjs"), path.join(h.top, "prompts")];
+    writeFileSync(script, `import { appendFileSync, readFileSync } from "node:fs";
+      const { prompt } = JSON.parse(readFileSync(0, "utf8"));
+      appendFileSync(${JSON.stringify(seen)}, JSON.stringify([prompt, "TACHI_LOOP_ROUND" in process.env]) + "\\n");`);
+    settings(h, { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] } });
+    const skill = path.join(settingsDir(h.home), "skills", "alpha");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(path.join(skill, "SKILL.md"), "---\nname: alpha\ndescription: Alpha\n---\nLook at $ARGUMENTS.\n");
+    const note = "/new-skill is what the last round tried";
+    const { folder, state } = madeRound(h, { range: { shortest: ONE_MINUTE, longest: 10 * ONE_MINUTE }, note });
+    const r = h.round(folder, [...LEAD, "--print=/alpha the plan"]);
+    expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "done\n", "", 2]);
+    const asked = lastText(h.sent[0]!);
+    for (const text of ["/alpha the plan", "Look at the plan.", noteBefore(note)]) expect(asked.split(text), text).toHaveLength(2);
+    expect(lines(readFileSync(seen, "utf8")).map((l) => JSON.parse(l) as unknown)).toEqual([["/alpha the plan", false]]);
+    expect(h.sent[0]!.tools!.map((t) => t.function.name)).toEqual(expect.arrayContaining(["report_stuck", "next_wait"]));
+    expect(lastText(h.sent[1]!)).toContain(waitSet(2 * ONE_MINUTE));
+    expect(state()).toMatchObject({ wait: { wait: 2 * ONE_MINUTE, note: "look at b" }, ended: { how: "finished", reason: null } });
+  });
+
+  // The hook ends the run without a word of a failed request, and the round failed all the same (answers.md item 153).
+  it("round: a hook blocks its prompt", async () => {
+    const h = await harness();
+    writeFileSync(path.join(h.top, "block.mjs"), 'console.log(JSON.stringify({ decision: "block", reason: "not today" }));');
+    settings(h, { hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: process.execPath, args: [path.join(h.top, "block.mjs")] }] }] } });
+    const { folder, state } = madeRound(h, {});
+    const r = h.round(folder, ROUND);
+    expect([await r.closed, r.stdout(), h.sent.length, state().ended]).toEqual([1, "", 0, { how: "failed", reason: null }]);
+    expect(r.stderr()).toContain("not today");
+  });
+
+  it("round: its model says it is stuck", async () => {
+    const reason = "no way \x07 in";
+    const h = await harness(() => ({ tools: [{ name: "report_stuck", args: { reason } }] }));
+    const { folder, state } = madeRound(h, {});
+    const r = h.round(folder, ROUND);
+    await r.exited; // with the test never letting go of the channel
+    await r.closed;
+    expect([r.stdout(), r.stderr(), r.messages, h.sent.length]).toEqual(["", "", [], 1]);
+    expect(h.sent[0]!.tools!.map((t) => t.function.name)).not.toContain("next_wait"); // no range was handed over
+    expect(state().ended).toEqual({ how: "stuck", reason });
+  });
+
+  // The reply comes once the round knows that its loop has gone.
+  it("round: its loop goes away during a request", async () => {
+    let answer!: (reply: Reply) => void;
+    const first = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness((n) => (n === 1 ? first : { text: "done" }));
+    const gone = path.join(h.top, "gone");
+    const told = imported(`import { writeFileSync } from "node:fs";
+      process.on("disconnect", () => setImmediate(() => writeFileSync(${JSON.stringify(gone)}, "")));`);
+    const { folder, state } = madeRound(h, { options: { mode: "project" } });
+    const r = h.round(folder, ROUND, { imports: [told] });
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    r.letGo();
+    await h.until(() => expect(existsSync(gone)).toBe(true));
+    answer({ tools: [{ name: "write_file", args: { path: "late.txt", content: "late" } }] });
+    await r.closed;
+    expect([r.stdout(), r.stderr()]).toEqual(["", `${LOOP_GONE}\n`]);
+    expect([h.sent.length, readdirSync(h.proj)]).toEqual([1, ["notes.txt"]]);
+    expect(state()).toMatchObject({ ended: { how: "loopGone", reason: null }, used: { requests: 1, unknown: 1 } });
+  });
+
+  it("round: its record cannot be written", async () => {
+    let answer!: (reply: Reply) => void;
+    const first = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness((n) => (n === 1 ? first : { text: "done" }));
+    const { id, round, folder } = madeRound(h, {});
+    const r = h.round(folder, ROUND);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const file = recordFile(folder);
+    chmodSync(file, 0o444);
+    onTestFinished(() => void (existsSync(file) && chmodSync(file, 0o666)));
+    answer(READS);
+    await r.closed;
+    const error = errorIn(r.stderr().trimEnd(), recordNotWritten);
+    expect(error).toContain(file);
+    expect([r.stdout(), h.sent.length, r.messages]).toEqual(["", 1, [{ notWritten: error }]]);
+    chmodSync(file, 0o666);
+    const closed = await closeRound(loops(h), id, round, new AbortController().signal);
+    if (typeof closed !== "object" || !("lock" in closed)) throw new Error("not closed");
+    const counted = countRound(loops(h), id, round, closed, { time: 0, message: r.messages[0] as RoundMessage });
+    expect(counted).toMatchObject({ counted: { how: "notWritten", used: { requests: 1, unknown: 1 } } });
+  });
+
+  it("round: a cost of nothing", async () => {
+    const h = await harness(() => ({ ...READS, cost: 0 }));
+    const { folder, state } = madeRound(h, { limits: { cost: 100 } });
+    const r = h.round(folder, ["--lead", "openrouter:lead", "--no-memory", "--print=look"]);
+    await r.closed;
+    expect([r.stdout(), r.stderr(), h.sent.length]).toEqual(["", `${FREE_REQUEST}\n`, 1]);
+    expect(state()).toMatchObject({ ended: { how: "free", reason: null }, used: { requests: 1, units: 0, unknown: 0 } });
   });
 });

@@ -37,6 +37,7 @@ import {
   loopLines,
   loopRefusal,
   type LoopResult,
+  type LoopStop,
   loopStop,
   MAX_TASKS,
   mcpLines,
@@ -53,6 +54,7 @@ import {
   resumeArgs,
   roundEnd,
   roundLimits,
+  roundPrompt,
   roundSettings,
   type Saved,
   sandboxReady,
@@ -62,6 +64,7 @@ import {
   setupOf,
   type Started,
   stopSoon,
+  storeWait,
   systemAgain,
   tidyOpened,
   tilde,
@@ -139,7 +142,7 @@ import { delegateTool } from "./tools/delegate.js";
 import { editFileTool } from "./tools/files.js";
 import type { Place } from "./tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "./tools/index.js";
-import { reportStuckTool } from "./tools/loop.js";
+import { nextWaitTool, reportStuckTool } from "./tools/loop.js";
 import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
 import { skillTool } from "./tools/skill.js";
@@ -418,22 +421,44 @@ if (parsed.help) {
   process.exit(0);
 }
 
+// The signals that are the user's stop of a -p loop (release 13a plan, step 17) or of a timer loop's round (part 2a), `ended`
+// being its owner's; gives whether the user has stopped it.
+const userStops = (stop: LoopStop, ended: (how: "stopped") => void) => {
+  // Until it runs, a Ctrl-C that nothing else listens for ends the launch through process.exit too, so a loop's record goes,
+  // and a round's has its ending.
+  process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && quit());
+  // The other signals that end the launch (below) are the user's stop too, while Ctrl-C counts: "cut off" is for a crash
+  // (answers.md item 41). The run is stopped, as it would go on while the signal's exit waits for the servers; that exit
+  // still comes, with the signal's own code, and a Ctrl-C after it is a first one.
+  let signalled = false;
+  const onSignal = () => {
+    if (!stop.counting) return;
+    signalled = true;
+    ended("stopped");
+    stop.stop();
+  };
+  for (const sig of exitSignals(process.platform)) process.on(sig, onSignal);
+  return () => stop.pressed || signalled;
+};
 // A round of a timer loop (release 13a plan, part 2a; its C4 and C5): its loop's process starts it with a channel to it, and
 // with the folder of the round's record in TACHI_LOOP_ROUND, which nothing this launch starts is given. A round whose loop's
 // process has gone, or that must not run, ends here, having made and printed nothing; so does one whose record is not in this
-// project's own folder of loops (the user's choice). When the channel closes later nothing more is spent, what the launch has
-// started is stopped (`close`), and the exit handlers write the ending and do what they do at any exit. Undefined in every
-// other launch, and each line for a round below asks that first.
+// project's own folder of loops (the user's choice). When the channel closes later nothing more is spent: once the session
+// runs, the ledger's stop ends the run, which then comes to its end; before that, what the launch has started is stopped
+// (`close`), and the exit handlers write the ending and do what they do at any exit. Undefined in every other launch, and
+// each line for a round below asks that first.
 const startRound = async (folder: string) => {
   await new Promise((resolve) => setImmediate(resolve)); // so a channel closed by now is known to be
   const loops = loopsDir(process.cwd());
   const [id, roundId] = [path.basename(path.dirname(path.dirname(folder))), path.basename(folder)];
   if (!process.connected || folder !== roundFolder(loops, id, roundId)) process.exit(0);
-  // `time`: the budget's time used, once there is one; `leaving`: the round's own end has come, which closes the channel itself.
-  const now = { time: () => 0, close: async () => {}, leaving: false };
+  // `time`: the budget's time used, once there is one; `running`: the session runs, under the stop; `leaving`: the round's
+  // own end has come, which closes the channel itself.
+  const now = { time: () => 0, close: async () => {}, running: false, leaving: false };
+  const stop = loopStop({ stopped: () => ended("stopped"), quit: () => quit() });
   let owner;
   try {
-    owner = ownRound(loops, id, roundId, { time: () => now.time(), stop: () => {} });
+    owner = ownRound(loops, id, roundId, { time: () => now.time(), stop: stop.stop });
   } catch (err) {
     const error = errorText(err);
     console.error(visible(recordNotWritten(error)));
@@ -446,11 +471,12 @@ const startRound = async (folder: string) => {
     if (now.leaving) return;
     ledger.block("loopGone");
     ended("loopGone");
-    void now.close().finally(() => process.exit(1));
+    if (!now.running) void now.close().finally(() => process.exit(1));
   });
   // Its time limit ends at its loop's deadline, however late the round started (C2); with a deadline there is always a limit.
   const start = handed.deadline === null ? undefined : handed.deadline - handed.limits.time!;
-  return Object.assign(now, { owner, handed, start, given: roundLimits(handed), lines: loopLines((line) => console.error(line)) });
+  const lines = loopLines((line) => console.error(line));
+  return Object.assign(now, { owner, handed, start, given: roundLimits(handed), lines, stop, stopped: userStops(stop, ended) });
 };
 const roundIn = process.env.TACHI_LOOP_ROUND;
 delete process.env.TACHI_LOOP_ROUND;
@@ -699,22 +725,10 @@ const startLoop = (until: string) => {
     fail(visible(recordNotWritten(errorText(err))));
   }
   budget.ledger = owner.ledger;
-  // Until the loop runs, a Ctrl-C that nothing else listens for ends the launch through process.exit too, so the record goes.
-  process.on("SIGINT", () => process.listenerCount("SIGINT") === 1 && quit());
-  // The other signals that end the launch (above) are the user's stop too, while Ctrl-C counts: "cut off" is for a crash
-  // (answers.md item 41). The run is stopped, as it would go on while the signal's exit waits for the servers; that exit
-  // still comes, with the signal's own code, and a Ctrl-C after it is a first one.
-  let signalled = false;
-  const onSignal = () => {
-    if (!stop.counting) return;
-    signalled = true;
-    owner.ended("stopped");
-    stop.stop();
-  };
-  for (const sig of exitSignals(process.platform)) process.on(sig, onSignal);
-  return { until, lines, stop, owner, stopped: () => stop.pressed || signalled };
+  return { until, lines, stop, owner, stopped: userStops(stop, owner.ended) };
 };
 const loop = parsed.until === undefined ? undefined : startLoop(parsed.until);
+const looped = loop ?? round; // for what a loop and a timer loop's round do alike: their stop, and their own lines
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
 // the exit handlers remove the copy and any box already started (executor.ts); at the instruction files' question, it
@@ -1276,7 +1290,11 @@ const tools = [
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
   // SearchCode whenever the setting is on, the lead's alone (release 11 plan, step 16; 2b item 11).
   ...(options.search ? [searchCodeTool({ search, copy: copyMode })] : []),
-  ...(loop ? [reportStuckTool] : []), // release 13a plan, step 17
+  ...(looped ? [reportStuckTool] : []), // release 13a plan, step 17
+  // And the wait before the next round, where a timer loop's model may choose it (part 2a).
+  ...(round?.handed.range
+    ? [nextWaitTool(round.handed.range.shortest, round.handed.range.longest, storeWait(round.owner.ledger, (row) => addRow(round.owner.folder, row)))]
+    : []),
 ];
 // Whether one of Tachikoma's own tools is offered now (release 11 plan, step 15; 2b item 12): SearchCode as the service
 // says once it has decided at its start, and as the launch decided until then.
@@ -1486,7 +1504,7 @@ if (parsed.print !== undefined) {
       // A hook's line is escaped whole, as the window escapes it (App.tsx): it carries the hook's own words and its command.
       else if (e.kind === "hook") console.error(`hook: ${visible(e.message, { tabs: true })}`);
       else if (e.kind !== "tool") console.error(prose(`${e.kind}: ${e.message}`));
-      if (e.kind !== "tool") loop?.lines.heard(e.message); // a loop's line in it is not said again
+      if (e.kind !== "tool") looped?.lines.heard(e.message); // a loop's line in it is not said again
     });
     // A hook's grey lines, as a fallback's note is written (release 8b plan, choice 23), escaped whole, so a line break in
     // the hook's own words cannot pass for a line of Tachikoma's (Task 6's review).
@@ -1526,15 +1544,16 @@ if (parsed.print !== undefined) {
   } catch (err) {
     fail(visible(recordNotWritten(errorText(err))));
   }
+  if (round) round.running = true; // its channel closing now ends it by the stop below; nothing is awaited in between
   session.start(source);
   // On macOS and Linux the running command is in its own process group, so Ctrl-C reaches only us. The first Ctrl-C stops
   // the turn, or the wait for background commands; a second ends at once through process.exit, so the exit handlers still
   // stop the commands and the box (background commands plan, choice 22; design, "How the wait ends").
   // A loop's stop knows Ctrl-C from its ledger's own stop, which aborts the same signal (release 13a plan, step 17).
   const ctrlC = new AbortController();
-  const stop = loop?.stop ?? ctrlC;
-  process.on("SIGINT", loop?.stop.press ?? (() => (ctrlC.signal.aborted ? quit() : ctrlC.abort())));
-  const stopped = () => (loop ? loop.stopped() : ctrlC.signal.aborted);
+  const stop = looped?.stop ?? ctrlC;
+  process.on("SIGINT", looped?.stop.press ?? (() => (ctrlC.signal.aborted ? quit() : ctrlC.abort())));
+  const stopped = () => (looped ? looped.stopped() : ctrlC.signal.aborted);
   // A prompt a UserPromptSubmit hook blocked, and a hook's continue: false, end the run with exit code 1, as its work was
   // cut short (release 8b plan, Task 8 and choice 9). Only the reply this turn added is printed (turnAnswer): a blocked
   // prompt, one a stop left unsent, and one stopped while it waited for SessionStart or the MCP servers add none, so a
@@ -1552,7 +1571,8 @@ if (parsed.print !== undefined) {
   // skill the user may type runs through the window's path with no way to ask: a model of another provider stays
   // unasked (skills/models.ts), and a command the gate would ask about reaches the launch's ask, which declines it. A
   // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt. A skill's
-  // typed line is the text trimmed, as the window's is; any other text goes as it is.
+  // typed line is the text trimmed, as the window's is; any other text goes as it is. A round's note from the round before
+  // follows it, never read for a first word (release 13a plan, part 2a).
   const sendPrompt = async (prompt: string) => {
     const before = session.messages.at(-1);
     const typed = typedInPrint(prompt, (spelling) => registry.find(spelling));
@@ -1561,7 +1581,8 @@ if (parsed.print !== undefined) {
       failed = true;
     }
     const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
-    const text = typed && typed !== "new-skill" ? typed.line : prompt;
+    const line = typed && typed !== "new-skill" ? typed.line : prompt;
+    const text = round ? roundPrompt(line, round.handed.note) : line;
     const first =
       typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
     if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
@@ -1631,7 +1652,7 @@ if (parsed.print !== undefined) {
   // Read now: a Ctrl-C during SessionEnd or copy mode's step below comes after the run's work, so it does not mark the run
   // stopped (Task 10's code review).
   let aborted = stopped();
-  if (loop) loop.stop.counting = false;
+  if (looped) looped.stop.counting = false;
   // The run's session ends here, after its answer, however its turn ended, a stop by Ctrl-C too (release 8b plan, Task 10).
   // Then the MCP servers stop, after SessionEnd, whose mcp_tool hooks call them (release 8c plan, Task 8's code review).
   await session.end("other");
@@ -1654,11 +1675,11 @@ if (parsed.print !== undefined) {
     // The Ctrl-C listener is taken off again when the hooks end first (final review, answers.md item 55).
     let pressed!: () => void;
     const cut = new Promise<void>((r) => (pressed = r));
-    if (loop) loop.stop.counting = true;
+    if (looped) looped.stop.counting = true;
     stop.signal.addEventListener("abort", pressed, { once: true });
     await Promise.race([hooks.asyncEnded(), cut]);
     stop.signal.removeEventListener("abort", pressed);
-    if (loop) loop.stop.counting = false;
+    if (looped) looped.stop.counting = false;
     aborted ||= stopped();
   }
   await servers.stopAll();
@@ -1694,10 +1715,12 @@ if (parsed.print !== undefined) {
     const limitedRun = limited !== undefined || (!!ended && "limit" in ended);
     process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
     // A round's end, the last thing its process does (release 13a plan, part 2a, C4). Its loop's process does not read the code.
+    // A stuck run is no failed one here, as it is to the code; one a hook ended is (answers.md item 153).
     if (round) {
+      const stuck = ended && "stuck" in ended ? ended.stuck : undefined;
       await roundEnd({
         pressed: aborted, limit: limited ?? (ended && "limit" in ended ? ended.limit : undefined),
-        failed: failed || ended !== undefined, stuck: undefined,
+        failed: failed || (ended !== undefined && stuck === undefined), stuck,
         ledger: round.owner.ledger, owner: round.owner, lines: round.lines, leaving: () => (round.leaving = true),
       });
     }
