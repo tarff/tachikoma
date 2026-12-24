@@ -79,9 +79,15 @@ function rowOf(loops: string, id: string): { text: string; at: number } | undefi
     // said by its row
   }
   try {
-    const at = changedAt(recordFile(folder));
     const loop = typeof lock === "object" ? readHeld(loops, id, lock) : readById(loops, id);
     if (loop === "missing") return undefined;
+    let at: Date | undefined;
+    try {
+      at = lstatSync(recordFile(folder), { throwIfNoEntry: false })?.mtime; // a link's own
+      if (!at && !("unreadable" in loop)) return undefined; // it went since it was read, as a loop's does when it finishes
+    } catch {
+      // the row then has no date
+    }
     if (!lock || !at || "unreadable" in loop) return { text: unreadRow(id, at && when(at.toISOString())), at: at?.getTime() ?? 0 };
     const { name, repeat } = loop.start;
     const max = loop.limits.rounds ?? undefined;
@@ -120,15 +126,6 @@ function readHeld(loops: string, id: string, held: OsLock): LoopRead {
     // nothing is lost
   }
   return "missing";
-}
-
-// When a loop's record last changed, a link's own date; undefined when it is not there or cannot be asked.
-function changedAt(file: string): Date | undefined {
-  try {
-    return lstatSync(file, { throwIfNoEntry: false })?.mtime;
-  } catch {
-    return undefined;
-  }
 }
 
 // The flags `tachi loop resume` takes, each with its limit and its parser.

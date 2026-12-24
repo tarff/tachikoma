@@ -1,10 +1,10 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { findLoop, listLoops, loopArgs, loopIds, readById, resumeLimits } from "../../src/core/loopCommand.js";
 import { lockFolder, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
@@ -14,6 +14,17 @@ import {
 import type { OsLock } from "../../src/memory/oslock.js";
 import { when } from "../../src/sandbox/copies.js";
 import { tempDir } from "../helpers.js";
+
+// What a test does just before a folder is listed or a file's date is asked, as another process could at that moment.
+const fs = vi.hoisted(() => ({ before: undefined as ((call: "readdirSync" | "lstatSync", at: string) => void) | undefined }));
+vi.mock("node:fs", async (original) => {
+  const real = await original<typeof import("node:fs")>();
+  const told = (call: "readdirSync" | "lstatSync") => (at: string, ...rest: unknown[]) => {
+    fs.before?.(call, at);
+    return (real[call] as (...args: unknown[]) => unknown)(at, ...rest);
+  };
+  return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync") };
+});
 
 // Release 13a plan of part 2b, pieces 2, 4 and 5. The records are written here by hand, each test's in a data folder of its own.
 
@@ -287,6 +298,7 @@ describe("the list of the project's loops", () => {
     await closed;
   };
   afterEach(async () => {
+    fs.before = undefined;
     for (const lock of locks.splice(0)) lock.release();
     await Promise.all(children.splice(0).map(stop));
   });
@@ -429,6 +441,56 @@ describe("the list of the project's loops", () => {
   });
 
   const round = randomUUID();
+  it("looks into no round of a timer loop in use, and tries no round's lock", () => {
+    const { loops } = project();
+    const id = loop(loops, { repeat: TIMER }, [RUNNING, begun(round)]);
+    write(roundFolder(loops, id, round), [handed(randomUUID())]); // damaged: it names another round
+    mkdirSync(roundLockFolder(loops, id, round), { recursive: true });
+    hold(lockFolder(loops, id));
+    const at = dated(loops, id, 1);
+    const before = records(loops);
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  every 1m  round 1  in use by another Tachikoma process  ${at}`]);
+    expect(records(loops)).toEqual(before);
+    expect(readdirSync(roundLockFolder(loops, id, round))).toEqual([]); // a lock tried leaves its file
+  });
+
+  it("has the ordinary row for a loop in use whose record is put in place just before it is read", () => {
+    const { loops } = project();
+    const id = loop(loops, {}, []);
+    const at = dated(loops, id, 1);
+    const [folder, file] = [recordFolder(loops, id), recordFile(recordFolder(loops, id))];
+    renameSync(file, `${file}.tmp`);
+    hold(lockFolder(loops, id));
+    fs.before = (call, where) => {
+      if (call === "readdirSync" && where === folder && !existsSync(file)) renameSync(`${file}.tmp`, file);
+    };
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  until "npm test"  round 1  in use by another Tachikoma process  ${at}`]);
+  });
+
+  it("leaves out a loop in use whose record goes just after it was read", () => {
+    const { loops } = project();
+    const [id, other] = [loop(loops), loop(loops)];
+    const at = dated(loops, other, 1);
+    hold(lockFolder(loops, id));
+    const folder = recordFolder(loops, id);
+    fs.before = (call, where) => {
+      if (call === "lstatSync" && where === recordFile(folder)) rmSync(folder, { recursive: true });
+    };
+    expect(listLoops(loops)).toEqual([HEADING, `  ${other}  until "npm test"  round 1  cut off  ${at}`]);
+    expect(existsSync(folder)).toBe(false); // so its date was asked
+  });
+
+  it("lists first, without a date, a loop whose record's date cannot be read", () => {
+    const { loops } = project();
+    const [id, other] = [loop(loops), loop(loops)];
+    const at = dated(loops, other, 1);
+    fs.before = (call, where) => {
+      if (call === "lstatSync" && where === recordFile(recordFolder(loops, id))) throw new Error("EIO: i/o error, lstat");
+    };
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  ${NOT_READ}`, `  ${other}  until "npm test"  round 1  cut off  ${at}`]);
+    expect(free(lockFolder(loops, id))).toBe(true);
+  });
+
   it.each<[string, (folder: string, id: string) => void]>([
     ["never ran", (folder, id) => write(folder, [start(id)])],
     ["never had its record put in place", (folder) => {
@@ -487,6 +549,10 @@ describe("the list of the project's loops", () => {
       write(folder, done(id));
       mkdirSync(path.join(folder, "rounds"));
       writeFileSync(path.join(folder, "rounds", "notes.txt"), "mine");
+    }],
+    ["is a timer loop's that never ran, with a round's folder", (folder, id) => {
+      write(folder, [start(id, { repeat: TIMER })]);
+      write(path.join(folder, "rounds", round), [handed(round)]);
     }],
     ["has all its rounds counted but one, which is damaged", (folder, id) => {
       const last = randomUUID();
