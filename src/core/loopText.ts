@@ -1,5 +1,6 @@
 import { type LimitKind, UNITS_PER_DOLLAR } from "./budget.js";
 import { cents, dollars, FLAG_NAMES, parseRequests, parseTime, timeText, timeUsed } from "./budgetText.js";
+import type { Part } from "./types.js";
 
 // The words of the loops (release 13a plan, step 1): every line of the plan's section 4 that is not a README sentence,
 // W1 to W59, W68 to W73, W78, W79 and W81, copied as written; and the parsers of --max-rounds and --every. The lines
@@ -248,10 +249,18 @@ export const checkFailedPrompt = (command: string, check: CheckFailed, output: s
   `${"code" in check ? `failed with exit code ${check.code}` : `was ended by ${check.signal}`}. Its output:\n` +
   `${output}\n\nGo on with the task until the check passes.`;
 
-// W42: the first prompt after a resume; in copy mode nobody else edits the files.
-export const carriedOnPrompt = (prompt: string, sandbox: "off" | "live" | "copy") =>
-  `Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\n${prompt}` +
-  (sandbox === "copy" ? "" : "\nFiles in the project may have changed since.");
+// W42: the first prompt after a resume, in parts: only Tachikoma's own sentences are marked as a note, never the user's
+// prompt between them (answers.md item 57). The line breaks are the note's, so the parts joined are W42 as written. In copy
+// mode nobody else edits the files.
+export const carriedOnPrompt = (prompt: string, sandbox: "off" | "live" | "copy"): Part[] => [
+  {
+    type: "text",
+    text: "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\n",
+    from: "note",
+  },
+  { type: "text", text: prompt },
+  ...(sandbox === "copy" ? [] : [{ type: "text" as const, text: "\nFiles in the project may have changed since.", from: "note" as const }]),
+];
 
 // W43: the report_stuck tool.
 export const STUCK_DESCRIPTION =

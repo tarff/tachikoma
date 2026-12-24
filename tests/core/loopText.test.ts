@@ -470,9 +470,24 @@ describe("loopText: lines the model reads (W41 to W45)", () => {
 
   it("gives the task again after a resume, and says the files may have changed only outside a copy", () => {
     const text = "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\nfix the tests";
-    expect(T.carriedOnPrompt("fix the tests", "copy")).toBe(text);
-    expect(T.carriedOnPrompt("fix the tests", "live")).toBe(`${text}\nFiles in the project may have changed since.`);
-    expect(T.carriedOnPrompt("fix the tests", "off")).toBe(`${text}\nFiles in the project may have changed since.`);
+    const joined = (sandbox: "off" | "live" | "copy") =>
+      T.carriedOnPrompt("fix the tests", sandbox).map((p) => (p.type === "text" ? p.text : `[${p.type}]`)).join("");
+    expect(joined("copy")).toBe(text);
+    expect(joined("live")).toBe(`${text}\nFiles in the project may have changed since.`);
+    expect(joined("off")).toBe(`${text}\nFiles in the project may have changed since.`);
+  });
+
+  it("marks its own sentences around that task as a note, and leaves the user's words as typed and unmarked", () => {
+    const line = " /triage new\nones  ";
+    const opening = {
+      type: "text",
+      text: "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\n",
+      from: "note",
+    };
+    const changed = { type: "text", text: "\nFiles in the project may have changed since.", from: "note" };
+    expect(T.carriedOnPrompt(line, "copy")).toStrictEqual([opening, { type: "text", text: line }]);
+    expect(T.carriedOnPrompt(line, "live")).toStrictEqual([opening, { type: "text", text: line }, changed]);
+    expect(T.carriedOnPrompt(line, "off")).toStrictEqual([opening, { type: "text", text: line }, changed]);
   });
 
   it("describes report_stuck", () => {
