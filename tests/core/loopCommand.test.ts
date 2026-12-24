@@ -2,21 +2,21 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
-  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import {
-  diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, repairRefusal, resumeLimits, takeOver,
+  countRounds, diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, repairRefusal, resumeLimits, takeOver,
 } from "../../src/core/loopCommand.js";
 import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
   addRow, type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import { sessionsDir } from "../../src/core/sessions.js";
-import type { LoopClock } from "../../src/core/timerLoop.js";
+import { beforeRound, type LoopClock } from "../../src/core/timerLoop.js";
 import { Transcript } from "../../src/core/transcript.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { when } from "../../src/sandbox/copies.js";
@@ -48,7 +48,7 @@ vi.mock("../../src/memory/oslock.js", async (original) => {
   return { ...real, tryLock };
 });
 
-// Release 13a plan of part 2b, pieces 2, 4, 5, 7, 13 and 14. The records are written here by hand, each test's in a data folder of its own.
+// Release 13a plan of part 2b, pieces 2, 4, 5, 7 and 13 to 15. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -1513,5 +1513,207 @@ describe("a loop taken over to be carried on", () => {
       throw new Error("a\u001bb");
     };
     await refused(m, m.id, ["a\\u001bb"], { models });
+  });
+
+  // Taken over with the real count, countRounds.
+  describe("with the rounds a timer loop's process left behind counted", () => {
+    const BEGAN: Row = { row: "began", pid: 1, time: 0 };
+    const ONE_REQUEST: Row[] = [{ row: "sent", id: "r1", free: false, time: 1 }, { row: "settled", id: "r1", charges: [7], time: 2 }];
+    const ended = (how: "finished" | "stopped", time = 3): Row => ({ row: "round ended", how, reason: null, time });
+    const second = randomUUID();
+    const [W21, STOPPED] = ["The loop stopped: its record could not be written", { refused: [], code: 130 }];
+
+    // However a take-over ends, a Ctrl-C is then left to what listened for it before.
+    let listening: unknown[] = [];
+    beforeEach(() => void (listening = process.listeners("SIGINT")));
+    afterEach(() => expect(process.listeners("SIGINT")).toEqual(listening));
+
+    const taking = (loops: string, typed: string, limits: Partial<LoopLimits> = {}, launched = Date.now()) =>
+      over(loops, typed, limits, { count: (one, limit) => countRounds(loops, one, limit, launched) });
+    const goesOn = async (...args: Parameters<typeof taking>) => {
+      const got = await taking(...args);
+      if ("refused" in got) throw new Error(`refused: ${got.refused.join()}`);
+      return got;
+    };
+    // What the loop's record holds for each round counted, in order.
+    const counted = (folder: string) =>
+      readFileSync(recordFile(folder), "utf8")
+        .split("\n")
+        .filter((one) => one.startsWith('{"row":"totals"'))
+        .map((one) => JSON.parse(one) as TotalsRow);
+    // The lock of a round whose process still runs. Tried twice from now on, it is waited for.
+    const holds = (loops: string, id: string, one: string) => makeAndTake(roundLockFolder(loops, id, one)) as OsLock;
+    const triedTwice = async () => {
+      for (let i = 0; i < 2; i++) await new Promise<void>((resolve) => (lock.before = resolve));
+    };
+
+    it.each<[string, Row[], Row[] | undefined, Partial<TotalsRow>]>([
+      ["was cut off, its last row half written", [], [BEGAN, ...ONE_REQUEST, { row: "sent", id: "r2", free: false, time: 4 }],
+        { how: "noResult", used: { requests: 2, units: 7, unknown: 1, time: 4, counted: [] } }],
+      ["was stopped, as its loop was", [{ row: "ended", how: "stopped", time: 0 }], [BEGAN, ...ONE_REQUEST, ended("stopped")],
+        { how: "stopped", used: { requests: 1, units: 7, unknown: 0, time: 3, counted: [] } }],
+      ["was closed already", [], [BEGAN, ...ONE_REQUEST, { row: "closed" }],
+        { how: "noResult", used: { requests: 1, units: 7, unknown: 0, time: 2, counted: [] } }],
+      ["was counted already, its folder still there", [totals(round, "stopped", { requests: 1 })], [BEGAN, ...ONE_REQUEST],
+        { how: "stopped", used: { ...NOTHING, requests: 1 } }],
+      ["has no folder", [], undefined, { how: "notStarted", used: NOTHING }],
+    ])("counts a round once that %s, and runs its number again", async (_, more, own, row) => {
+      const m = made({ repeat: TIMER }, [RUNNING, begun(round), ...more]);
+      const folder = roundFolder(m.loops, m.id, round);
+      if (own) {
+        write(folder, [handed(round), ...own]);
+        writeFileSync(recordFile(folder), '{"row":"set', { flag: "a" });
+      }
+      const got = await goesOn(m.loops, m.id);
+      const { requests, unknown } = row.used!;
+      expect(got).toMatchObject({ round: 1, line: W36(m.id, "1 of 5"), loop: { uncounted: [], used: { requests, unknown } } });
+      expect(counted(m.folder)).toEqual([{ row: "totals", id: round, wait: null, note: null, time: row.used!.time, ...row }]);
+      expect(existsSync(folder)).toBe(false);
+      exits();
+      const was = all(m.dir);
+      expect((await goesOn(m.loops, m.id)).loop).toEqual(got.loop);
+      expect(all(m.dir)).toEqual(was);
+    });
+
+    it("is refused when the round that was cut off used a limit up, and goes on once that is raised, the round counted once", async () => {
+      const m = made({ repeat: TIMER, limits: { ...NO_LIMITS, requests: 1 } }, [RUNNING, begun(round)]);
+      write(roundFolder(m.loops, m.id, round), [handed(round), BEGAN, ...ONE_REQUEST]);
+      expect(await taking(m.loops, m.id)).toEqual({ refused: [W35(m.id, "requests left (1 of 1)", "--max-requests 2")], code: 1 });
+      exits();
+      expect(await goesOn(m.loops, m.id, { requests: 3 })).toMatchObject({ round: 1, loop: { used: { requests: 1, units: 7 } } });
+      expect(counted(m.folder)).toHaveLength(1);
+    });
+
+    it("is no unfinished loop when that round was its last and had finished, and is then removed", async () => {
+      const m = made({ repeat: TIMER, limits: ONE }, [RUNNING, begun(round)]);
+      write(roundFolder(m.loops, m.id, round), [handed(round), BEGAN, ...ONE_REQUEST, ended("finished")]);
+      expect(await taking(m.loops, m.id)).toEqual({ refused: [NONE(m.id)], code: 1 });
+      expect(readdirSync(m.loops)).toEqual(["locks"]);
+    });
+
+    it.each<[string, (rounds: string) => string]>([
+      ["a file among them", (rounds) => {
+        writeFileSync(path.join(rounds, "notes.txt"), "mine");
+        return `${path.join(rounds, "notes.txt")} is not a folder`;
+      }],
+      ["a record of an earlier build's, without what the loop had used", (rounds) => {
+        const { before: _, ...old } = handed(round);
+        write(path.join(rounds, round), [old as unknown as Row, BEGAN]);
+        return `${recordFile(path.join(rounds, round))}, line 1: before is missing`;
+      }],
+    ])("is refused, and kept with nothing written, when its rounds hold %s", async (_, damage) => {
+      const m = made({ repeat: TIMER }, [RUNNING, begun(round)]);
+      write(roundFolder(m.loops, m.id, round), [handed(round), BEGAN, ...ONE_REQUEST]);
+      const why = damage(path.join(m.folder, "rounds"));
+      await refused(m, m.id, [W79(m.id, why)], { count: (one, limit) => countRounds(m.loops, one, limit, Date.now()) });
+    });
+
+    it("is refused at a round that is damaged, the one before it counted once however often it is tried", async () => {
+      const m = made({ repeat: TIMER }, [RUNNING, begun(round), { ...begun(second), n: 2 } as Row]);
+      write(roundFolder(m.loops, m.id, round), [handed(round), BEGAN, ...ONE_REQUEST]);
+      const damaged = roundFolder(m.loops, m.id, second);
+      write(damaged, [handed(second), { row: "no such row" } as unknown as Row, BEGAN]);
+      const was = under(damaged);
+      for (let i = 0; i < 2; i++) {
+        const why = `${recordFile(damaged)}, line 2: not a row of this record`;
+        expect(await taking(m.loops, m.id)).toEqual({ refused: [W79(m.id, why)], code: 1 });
+        exits();
+        expect(counted(m.folder)).toMatchObject([{ id: round, used: { requests: 1, units: 7 } }]);
+        expect(readdirSync(path.join(m.folder, "rounds"))).toEqual([second]);
+        expect(under(damaged)).toEqual(was);
+      }
+    });
+
+    it.each(["loop", "round"])("is refused when a round's count cannot be written in the %s's record, and counts it once that can be", async (whose) => {
+      const m = made({ repeat: TIMER }, [RUNNING, begun(round)]);
+      const folder = roundFolder(m.loops, m.id, round);
+      write(folder, [handed(round), BEGAN, ...ONE_REQUEST]);
+      const file = recordFile(whose === "loop" ? m.folder : folder);
+      chmodSync(file, 0o444);
+      onTestFinished(() => void (existsSync(file) && chmodSync(file, 0o666)));
+      const got = await taking(m.loops, m.id);
+      expect(got).toEqual({ refused: [expect.stringMatching(/ \((EPERM|EACCES): .*\)\. Nothing more is spent\.$/)], code: 1 });
+      expect("refused" in got && got.refused[0]).toContain(W21);
+      expect(counted(m.folder)).toEqual([]);
+      exits();
+      chmodSync(file, 0o666);
+      expect(await goesOn(m.loops, m.id)).toMatchObject({ round: 1, loop: { used: { requests: 1, units: 7 } } });
+      expect(counted(m.folder)).toHaveLength(1);
+    });
+
+    it("waits for a round that is still stopping, holding the loop, and counts all it wrote by its end, that wait too in clock time", async () => {
+      const launched = 1_000_000;
+      let now = launched + 1000;
+      const clocks = vi.spyOn(Date, "now").mockImplementation(() => now);
+      onTestFinished(() => clocks.mockRestore());
+      const m = made({ repeat: TIMER, options: { ...OFF, timeCounts: "wall" } }, [RUNNING, begun(round)]);
+      const folder = roundFolder(m.loops, m.id, round);
+      write(folder, [handed(round), BEGAN, ONE_REQUEST[0]!]);
+      const held = holds(m.loops, m.id, round);
+      const got = goesOn(m.loops, m.id, {}, launched);
+      await triedTwice();
+      now = launched + 4000;
+      expect(counted(m.folder)).toEqual([]);
+      expect(inUse(m.loops, m.id)).toBe(true);
+      for (const row of [ONE_REQUEST[1]!, ended("stopped")]) addRow(folder, row as Extract<Row, { row: "settled" | "round ended" }>);
+      held.release();
+      expect(await got).toMatchObject({ round: 1, loop: { used: { requests: 1, units: 7, unknown: 0 } } });
+      expect(counted(m.folder)).toMatchObject([{ id: round, how: "stopped", time: 4000 }]);
+    });
+
+    it("ends at a Ctrl-C while it waits for a round, with nothing said, the one before it counted and that one left for the next time", async () => {
+      const m = made({ repeat: TIMER }, [RUNNING, begun(round), { ...begun(second), n: 2 } as Row]);
+      for (const one of [round, second]) write(roundFolder(m.loops, m.id, one), [handed(one), BEGAN, ...ONE_REQUEST]);
+      const held = holds(m.loops, m.id, second);
+      const was = under(roundFolder(m.loops, m.id, second));
+      const got = taking(m.loops, m.id);
+      await triedTwice();
+      const own = process.listeners("SIGINT").filter((one) => !listening.includes(one));
+      expect(own).toHaveLength(1);
+      own[0]!("SIGINT");
+      expect(await got).toEqual(STOPPED);
+      expect(process.listeners("SIGINT")).toEqual(listening);
+      expect(counted(m.folder)).toMatchObject([{ id: round }]);
+      expect(under(roundFolder(m.loops, m.id, second))).toEqual(was);
+      held.release();
+      exits();
+      expect((await goesOn(m.loops, m.id)).loop.used).toMatchObject({ requests: 2, units: 14 });
+      expect(counted(m.folder)).toMatchObject([{ id: round }, { id: second }]);
+    });
+
+    // Codex's example: 20 s used before, a round left that worked 7 s, 3 s of taking over before the count and 2 s after it.
+    it.each<[LoopOptions["timeCounts"], number, number, number | null]>([
+      ["working", 27_000, 27_000, null],
+      ["wall", 23_000, 25_000, 40_000],
+    ])("has a clock that goes on from what is counted, with time counted as %s", async (timeCounts, atCount, atRun, deadline) => {
+      const launched = 1_000_000;
+      let now = launched + 3000;
+      const clocks = vi.spyOn(Date, "now").mockImplementation(() => now);
+      onTestFinished(() => clocks.mockRestore());
+      const m = made({ repeat: TIMER, limits: { ...NO_LIMITS, time: 21_000 }, options: { ...OFF, timeCounts } }, [
+        RUNNING, { row: "time", time: 20_000 }, { ...begun(round), time: 20_000 } as Row,
+      ]);
+      write(roundFolder(m.loops, m.id, round), [handed(round), BEGAN, ...ONE_REQUEST, ended("stopped", 7000)]);
+      let time = () => 0;
+      const count: Count = (one, limit) => countRounds(m.loops, one, limit, launched);
+      const got = await taken(m.loops, m.id, { time: 60_000 }, { count, owner: { time: () => time(), stop: () => {}, say: () => {} } });
+      expect(counted(m.folder)).toMatchObject([{ id: round, time: atCount, used: { time: 7000 } }]);
+      expect(got.clock!.time()).toBe(atCount);
+      time = got.clock!.time;
+      now = launched + 5000;
+      got.owner.runningAgain(got.limits);
+      const loop = readLoop(m.folder) as LoopState;
+      expect(loop).toMatchObject({ limits: { time: 60_000 }, used: { time: atRun } });
+      expect(beforeRound(loop, got.clock!, ["openai:a"])).toMatchObject({
+        handed: { before: { time: atRun, requests: 1 }, limits: { time: 60_000 - atRun }, deadline: deadline && launched + deadline },
+      });
+      // Its process killed there: the next one, an hour later, goes on from that time.
+      for (const one of lock.taken.splice(0)) one.release();
+      now += 3_600_000;
+      const next = await goesOn(m.loops, m.id, {}, now);
+      expect(next.loop.used.time).toBe(atRun);
+      expect(next.clock!.time()).toBe(atRun);
+      expect(next.limits.time).toBe(60_000);
+    });
   });
 });

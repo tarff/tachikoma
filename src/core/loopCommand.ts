@@ -1,4 +1,5 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { constants } from "node:os";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import { copyOfLoop, when } from "../sandbox/copies.js";
@@ -12,10 +13,10 @@ import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRu
 import {
   carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, lockInUse, LOOP_USAGE, loopInUse, type LoopLimit,
   LOOPS_HEADING, loopRow, mergeOutstanding, mergeUnchecked, NEEDS_LIMIT, NO_LOOPS, noSuchLoop, nothingLeft, onHold, OTHER_LOOP, parseRounds,
-  recordNotRead, sessionGone, sharedName, unreadRow,
+  recordNotRead, recordNotWritten, sessionGone, sharedName, unreadRow,
 } from "./loopText.js";
 import { visible } from "./permissions.js";
-import { lookInto, type LoopClock } from "./timerLoop.js";
+import { countLeft, lookInto, loopClock, type LoopClock } from "./timerLoop.js";
 import { readOutline, sessionPaths } from "./transcript.js";
 import { errorText } from "./types.js";
 
@@ -298,5 +299,28 @@ export async function takeOver(
     return { owner, loop, clock, ...got, line: visible(got.line) };
   } catch (err) {
     return refuse([errorText(err)]);
+  }
+}
+
+// takeOver's `count`: counts the rounds a timer loop's process left behind, each once, and gives the loop's clock set by the
+// record after that. `limit`: the time limit there will be; `launched`: when this process was. A round that is still stopping is
+// waited for, with nothing said; a Ctrl-C ends that wait, and only the wait, what is not counted yet being left for the next time.
+export async function countRounds(
+  loops: string, { start, used }: LoopState, limit: number | null, launched: number,
+): ReturnType<TakeOver["count"]> {
+  const { id, options: { timeCounts: counts } } = start;
+  const clock = loopClock({ counts, held: used.time, limit, launched });
+  const wait = new AbortController();
+  const stop = () => wait.abort();
+  process.on("SIGINT", stop);
+  try {
+    const left = await countLeft(loops, id, () => (counts === "working" ? counts : clock.time()), wait.signal);
+    if ("unreadable" in left) return left;
+    if (left.cut === "stopped") return { refused: [], code: 128 + constants.signals.SIGINT };
+    if (left.cut) return { refused: [recordNotWritten(left.cut.notWritten)], code: 1 };
+    clock.read(left.loop);
+    return { clock };
+  } finally {
+    process.off("SIGINT", stop);
   }
 }
