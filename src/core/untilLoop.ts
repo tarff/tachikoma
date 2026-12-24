@@ -119,7 +119,7 @@ function outputOf(log: CommandLog): string {
 }
 
 export interface UntilOptions extends CheckOptions {
-  add: (row: RoundRow | CheckRow) => void;
+  add: (row: RoundRow | CheckRow | Extract<Row, { row: "check output" }>) => void;
   // `signal`, from CheckOptions, is also the one `send` and `wait` stop at, and the one the ledger's own stop aborts.
   prompt: string; // the first round's
   round: number; // the first round's number: those before it are used
@@ -148,7 +148,8 @@ export interface UntilOptions extends CheckOptions {
 // passes. A round is used once its "check ended" row is written; one cut short before that runs again on a resume. Gives
 // how the loop ended, before what the caller's shutdown still spends. It says each round's line, W17 and W19; the budget
 // says a limit's own line, once, as it refuses; and the ledger's line is the caller's to say, as a refused request may
-// have said it already.
+// have said it already. What the last check printed is kept in the record when it failed and no round follows, for the first
+// prompt of a resume (answers.md item 301): not each check's, as every row's write takes the longer the larger the record is.
 export async function runUntil(o: UntilOptions): Promise<"passed" | LoopHow> {
   const { ledger, signal } = o;
   // The caller's stop came; the ledger's, by the same signal, is known by its having been blocked just before.
@@ -161,8 +162,17 @@ export async function runUntil(o: UntilOptions): Promise<"passed" | LoopHow> {
   if (signal.aborted) onStop();
   else signal.addEventListener("abort", onStop, { once: true });
   let threw = false;
+  let untold: string | undefined; // what the last check printed when it failed, until the next round is begun
+  const keepUntold = () => {
+    if (untold === undefined) return;
+    try {
+      o.add({ row: "check output", output: untold, time: ledger.time() });
+    } catch {
+      // a resume then tells only how the check failed
+    }
+  };
   try {
-    const how = await rounds(o, () => stopped).catch((err: unknown) => {
+    const how = await rounds(o, () => stopped, (output) => (untold = output)).finally(keepUntold).catch((err: unknown) => {
       const blocked = err instanceof LedgerBlocked ? endingOf(err.reason) : undefined;
       if (blocked === undefined) throw err;
       return stopped ? "stopped" : blocked;
@@ -183,8 +193,9 @@ export async function runUntil(o: UntilOptions): Promise<"passed" | LoopHow> {
   }
 }
 
-// Its rounds. A blocked ledger comes out as its refusal.
-async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed" | LoopHow> {
+// Its rounds. A blocked ledger comes out as its refusal. `printed`: given what each failed check printed, and undefined once
+// a round is begun.
+async function rounds(o: UntilOptions, stopped: () => boolean, printed: (output?: string) => void): Promise<"passed" | LoopHow> {
   const { budget, ledger, max } = o;
   // What has ended the loop, if anything, asked after everything that was waited for and before a round, in the order the
   // final result has them: the caller's stop; the ledger, which looks whether the conversation is still saved; the limit
@@ -211,6 +222,7 @@ async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed"
     const before = noMore(n);
     if (before !== undefined) return before;
     written(ledger, () => o.add({ row: "round", n, id: null, time: ledger.time() }));
+    printed();
     const turn = await o.wait(await o.send(prompt), false);
     const stuck = turn && "stuck" in turn;
     if (stuck) {
@@ -232,6 +244,7 @@ async function rounds(o: UntilOptions, stopped: () => boolean): Promise<"passed"
     o.say(checkLine(n, max, got.check));
     o.emit(checkEvent(n, max, got.check));
     if (got.check === "passed") return "passed";
+    printed(got.output);
     if (stuck) {
       const how = over() ?? refusedBy(budget, "command"); // a limit that stopped the work meanwhile, not a request limit
       if (how !== undefined) return how;

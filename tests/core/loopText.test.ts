@@ -517,6 +517,24 @@ describe("loopText: lines the model reads (W41 to W45)", () => {
     expect(T.carriedOnPrompt(line, "off")).toStrictEqual([opening, { type: "text", text: line }, changed]);
   });
 
+  it("tells after a resume how the last check failed and what it printed, on a line of its own after the rest", () => {
+    const task = "fix the tests";
+    const parts = (sandbox: "copy" | "off", ...last: [T.LastCheck?]) => T.carriedOnPrompt(task, sandbox, ...last);
+    const told = (sandbox: "copy" | "off", last: T.LastCheck) => parts(sandbox, last).at(-1);
+    const note = (text: string) => ({ type: "text", text, from: "note" });
+    const last = { command: "npm test", check: { code: 1 }, output: "2 failed\n1 passed\n" };
+    for (const sandbox of ["copy", "off"] as const) {
+      expect(told(sandbox, last)).toStrictEqual(note("\nThe last check (npm test) failed with exit code 1. Its output:\n2 failed\n1 passed\n"));
+      expect(parts(sandbox, last).slice(0, -1)).toStrictEqual(parts(sandbox));
+      expect(told(sandbox, { ...last, check: { signal: "SIGKILL" } })).toStrictEqual(
+        note("\nThe last check (npm test) was ended by SIGKILL. Its output:\n2 failed\n1 passed\n"),
+      );
+      // Nothing printed is said as a later round says it; an output the record does not have is not spoken of.
+      expect(told(sandbox, { ...last, output: "" })).toStrictEqual(note("\nThe last check (npm test) failed with exit code 1. Its output:\n"));
+      expect(told(sandbox, { command: "npm test", check: { code: 1 } })).toStrictEqual(note("\nThe last check (npm test) failed with exit code 1."));
+    }
+  });
+
   it("describes report_stuck", () => {
     expect(T.STUCK_DESCRIPTION).toBe(
       "Report that you cannot make further progress on this task, with the reason. It ends your turn. Use it only when trying again would not help.",

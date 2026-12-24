@@ -1793,7 +1793,8 @@ if (parsed.print !== undefined) {
   // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt. A skill's
   // typed line is the text trimmed, as the window's is; any other text goes as it is. A round's note from the round before
   // follows it, never read for a first word (release 13a plan, part 2a). The first prompt of a loop carried on has
-  // Tachikoma's sentences around it, marked as a note (part 2b, piece 20b).
+  // Tachikoma's sentences around it, marked as a note, the last one on the last check when that failed (part 2b, pieces 20b
+  // and 40).
   const sendPrompt = async (prompt: string) => {
     const before = session.messages.at(-1);
     const typed = typedInPrint(prompt, (spelling) => registry.find(spelling));
@@ -1803,7 +1804,8 @@ if (parsed.print !== undefined) {
     }
     const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
     const line = typed && typed !== "new-skill" ? typed.line : prompt;
-    const text = carried ? carriedOnPrompt(line, sandbox) : round ? roundPrompt(line, round.handed.note) : line;
+    const last = carried?.loop.lastCheck;
+    const text = carried ? carriedOnPrompt(line, sandbox, last ? { command: visible(parsed.until!), ...last } : undefined) : round ? roundPrompt(line, round.handed.note) : line;
     const first =
       typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
     if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
