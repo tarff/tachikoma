@@ -1523,10 +1523,18 @@ describe("a loop taken over to be carried on", () => {
     const second = randomUUID();
     const [W21, STOPPED] = ["The loop stopped: its record could not be written", { refused: [], code: 130 }];
 
-    // However a take-over ends, a Ctrl-C is then left to what listened for it before.
+    // However a take-over ends, a Ctrl-C is then left to what listened for it before, as `other` does here.
+    const other = () => {};
     let listening: unknown[] = [];
-    beforeEach(() => void (listening = process.listeners("SIGINT")));
-    afterEach(() => expect(process.listeners("SIGINT")).toEqual(listening));
+    beforeEach(() => {
+      process.on("SIGINT", other);
+      listening = process.listeners("SIGINT");
+    });
+    afterEach(() => {
+      const now = process.listeners("SIGINT");
+      process.off("SIGINT", other);
+      expect(now).toEqual(listening);
+    });
 
     const taking = (loops: string, typed: string, limits: Partial<LoopLimits> = {}, launched = Date.now()) =>
       over(loops, typed, limits, { count: (one, limit) => countRounds(loops, one, limit, launched) });
