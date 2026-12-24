@@ -17,8 +17,8 @@ import {
 } from "../../src/core/loopRecord.js";
 import { costAlone, noRequest, noResult, notFinished, recordNotRead, recordNotWritten } from "../../src/core/loopText.js";
 import {
-  anyFailed, beforeRound, type Closed, closeRound, countLeft, countRound, type Counted, endsNow, loopClock, makeRound,
-  type RoundProcess, runTimer, timerSchedule, type Waited,
+  anyFailed, beforeRound, type Closed, closeRound, countLeft, countRound, type Counted, endsNow, lookInto, loopClock,
+  makeRound, type RoundProcess, runTimer, timerSchedule, type Waited,
 } from "../../src/core/timerLoop.js";
 import { errorText } from "../../src/core/types.js";
 import { system32 } from "../../src/exec/env.js";
@@ -607,6 +607,25 @@ describe("counting a timer loop's round", () => {
       expect([under(recordFolder(LOOPS, id)), existsSync(path.join(LOOPS, "locks", id))]).toEqual(before);
     }
 
+    // The folders made for this loop's locks.
+    const lockFolders = (id: string) => {
+      const dir = path.join(LOOPS, "locks", id);
+      if (!existsSync(dir)) return [];
+      const inside = readdirSync(dir, { recursive: true, withFileTypes: true });
+      return inside.filter((e) => e.isDirectory()).map((e) => path.join(e.parentPath, e.name)).sort();
+    };
+    // Looks into the loop's rounds, with nothing in its folder changed and no folder made for a lock.
+    function look(id: string, keep?: boolean) {
+      const before = [under(recordFolder(LOOPS, id)), lockFolders(id)];
+      try {
+        return lookInto(LOOPS, id, state(id), keep);
+      } finally {
+        expect([under(recordFolder(LOOPS, id)), lockFolders(id)]).toEqual(before);
+      }
+    }
+    // Names a round in the loop's record and nowhere else.
+    const name = (id: string, round: string) => addRow(recordFolder(LOOPS, id), { row: "round", n: 1, id: round, time: 5 });
+
     it("counts one that was closed and one that was only named, both once, in the record's order", async () => {
       const id = loop();
       const first = ran(id, BEGAN, ...ONE, end("finished"), { row: "closed" });
@@ -914,6 +933,159 @@ describe("counting a timer loop's round", () => {
       expect(got).toEqual({ loop: state(id), cut: { notWritten: error } });
       expect(got).toMatchObject({ loop: { uncounted: [second], used: { requests: 1, time: 15 } } });
       expect(rows(roundFolder(LOOPS, id, second)).at(-1)).toBe("round ended"); // not closed
+    });
+
+    describe("with a round's record that is a link", () => {
+      // A loop with one round, whose record is a link to what a round with the same id left outside the loop's folder. Its
+      // name there is `name`; the test is skipped where a link to a file cannot be made.
+      function linked(ctx: { skip: (note: string) => void }, kind: "junction" | "file", name = "record.jsonl") {
+        const id = loop();
+        const round = make(id);
+        const target = outside(round);
+        writeFileSync(path.join(target, "marker"), "mine");
+        unlinkSync(recordFile(roundFolder(LOOPS, id, round)));
+        const at = path.join(roundFolder(LOOPS, id, round), name);
+        try {
+          link(kind === "file" ? recordFile(target) : target, at, kind);
+        } catch (err) {
+          if (kind === "junction") throw err;
+          ctx.skip("this machine cannot make a link to a file without more rights");
+        }
+        return { id, round, target, at, before: under(target) };
+      }
+
+      it.for(["junction", "file"] as const)("closes and counts nothing, and leaves what is behind it alone: a %s", async (kind, ctx) => {
+        const { id, round, target, at, before } = linked(ctx, kind);
+        expect(await close(id, round)).toEqual({ unreadable: `${at} is a link` });
+        expect(lockIs(id, round)).toBe("free");
+        await refused(id, `${at} is a link`);
+        expect(look(id)).toEqual({ unreadable: `${at} is a link` });
+        expect(under(target)).toEqual(before);
+      });
+
+      it("sees the link in another letter case, where that leads there too", async (ctx) => {
+        const { id, round, target, at, before } = linked(ctx, "junction", "Record.JSONL");
+        if (!existsSync(recordFile(roundFolder(LOOPS, id, round)))) ctx.skip("letter case counts in this machine's temporary folder");
+        expect(await close(id, round)).toEqual({ unreadable: `${at} is a link` });
+        expect(under(target)).toEqual(before);
+      });
+    });
+
+    describe("looked into, reading only", () => {
+      it("gives the names found, none alive, and lets each lock go", () => {
+        const id = loop();
+        const both = [make(id), ran(id, BEGAN, ...ONE, end("finished"))];
+        expect(look(id)).toEqual({ found: expect.arrayContaining(both), alive: [], locks: [] });
+        expect(both.map((round) => lockIs(id, round))).toEqual(["free", "free"]);
+      });
+
+      it("finds nothing in a loop with no round yet", () => {
+        expect(look(loop())).toEqual({ found: [], alive: [], locks: [] });
+      });
+
+      it("makes no lock's folder for a round that is only named, whatever its name", () => {
+        const id = loop();
+        for (const round of ["a-round", "../../out", ".."]) name(id, round);
+        expect(look(id)).toEqual({ found: [], alive: [], locks: [] });
+        expect(existsSync(path.join(LOOPS, "locks", id))).toBe(false);
+        expect(existsSync(path.join(LOOPS, "locks", "out"))).toBe(false);
+      });
+
+      it.each([
+        ["an empty folder", false],
+        ["only the temporary file", true],
+      ])("has nothing against %s, a round that was never published", (_, temp) => {
+        const id = loop();
+        name(id, "r1");
+        const folder = found(id);
+        if (temp) writeFileSync(`${recordFile(folder)}.tmp`, "half");
+        expect(look(id)).toEqual({ found: ["r1"], alive: [], locks: [] });
+      });
+
+      const { before: _, ...old } = HANDED;
+      const first = (given: object, id = "r1") => line({ row: "handed", id, ...given });
+      it.each([
+        ["handed over without what the loop had used", first(old), "line 1: before is missing"],
+        ["handed to another round", first(HANDED, "r2"), "line 1: id is not valid"],
+        ["with a damaged middle line", `${first(HANDED)}{"row":"began"\n${line({ row: "closed" })}`, "line 2: not a row of this record"],
+      ])("cannot read a round's record %s, whether or not its lock has a folder", (_, inside, error) => {
+        const id = loop();
+        const good = make(id);
+        name(id, "r1");
+        const fault = { unreadable: `${recordFile(found(id, inside))}, ${error}` };
+        expect(look(id)).toEqual(fault);
+        mkdirSync(roundLockFolder(LOOPS, id, "r1"));
+        for (const keep of [false, true]) {
+          expect(look(id, keep)).toEqual(fault);
+          expect([good, "r1"].map((round) => lockIs(id, round))).toEqual(["free", "free"]);
+        }
+      });
+
+      it("reports a file nobody named among the rounds", () => {
+        const id = loop();
+        make(id);
+        const stray = path.join(roundsOf(id), "stray");
+        writeFileSync(stray, "mine");
+        expect(look(id)).toEqual({ unreadable: `${stray} is not a folder` });
+      });
+
+      it("reports a link in a named round's place, without following it", () => {
+        const id = loop();
+        name(id, "b-round");
+        const target = outside("b-round");
+        const before = under(target);
+        mkdirSync(roundsOf(id));
+        const at = path.join(roundsOf(id), "b-round");
+        link(target, at);
+        expect(look(id)).toEqual({ unreadable: `${at} is a link` });
+        expect(under(target)).toEqual(before);
+      });
+
+      it("names a round that still holds its lock as alive, and does not read it", async () => {
+        const id = loop();
+        const [round, other] = [make(id), make(id)];
+        const go = goFile();
+        const running = owner(id, round, "make", `wait=${go}`);
+        await running.said("waiting");
+        writeFileSync(recordFile(roundFolder(LOOPS, id, round)), "damaged\n");
+        expect(look(id)).toEqual({ found: expect.arrayContaining([round, other]), alive: [round], locks: [] });
+        expect(lockIs(id, other)).toBe("free");
+        writeFileSync(go, "");
+        await running.ended;
+        expect(look(id)).toEqual({ unreadable: expect.stringContaining("line 1: not a row of this record") });
+      });
+
+      it("neither reads a round counted already nor tries its lock", async () => {
+        const id = loop();
+        const round = await countedOnly(id);
+        writeFileSync(recordFile(roundFolder(LOOPS, id, round)), "damaged\n");
+        const lock = makeAndTake(roundLockFolder(LOOPS, id, round));
+        if (lock === "busy") throw new Error("the lock is held");
+        locks.push(lock);
+        expect(look(id)).toEqual({ found: [round], alive: [], locks: [] });
+      });
+
+      it("keeps the locks it took when asked to, for the caller to let go", () => {
+        const id = loop();
+        const both = [make(id), make(id)];
+        name(id, "r1");
+        found(id, first(HANDED)); // its lock has no folder, so there is none to take
+        const got = look(id, true);
+        if ("unreadable" in got) throw new Error(got.unreadable);
+        locks.push(...got.locks);
+        expect(got).toEqual({ found: expect.arrayContaining([...both, "r1"]), alive: [], locks: [expect.anything(), expect.anything()] });
+        expect(both.map((round) => lockIs(id, round))).toEqual(["busy", "busy"]);
+        for (const lock of got.locks) lock.release();
+        expect(both.map((round) => lockIs(id, round))).toEqual(["free", "free"]);
+      });
+
+      it.each([false, true])("lets every lock go when the next one cannot be taken, asked to keep them: %s", (keep) => {
+        const id = loop();
+        const [taken, failing, last] = [make(id), make(id), make(id)];
+        mkdirSync(path.join(roundLockFolder(LOOPS, id, failing!), "use.lock"));
+        expect(() => look(id, keep)).toThrow("unable to open database file");
+        expect([taken!, last!].map((round) => lockIs(id, round))).toEqual(["free", "free"]);
+      });
     });
   });
 });

@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { jsonLine } from "../../src/clilib.js";
+import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "../../src/core/budgetText.js";
+import { usedUp } from "../../src/core/loopRules.js";
 import * as T from "../../src/core/loopText.js";
 
 // Release 13a plan, step 1: every line of the plan's section 4 that is not a README sentence (W1 to W59, W68 to W73,
@@ -236,6 +239,11 @@ describe("loopText: tachi loop (W27 to W29)", () => {
     );
   });
 
+  it("writes a row for a loop whose record cannot be read, also with no time to show", () => {
+    expect(T.unreadRow("ab12", "2026-12-22 09:30")).toBe("  ab12  its record could not be read  2026-12-22 09:30");
+    expect(T.unreadRow("ab12")).toBe("  ab12  its record could not be read");
+  });
+
   it("has every way a loop last ended", () => {
     expect(T.HOW).toEqual({
       stopped: "stopped",
@@ -301,6 +309,12 @@ describe("loopText: tachi loop resume (W30 to W37, W68, W70, W73, W81)", () => {
     );
   });
 
+  it("says that a loop's record names another loop", () => {
+    expect(T.recordNotRead("ab12", T.OTHER_LOOP)).toBe(
+      "Loop ab12 cannot go on: its record could not be read (its first row names another loop). Its record was kept.",
+    );
+  });
+
   it("says a loop is carried on, with and without a rounds limit", () => {
     expect(T.carryingOn("ab12", 3, 5)).toBe("Carrying on loop ab12: round 3 of 5.");
     expect(T.carryingOn("ab12", 3)).toBe("Carrying on loop ab12: round 3.");
@@ -313,6 +327,93 @@ describe("loopText: tachi loop resume (W30 to W37, W68, W70, W73, W81)", () => {
     expect(T.mergeUnchecked("ab12", "EACCES")).toBe(
       "Loop ab12 cannot be carried on yet: it could not be checked whether a subagent's merge into its copy was cut short (EACCES). Try again.",
     );
+  });
+});
+
+// The amounts of each limit as its flag's parser gives them: rounds and requests as counts, time in milliseconds, cost in
+// units of a dollar.
+describe("loopText: the figures of a limit with nothing left (W35)", () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+  const CENT = UNITS_PER_DOLLAR / 100;
+  const parse = {
+    rounds: T.parseRounds,
+    time: (value: string) => parseTime(value, FLAG_NAMES.time),
+    requests: (value: string) => parseRequests(value, FLAG_NAMES.requests),
+    cost: (value: string) => parseCost(value, FLAG_NAMES.cost),
+  };
+  // Each example is also given to its flag's own parser, which gives back `amount`.
+  type Case = [limit: T.LoopLimit, used: number, max: number, figures: { used: string; max: string; example: string }, amount: number];
+  const check = (...[limit, used, max, figures, amount]: Case) => {
+    expect(T.limitFigures(limit, used, max)).toEqual(figures);
+    expect(parse[limit](figures.example)).toBe(amount);
+  };
+
+  it("adds the loop's own limit to what was used", () => {
+    check("rounds", 5, 5, { used: "5", max: "5", example: "10" }, 10);
+    check("time", 30 * MIN, 30 * MIN, { used: "30m", max: "30m", example: "1h" }, HOUR);
+    check("requests", 52, 50, { used: "52", max: "50", example: "102" }, 102);
+    check("cost", 200 * CENT, 200 * CENT, { used: "$2.00", max: "$2.00", example: "4" }, 400 * CENT);
+  });
+
+  it("counts the used time as it is shown, to the minute or the second", () => {
+    check("time", 30 * MIN + 200, 30 * MIN, { used: "30m", max: "30m", example: "1h" }, HOUR);
+    check("time", 31 * MIN - 1, 30 * MIN, { used: "30m", max: "30m", example: "1h" }, HOUR);
+    check("time", 31 * MIN, 30 * MIN, { used: "31m", max: "30m", example: "1h1m" }, 61 * MIN);
+    check("time", 90_000, 90_000, { used: "1m30s", max: "1m30s", example: "3m" }, 3 * MIN);
+    check("time", 90_999, 90_000, { used: "1m30s", max: "1m30s", example: "3m" }, 3 * MIN);
+    check("time", 91_000, 90_000, { used: "1m31s", max: "1m30s", example: "3m1s" }, 181_000);
+  });
+
+  it("counts the used money as it is shown, to the cent", () => {
+    check("cost", 500.3 * CENT, 500 * CENT, { used: "$5.00", max: "$5.00", example: "10" }, 1000 * CENT);
+    check("cost", 500.5 * CENT - 1, 500 * CENT, { used: "$5.00", max: "$5.00", example: "10" }, 1000 * CENT);
+    check("cost", 500.5 * CENT, 500 * CENT, { used: "$5.01", max: "$5.00", example: "10.01" }, 1001 * CENT);
+    check("cost", 50 * CENT, 40 * CENT, { used: "$0.50", max: "$0.40", example: "0.90" }, 90 * CENT);
+  });
+
+  it("rounds a limit finer than a cent up", () => {
+    check("cost", 500.3 * CENT, 500.3 * CENT, { used: "$5.00", max: "$5.00", example: "10.01" }, 1001 * CENT);
+    check("cost", 0.2 * CENT, 0.2 * CENT, { used: "$0.00", max: "$0.00", example: "0.01" }, CENT);
+  });
+
+  it("gives an example above what was really used and above the limit", () => {
+    const cases: [limit: T.LoopLimit, used: number, max: number][] = [];
+    for (const over of [0, 1, 999, 1000, 1001, MIN - 1, MIN, MIN + 1]) {
+      for (const max of [MIN, 30 * MIN, 1000, 90_000]) cases.push(["time", max + over, max]);
+      // Shown as `<1s` at first; the flag takes whole seconds, so only a record changed by hand holds such a limit.
+      cases.push(["time", 500 + over, 500]);
+    }
+    for (const over of [0, 1, CENT / 2 - 1, CENT / 2, CENT / 2 + 1, CENT - 1, CENT, CENT + 1]) {
+      for (const max of [1, CENT / 2 - 1, CENT / 2, CENT - 1, CENT, CENT + 1, 500 * CENT]) cases.push(["cost", max + over, max]);
+    }
+    for (const over of [0, 1]) cases.push(["rounds", 1 + over, 1], ["requests", 1 + over, 1]);
+    for (const [limit, used, max] of cases) {
+      const amount = parse[limit](T.limitFigures(limit, used, max).example);
+      expect(amount, `${limit}: ${used} of ${max}`).toBeGreaterThan(Math.max(used, max));
+    }
+  });
+
+  it("is never asked about a time shown as `<1m`, as a limit in whole minutes is not used up then", () => {
+    const used = { units: 0, requests: 0, rounds: 0 };
+    expect(usedUp({ time: MIN }, { ...used, time: MIN - 1 })).toBeUndefined();
+    expect(usedUp({ time: MIN }, { ...used, time: MIN })).toBe("time");
+    check("time", MIN, MIN, { used: "1m", max: "1m", example: "2m" }, 2 * MIN);
+  });
+
+  it("gives the largest value the flag takes when the sum is above it", () => {
+    for (const limit of ["rounds", "requests"] as const) {
+      check(limit, MAX, MAX, { used: `${MAX}`, max: `${MAX}`, example: `${MAX}` }, MAX);
+      check(limit, MAX - 1, 1, { used: `${MAX - 1}`, max: "1", example: `${MAX}` }, MAX);
+      check(limit, MAX - 1, 2, { used: `${MAX - 1}`, max: "2", example: `${MAX}` }, MAX);
+    }
+    // The largest whole minute and the largest whole second are the same time.
+    const longest = 2_501_999_792 * HOUR + 59 * MIN;
+    expect(longest + 1000).toBeGreaterThan(MAX);
+    check("time", longest, 30 * MIN, { used: "2501999792h59m", max: "30m", example: "2501999792h59m" }, longest);
+    check("time", longest, 90_000, { used: "2501999792h59m", max: "1m30s", example: "2501999792h59m" }, longest);
+    const most = Math.floor(MAX / CENT);
+    const text = `${Math.floor(most / 100)}.${String(most % 100).padStart(2, "0")}`;
+    check("cost", most * CENT, CENT, { used: `$${text}`, max: "$0.01", example: text }, most * CENT);
   });
 });
 
@@ -334,6 +435,27 @@ describe("loopText: other commands meeting a loop (W38 to W40, W69)", () => {
   });
 });
 
+describe("loopText: a loop's kept copy, and a held lock (part 2b)", () => {
+  it("says that a conversation opened by itself does not use the loop's kept copy", () => {
+    expect(T.keptCopyNotUsed("ab12")).toBe(
+      "This conversation belongs to an unfinished loop with a kept copy, which this session does not use. To carry the loop on in its copy: tachi loop resume ab12",
+    );
+  });
+
+  it("begins the start line of a sandbox over a kept copy", () => {
+    expect(T.keptCopyOf("C:/work/app")).toBe("Sandbox: the loop's kept copy of C:/work/app");
+  });
+
+  it("says that a lock is held, as why a merge could not be checked", () => {
+    const why =
+      "its lock C:/data/ab12.lock is in use, by another Tachikoma or by a program that was given the same process number; it is free once that program ends";
+    expect(T.lockInUse("C:/data/ab12.lock")).toBe(why);
+    expect(T.mergeUnchecked("ab12", T.lockInUse("C:/data/ab12.lock"))).toBe(
+      `Loop ab12 cannot be carried on yet: it could not be checked whether a subagent's merge into its copy was cut short (${why}). Try again.`,
+    );
+  });
+});
+
 describe("loopText: lines the model reads (W41 to W45)", () => {
   it("gives a failed check's output", () => {
     expect(T.checkFailedPrompt("npm test", { code: 1 }, "2 failed\n1 passed")).toBe(
@@ -348,9 +470,24 @@ describe("loopText: lines the model reads (W41 to W45)", () => {
 
   it("gives the task again after a resume, and says the files may have changed only outside a copy", () => {
     const text = "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\nfix the tests";
-    expect(T.carriedOnPrompt("fix the tests", "copy")).toBe(text);
-    expect(T.carriedOnPrompt("fix the tests", "live")).toBe(`${text}\nFiles in the project may have changed since.`);
-    expect(T.carriedOnPrompt("fix the tests", "off")).toBe(`${text}\nFiles in the project may have changed since.`);
+    const joined = (sandbox: "off" | "live" | "copy") =>
+      T.carriedOnPrompt("fix the tests", sandbox).map((p) => (p.type === "text" ? p.text : `[${p.type}]`)).join("");
+    expect(joined("copy")).toBe(text);
+    expect(joined("live")).toBe(`${text}\nFiles in the project may have changed since.`);
+    expect(joined("off")).toBe(`${text}\nFiles in the project may have changed since.`);
+  });
+
+  it("marks its own sentences around that task as a note, and leaves the user's words as typed and unmarked", () => {
+    const line = " /triage new\r\nones  ";
+    const opening = {
+      type: "text",
+      text: "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\n",
+      from: "note",
+    };
+    const changed = { type: "text", text: "\nFiles in the project may have changed since.", from: "note" };
+    expect(T.carriedOnPrompt(line, "copy")).toStrictEqual([opening, { type: "text", text: line }]);
+    expect(T.carriedOnPrompt(line, "live")).toStrictEqual([opening, { type: "text", text: line }, changed]);
+    expect(T.carriedOnPrompt(line, "off")).toStrictEqual([opening, { type: "text", text: line }, changed]);
   });
 
   it("describes report_stuck", () => {
