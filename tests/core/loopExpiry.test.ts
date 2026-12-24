@@ -1,17 +1,25 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync,
+  utimesSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
-import { type CopyStep, expireLoops, removeOld, type Removals } from "../../src/core/loopExpiry.js";
-import { lockFolder, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { type CopyStep, copyStep, expireLoops, removeOld, type Removals } from "../../src/core/loopExpiry.js";
+import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
   type HandedRow, type LoopLimits, type LoopOptions, recordFile, removeRecord, type Row, type StartRow,
 } from "../../src/core/loopRecord.js";
 import { load, type OsLock } from "../../src/memory/oslock.js";
+import { reviewCommand, when } from "../../src/sandbox/copies.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
+import { alive, SETUP_LIMIT_MS } from "../../src/sandbox/executor.js";
+import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { copyLock, removeCopy } from "../../src/sandbox/snapshot.js";
+import { writerCopy } from "../../src/sandbox/writerCopy.js";
 import { tempDir } from "../helpers.js";
 
 // Release 13a plan of part 2b, piece 29. The records are written here by hand, each test's in a data folder of its own, which is
@@ -121,17 +129,27 @@ function lockIs(folder: string): string {
   return "free";
 }
 
+// Runs this, which must say nothing: neither through the console nor on the two outputs themselves.
+async function silently(fn: () => Promise<void>): Promise<void> {
+  const said = [
+    ...(["log", "info", "warn", "error", "debug"] as const).map((how) => vi.spyOn(console, how)),
+    vi.spyOn(process.stdout, "write"), vi.spyOn(process.stderr, "write"),
+  ];
+  try {
+    await fn();
+    expect(said.flatMap((one) => one.mock.calls as unknown[][])).toEqual([]);
+  } finally {
+    for (const one of said) one.mockRestore();
+  }
+}
 // Runs the clean-up; the ids of the loops it handed to the step for one with a copy.
 async function clean(data: string, removals?: Removals, step: CopyStep = async () => {}): Promise<string[]> {
   const handed: string[] = [];
-  await expireLoops(
-    data, DAYS, NOW,
-    (loops, id, held) => {
-      handed.push(id);
-      return step(loops, id, held);
-    },
-    removals,
-  );
+  const given: CopyStep = (loops, id, held) => {
+    handed.push(id);
+    return step(loops, id, held);
+  };
+  await silently(() => expireLoops(data, DAYS, NOW, given, removals));
   return handed;
 }
 // The same, on a data folder it must leave as it is.
@@ -602,6 +620,358 @@ describe("the clean-up of old loops", () => {
       await leaves(data);
       writeFileSync(path.join(data, "loops"), "a file");
       await leaves(data);
+    });
+  });
+
+  // Piece 31. The Docker given is a stand-in, and no limit but the one test's that says so is the product's own.
+  describe("an old loop with a copy", () => {
+    const ok = (out = "") => ({ code: 0, out, err: "" });
+    const yes: DockerRun = async () => ok();
+    const removal = (id: string) => ["rm", "-f", `tachikoma-loop-${id}`];
+
+    // A project's folder, its folders in a data folder, and in the folder of copies one that is no copy, with an edit in it.
+    const world = () => {
+      const dir = realpathSync.native(tempDir("tachi-loopexpiry-"));
+      const [root, data] = [path.join(dir, "project"), path.join(dir, "data")];
+      mkdirSync(root);
+      const stray = path.join(data, "copies", randomUUID());
+      put(path.join(stray, "work", "a.txt"), "an edit\n");
+      return { dir, root, stray, ...project(data, path.basename(loopsDir(root, data))) };
+    };
+    type World = ReturnType<typeof world>;
+    const copyOf = (w: World, id: string) => path.join(w.data, "copies", id);
+    // An old until-done loop with its conversation and its copy of the project, in which a.txt holds `text`; its id.
+    const withCopy = (w: World, text = "a\n", more: object = {}): string => {
+      const id = loop(w.loops, COPY);
+      session(w.sessions, id);
+      put(path.join(w.sessions, `${id}.lock`), "4242");
+      const file = put(path.join(copyOf(w, id), "work", "a.txt"), "a\n");
+      put(path.join(copyOf(w, id), "base", "a.txt"), "a\n");
+      const { size, mtimeMs } = statSync(file);
+      const entries = { "a.txt": { type: "file", sha256: createHash("sha256").update("a\n").digest("hex"), exec: false, size, mtimeMs } };
+      put(path.join(copyOf(w, id), "manifest.json"), JSON.stringify({ session: id, pid: 0, root: w.root, at: NOW.toISOString(), entries, leftOut: [], ...more }));
+      if (text !== "a\n") writeFileSync(file, text);
+      return id;
+    };
+    const has = (w: World, id: string) => ({ record: there(w.loops, id), copy: existsSync(copyOf(w, id)) });
+    const [WHOLE, GONE, REVIEW] = [{ record: true, copy: true }, { record: false, copy: false }, { record: false, copy: true }];
+
+    // Runs the clean-up with the step for a copy, which must leave the conversations and the folder that is no copy as they
+    // are; the Docker commands it gave, each answered by `docker`.
+    const run = async (w: World, o: { docker?: DockerRun; limit?: number; removals?: Parameters<typeof copyStep>[3] } = {}): Promise<string[][]> => {
+      const asked: string[][] = [];
+      const docker: DockerRun = (args, opts) => (asked.push(args), (o.docker ?? yes)(args, opts));
+      const kept = [under(w.sessions), under(w.stray)];
+      await clean(w.data, undefined, copyStep(w.data, docker, o.limit, o.removals));
+      expect([under(w.sessions), under(w.stray)]).toEqual(kept);
+      return asked;
+    };
+    // The same, which must leave everything as it is; a lock's folder may be made, but no lock may stay.
+    const files = (w: World) => under(w.data).filter(([at]) => path.basename(at!) !== "merge-locks");
+    const untouched = async (w: World, o: Parameters<typeof run>[1] = {}): Promise<string[][]> => {
+      const before = files(w);
+      const asked = await run(w, o);
+      expect(files(w)).toEqual(before);
+      return asked;
+    };
+
+    // A subagent's copy of the loop's copy, its process gone, with a.txt changed in it; its folder.
+    const gone = async () => {
+      const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+      await new Promise((resolve) => child.on("close", resolve));
+      return child.pid!;
+    };
+    const writer = async (w: World, id: string) => {
+      const got = await writerCopy(path.join(copyOf(w, id), "work"), { session: id, id: "t1", description: "does it" }, w.data, { free: async () => Infinity });
+      if ("refused" in got) throw new Error(got.refused);
+      writeFileSync(path.join(got.folder, "record.json"), JSON.stringify({ ...got.record, pid: await gone() }));
+      writeFileSync(path.join(got.work, "a.txt"), "the subagent's\n");
+      return got;
+    };
+    // And its merge into the loop's copy, cut for good once a.txt was moved into place, as a crash cuts it.
+    const cutShort = async (w: World, id: string) => {
+      const [c, into] = [await writer(w, id), path.join(copyOf(w, id), "work")];
+      const plan = await checkMerge(c, { host: into }, { protectedOf: () => undefined });
+      await new Promise<void>((resolve, reject) => {
+        const step = (stage: string) => (stage === "moved" ? (resolve(), new Promise<void>(() => {})) : undefined);
+        writeMerge(c, { host: into }, into, plan, { backups: { root: w.dir, rel: `backups/${id}` }, step }).then(() => reject(new Error("the merge ended")), reject);
+      });
+      expect(readFileSync(path.join(into, "a.txt"), "utf8")).toBe("the subagent's\n");
+      return c;
+    };
+
+    it("goes with it when nothing in the copy is to be reviewed, its conversation as it was", async () => {
+      const w = world();
+      const id = withCopy(w);
+      expect(await run(w)).toEqual([removal(id)]);
+      expect(has(w, id)).toEqual(GONE);
+      expect(readdirSync(w.loops)).toEqual(["locks"]);
+      expect(lockIs(lockFolder(w.loops, id))).toBe("free");
+    });
+
+    it("goes without it when the copy has a change, and tachi review then lists that copy", async () => {
+      const w = world();
+      const id = withCopy(w, "edited\n");
+      const before = under(copyOf(w, id));
+      expect(await run(w)).toEqual([removal(id)]);
+      expect(has(w, id)).toEqual(REVIEW);
+      expect(under(copyOf(w, id))).toEqual(before);
+      const out: string[] = [];
+      expect(await reviewCommand([], { out: (line) => void out.push(line), err: (line) => void out.push(line), data: w.data, run: yes })).toBe(0);
+      expect(out.slice(1)).toEqual([`  ${id}  ${w.root}  ${when(NOW.toISOString())}  1 change`]);
+    });
+
+    it("loses its container first, then the copy, then its own record, then the rest, its lock held throughout", async () => {
+      const w = world();
+      const id = withCopy(w);
+      const seen: unknown[] = [];
+      const see = (what: string) => seen.push([what, has(w, id), lockIs(lockFolder(w.loops, id))]);
+      await run(w, {
+        docker: async () => (see("container"), ok()),
+        removals: {
+          copy: async (folder) => (see("copy"), removeCopy(folder)),
+          old: {
+            record: (file) => (see("record"), unlinkSync(file)),
+            rest: (folder, held) => (see("rest"), removeRecord(folder, held)),
+          },
+        },
+      });
+      const late = { record: true, copy: false };
+      expect(seen).toEqual([["container", WHOLE, "busy"], ["copy", WHOLE, "busy"], ["record", late, "busy"], ["rest", late, "busy"]]);
+      expect(has(w, id)).toEqual(GONE);
+    });
+
+    it.each<[string, DockerRun]>([
+      ["answers with an error", async () => ({ code: 1, out: "", err: "made-up failure" })],
+      ["is not installed", async () => "missing"],
+      ["cannot be started", async () => throws()],
+    ])("is left whole when Docker %s, and goes once it works", async (_, docker) => {
+      const w = world();
+      const id = withCopy(w);
+      expect(await untouched(w, { docker })).toEqual([removal(id)]);
+      expect(lockIs(lockFolder(w.loops, id))).toBe("free");
+      await run(w);
+      expect(has(w, id)).toEqual(GONE);
+    });
+
+    it("keeps its record when the copy's removal fails, and a later run finishes", async () => {
+      const w = world();
+      const id = withCopy(w);
+      await untouched(w, { removals: { copy: async () => throws() } });
+      await run(w);
+      expect(has(w, id)).toEqual(GONE);
+    });
+
+    // What a removal cut at each place leaves, made here by hand. The files a cut removal of a copy left stay for good.
+    it.each<[string, (w: World, id: string) => void, boolean]>([
+      ["after the container went", () => {}, true],
+      ["after the copy's manifest went", (w, id) => unlinkSync(path.join(copyOf(w, id), "manifest.json")), false],
+      ["with half the copy gone", (w, id) => {
+        unlinkSync(path.join(copyOf(w, id), "manifest.json"));
+        rmSync(path.join(copyOf(w, id), "base"), { recursive: true });
+      }, false],
+      ["after the copy went", (w, id) => rmSync(copyOf(w, id), { recursive: true }), false],
+    ])("is finished by the next run when a clean-up was cut %s, nothing else touched", async (_, cut, asks) => {
+      const w = world();
+      const [id, other] = [withCopy(w), withCopy(w, "edited\n")];
+      age(recordFile(recordFolder(w.loops, other)), YOUNG);
+      cut(w, id);
+      const its = (at: string) => at.startsWith(recordFolder(w.loops, id)) || (asks && at.startsWith(copyOf(w, id)));
+      const rest = files(w).filter(([at]) => !its(at!));
+      expect(await run(w)).toEqual(asks ? [removal(id)] : []);
+      expect(files(w)).toEqual(rest);
+      await untouched(w);
+    });
+
+    it("is finished when it was cut after a copy was kept", async () => {
+      const w = world();
+      const id = withCopy(w, "edited\n");
+      await run(w, { removals: { old: { record: throws, rest: throws } } });
+      expect(has(w, id)).toEqual(WHOLE);
+      await run(w);
+      expect(has(w, id)).toEqual(REVIEW);
+    });
+
+    it.each<[string, (w: World) => object]>([
+      ["project", (w) => ({ root: path.join(w.dir, "another project") })],
+      ["session", () => ({ session: randomUUID() })],
+    ])("is left whole when the copy names another %s: no repair, and Docker is not asked", async (_, more) => {
+      const w = world();
+      const id = withCopy(w, "a\n", more(w));
+      await cutShort(w, id); // which a repair would undo
+      expect(await untouched(w)).toEqual([]);
+    });
+
+    // As a virus scanner or a backup may hold it for a moment.
+    it.runIf(process.platform === "win32")("is left whole while another program holds the copy's manifest open", async () => {
+      const w = world();
+      const id = withCopy(w);
+      const { DatabaseSync } = load();
+      const open = new DatabaseSync(path.join(copyOf(w, id), "manifest.json"));
+      const before = [recordFolder(w.loops, id), path.join(copyOf(w, id), "work")].map(under);
+      await clean(w.data, undefined, copyStep(w.data, async () => throws())).finally(() => open.close());
+      expect([recordFolder(w.loops, id), path.join(copyOf(w, id), "work")].map(under)).toEqual(before);
+      await run(w);
+      expect(has(w, id)).toEqual(GONE);
+    });
+
+    it("is left whole while the folder of copies is out of reach", async () => {
+      const w = world();
+      const id = withCopy(w);
+      const [copies, disk] = [path.join(w.data, "copies"), path.join(w.dir, "disk")];
+      renameSync(copies, disk);
+      symlinkSync(`${disk}-away`, copies, "junction");
+      const before = under(w.loops);
+      await clean(w.data, undefined, copyStep(w.data, async () => throws()));
+      expect(under(w.loops)).toEqual(before);
+      renameSync(disk, `${disk}-away`);
+      await run(w);
+      expect(has(w, id)).toEqual(GONE);
+    });
+
+    describe("into which a subagent's merge was cut short", () => {
+      it("has the merge undone, and then goes with its copy", async () => {
+        const w = world();
+        const id = withCopy(w);
+        const { folder } = await cutShort(w, id);
+        const seen: unknown[] = [];
+        const docker: DockerRun = async (args) => {
+          if (args[0] === "rm") seen.push(args, readFileSync(path.join(copyOf(w, id), "work", "a.txt"), "utf8"));
+          return ok();
+        };
+        await run(w, { docker });
+        expect(seen).toEqual([removal(id), "a\n"]);
+        expect(has(w, id)).toEqual(GONE);
+        expect(readFileSync(path.join(folder, "work", "a.txt"), "utf8")).toBe("the subagent's\n"); // kept for review
+      });
+
+      it("is left whole while the merge is still to be undone, as with a box over the copy", async () => {
+        const w = world();
+        await cutShort(w, withCopy(w));
+        const asked = await untouched(w, { docker: async (args) => ok(args[1] === "-q" ? "b0x\n" : "") });
+        expect(asked.filter(([what]) => what === "rm")).toEqual([]);
+      });
+
+      it("is left whole when it cannot be told, as with an unreadable record", async () => {
+        const w = world();
+        const { folder } = await cutShort(w, withCopy(w));
+        writeFileSync(path.join(folder, "record.json"), "{");
+        expect(await untouched(w)).toEqual([]);
+      });
+
+      it("is left whole, at once, while another process holds the copy's merge lock", async () => {
+        const w = world();
+        const id = withCopy(w);
+        await cutShort(w, id);
+        const lock = mergeLockFile(path.join(copyOf(w, id), "work"), w.data);
+        mkdirSync(path.dirname(lock), { recursive: true });
+        writeFileSync(lock, String(living()));
+        const asked = await untouched(w);
+        expect(asked.filter(([what]) => what === "rm")).toEqual([]);
+      });
+    });
+
+    // Another program's process id, until the test ends.
+    const living = (): number => {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
+      children.push(child);
+      return child.pid!;
+    };
+
+    it.each<[string, (w: World, id: string) => string]>([
+      ["the copy's own lock", (w, id) => copyLock(copyOf(w, id))],
+      ["the merge lock of its work folder", (w, id) => mergeLockFile(path.join(copyOf(w, id), "work"), w.data)],
+    ])("waits while another process holds %s, saying nothing, and then goes", async (_, at) => {
+      const w = world();
+      const id = withCopy(w);
+      const lock = at(w, id);
+      mkdirSync(path.dirname(lock), { recursive: true });
+      writeFileSync(lock, String(living()));
+      let tries = 0;
+      const watched = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+        if (signal === 0) tries++;
+        return Reflect.apply(kill, process, [pid, signal]);
+      }) as typeof process.kill);
+      onTestFinished(() => watched.mockRestore());
+      const cleaned = run(w);
+      await vi.waitFor(() => expect(tries).toBeGreaterThan(0));
+      expect(has(w, id)).toEqual(WHOLE);
+      unlinkSync(lock);
+      expect(await cleaned).toEqual([removal(id)]);
+      expect(has(w, id)).toEqual(GONE);
+    });
+    const kill = process.kill;
+
+    describe("while Docker does not answer", () => {
+      // A stand-in that never answers a command `hangs` says so of, until it is stopped, as the real one's run is.
+      const hanging = (hangs: (args: string[]) => boolean = () => true): DockerRun => (args, opts) =>
+        !hangs(args) ? yes(args) : new Promise((_, reject) => opts?.signal?.addEventListener("abort", () => reject(new Error("stopped"))));
+
+      it("is left whole after one wait for them all, and loops without a copy still go", async () => {
+        const w = world();
+        const ids = [withCopy(w), withCopy(w)];
+        const others = [loop(w.loops), withCopy(w), timer(w.loops).id];
+        rmSync(copyOf(w, others[1]!), { recursive: true });
+        const before = ids.map((id) => [under(recordFolder(w.loops, id)), under(copyOf(w, id))]);
+        const asked = await run(w, { docker: hanging(), limit: 50 });
+        expect(asked).toHaveLength(1);
+        expect(ids.map(removal)).toContainEqual(asked[0]);
+        expect(ids.map((id) => [under(recordFolder(w.loops, id)), under(copyOf(w, id))])).toEqual(before);
+        expect(others.map((id) => has(w, id))).toEqual([GONE, GONE, GONE]);
+        expect(ids.map((id) => lockIs(lockFolder(w.loops, id)))).toEqual(["free", "free"]);
+        await run(w); // the next launch, Docker well again
+        expect(ids.map((id) => has(w, id))).toEqual([GONE, GONE]);
+      });
+
+      // The merge repair's own questions: the sweep's of boxes, the sweep's of networks, and whether a box runs over the copy.
+      it.each<[string, (args: string[]) => boolean, number]>([
+        ["the boxes left behind", (args) => args[0] === "ps" && args[1] === "-a", 1],
+        ["the networks left behind", (args) => args[0] === "network", 2],
+        ["a box over the copy", (args) => args[0] === "ps" && args[1] === "-q", 3],
+      ])("is left whole when the merge repair waits for its answer about %s, and nothing more is asked", async (_, hangs, count) => {
+        const w = world();
+        const ids = [withCopy(w), withCopy(w)];
+        for (const id of ids) await cutShort(w, id);
+        expect(await untouched(w, { docker: hanging(hangs), limit: 50 })).toHaveLength(count);
+        await run(w);
+        expect(ids.map((id) => has(w, id))).toEqual([GONE, GONE]);
+      });
+
+      it("is asked nothing more either when the repair's own limit on a command ran out first", async () => {
+        const w = world();
+        await cutShort(w, withCopy(w));
+        const own = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+          const stop = new AbortController();
+          setTimeout(() => stop.abort(), 50);
+          return stop.signal;
+        });
+        onTestFinished(() => own.mockRestore());
+        expect(await untouched(w, { docker: hanging((args) => args[0] === "network") })).toHaveLength(2);
+      });
+
+      it("is given the launch's own time for a set-up, 30 seconds, when no other is given", async () => {
+        const w = world();
+        const id = withCopy(w);
+        const [set, cleared] = [vi.spyOn(globalThis, "setTimeout"), vi.spyOn(globalThis, "clearTimeout")];
+        onTestFinished(() => [set, cleared].forEach((one) => one.mockRestore()));
+        await run(w);
+        expect(has(w, id)).toEqual(GONE);
+        const limit = set.mock.calls.findIndex(([, ms]) => ms === SETUP_LIMIT_MS);
+        expect(limit).toBeGreaterThanOrEqual(0);
+        expect(cleared.mock.calls.map(([timer]) => timer)).toContain(set.mock.results[limit]!.value); // none is left running
+      });
+
+      // A real process that never answers, started and stopped as the real docker is (docker.ts, launch).
+      it("leaves no process of ours running once the time is up", async () => {
+        const w = world();
+        const id = withCopy(w);
+        let pid = 0;
+        const docker: DockerRun = (_, opts) =>
+          launch(process.execPath, ["-e", "console.log(process.pid); setInterval(() => {}, 1 << 30)"], { ...opts, data: (text) => void (pid ||= Number(text)) });
+        expect(await untouched(w, { docker, limit: 2_000 })).toEqual([removal(id)]);
+        expect(pid).toBeGreaterThan(0);
+        await vi.waitFor(() => expect(alive(pid)).toBe(false));
+      });
     });
   });
 });

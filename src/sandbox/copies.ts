@@ -329,6 +329,38 @@ export function copyOfLoop(data: string, loops: string, id: string): { folder: s
 // a link as a link.
 const isOnly = (found: Dirent[], name: string, kind: "isFile" | "isDirectory") => found.length === 1 && found[0]!.name === name && found[0]![kind]();
 
+// Retires a loop's copy for the clean-up of old loops, the caller holding the loop's lock (release 13a, the plan of its part
+// 2b, D19): "removed" when it had nothing to review, "kept" when it has, "absent" when there is none. Everything else is
+// "failed", never a throw, with nothing said: a copy that is not this loop's or cannot be looked for or counted, a container
+// Docker does not say it removed, and a removal cut anywhere. Under the copy's own lock, then its work/'s merge lock, it is
+// asked again whose copy it is, and the loop's container is removed by the name its launch gave it (cli.tsx), so nothing
+// writes to the copy while it is counted. No lock is made for a copy that is not there. `remove`: a test's stand-in.
+export async function retireCopy(
+  data: string, loops: string, id: string, run: DockerRun, remove: (folder: string) => Promise<void> = removeCopy,
+): Promise<"kept" | "removed" | "absent" | "failed"> {
+  const notIts = (why: "none" | "notThisLoops") => (why === "none" ? "absent" : "failed");
+  try {
+    const first = copyOfLoop(data, loops, id);
+    if (typeof first === "string") return notIts(first);
+    const retire = async () => {
+      const its = copyOfLoop(data, loops, id);
+      if (typeof its === "string") return notIts(its);
+      const got = await run(["rm", "-f", `tachikoma-loop-${id}`]);
+      if (got === "missing" || got.code !== 0) return "failed";
+      let removed = false; // dropIfNothing gives a line for a removal that failed too
+      const left = await dropIfNothing({ session: id, ...its }, () => {}, async (folder) => {
+        await remove(folder);
+        removed = true;
+      });
+      if (removed) return "removed";
+      return typeof left === "object" ? "kept" : "failed";
+    };
+    return await withLock(copyLock(first.folder), () => inMergeLock(path.join(first.folder, "work"), retire, { data }));
+  } catch {
+    return "failed";
+  }
+}
+
 // Whether the copy's box is out of the way (release 7 plan, Task 21), asked of Docker by the session's label
 // (DockerExecutor.start): "busy" while a box runs and the session's process is alive, as that session may still be
 // writing to the copy; otherwise every box of the session is removed (a crash's, or one that stopped), and "stuck" when

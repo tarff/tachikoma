@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -12,10 +13,10 @@ import { visible } from "../../src/core/permissions.js";
 import { mergeUnderWay } from "../../src/core/writerText.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { toReview } from "../../src/sandbox/apply.js";
-import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
-import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, retireCopy, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
+import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keep, recoverWriters, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
-import { type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
+import { copyLock, type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, shortName, tempDir } from "../helpers.js";
 
@@ -1705,5 +1706,203 @@ describe("whether a copy is this loop's", () => {
     link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
     atItsListing(m, () => change(m));
     expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("ENOENT");
+  });
+
+  // The same plan, piece 30: the clean-up of old loops, which holds the loop's lock, removes the loop's copy by this. The
+  // Docker given is a stand-in; the container's name is the one a launch gives it (cli.tsx).
+  describe("and retired by the clean-up", () => {
+    const REMOVAL = ["rm", "-f", `tachikoma-loop-${ID}`];
+    // As made(), and with `changed` left out nothing in the copy is to be reviewed.
+    const unchanged = () => {
+      const m = made();
+      writeFileSync(m.at("work/a.txt"), "made-up a\n");
+      return m;
+    };
+    // Its answer; the Docker commands it gave are in `asked`, after each of which `answer` answers.
+    const retire = async (m: Made, o: { answer?: DockerRun; remove?: (folder: string) => Promise<void> } = {}) => {
+      const asked: string[][] = [];
+      const run: DockerRun = async (args) => {
+        asked.push(args);
+        return o.answer ? o.answer(args) : ok();
+      };
+      return { answer: await retireCopy(m.data, m.loops, ID, run, o.remove), asked };
+    };
+    // Everything in the test's folder, less the folder of the merge locks, which taking one makes: a lock left behind shows.
+    const all = (m: Made) => under(m.dir).filter(([at]) => at !== path.dirname(mergeLockFile(m.folder, m.data)));
+    const besides = (m: Made, was = all(m)) => was.filter(([at]) => at !== m.folder && !at!.startsWith(m.folder + path.sep));
+    const locks = (m: Made) => [copyLock(m.folder), mergeLockFile(m.at("work"), m.data)];
+
+    it("is removed with nothing to review, once Docker has removed the loop's container by its name, both its locks held", async () => {
+      const m = unchanged();
+      const before = all(m);
+      const seen: unknown[] = [];
+      const answer: DockerRun = async () => {
+        seen.push(locks(m).map((file) => existsSync(file)), all(m).filter(([at]) => !locks(m).includes(at!)));
+        return ok();
+      };
+      expect(await retire(m, { answer })).toEqual({ answer: "removed", asked: [REMOVAL] });
+      expect(seen).toEqual([[true, true], before]);
+      expect(existsSync(m.folder)).toBe(false);
+      expect(all(m)).toEqual(besides(m, before));
+    });
+
+    it("is kept as it was with a change to review, for tachi review to list", async () => {
+      const m = made();
+      const before = all(m);
+      expect(await retire(m)).toEqual({ answer: "kept", asked: [REMOVAL] });
+      expect(all(m)).toEqual(before);
+      const r = io(m.data);
+      expect(await reviewCommand([], r.io)).toBe(0);
+      expect(r.out).toEqual(["Copies waiting for review (tachi review <name> opens one):", `  ${ID}  ${m.root}  ${when(m.manifest.at)}  1 change`]);
+    });
+
+    it("is kept with only what the box left that is never applied, which the review lists", async () => {
+      const m = unchanged();
+      mkdirSync(m.at("work/sub/.git"), { recursive: true });
+      const before = all(m);
+      expect((await retire(m)).answer).toBe("kept");
+      expect(all(m)).toEqual(before);
+    });
+
+    it("is counted only once its container is gone, so what that wrote until then is kept", async () => {
+      const m = unchanged();
+      const answer: DockerRun = async () => (writeFileSync(m.at("work/a.txt"), "the last edit\n"), ok());
+      expect(await retire(m, { answer })).toEqual({ answer: "kept", asked: [REMOVAL] });
+      expect(readFileSync(m.at("work/a.txt"), "utf8")).toBe("the last edit\n");
+    });
+
+    it.each<[string, (m: Made) => void]>([
+      ["no folder of copies", (m) => cut(path.join(m.data, "copies"))],
+      ["no folder of the loop's name", (m) => cut(m.folder)],
+      ["a folder with an edit but no manifest", (m) => unlinkSync(m.at("manifest.json"))],
+    ])("is absent with %s: nothing is touched, no lock is made and Docker is not asked", async (_, change) => {
+      const m = made();
+      change(m);
+      const before = under(m.dir);
+      expect(await retire(m)).toEqual({ answer: "absent", asked: [] });
+      expect(under(m.dir)).toEqual(before);
+    });
+
+    const swapped = (m: Made, where: string, to = path.join(m.dir, "nowhere")) => {
+      renameSync(where, path.join(m.dir, "moved"));
+      link(to, where);
+    };
+    it.each<[string, (m: Made) => void]>([
+      ["it names another session", (m) => says(m, { session: OTHER })],
+      ["it names another project", (m) => says(m, { root: path.join(m.dir, "another project") })],
+      ["its manifest cannot be read", (m) => writeFileSync(m.at("manifest.json"), "not a manifest")],
+      ["the folder of copies is a link whose place is away", (m) => swapped(m, path.join(m.data, "copies"))],
+      ["its folder is a link whose place is away", (m) => swapped(m, m.folder)],
+      ["its folder is a link to another folder", (m) => swapped(m, m.folder, m.sibling)],
+      ["its manifest is a link that leads nowhere", (m) => swapped(m, m.at("manifest.json"))],
+      ["its work folder is a link whose place is away", (m) => swapped(m, m.at("work"))],
+      ["the folder of copies cannot be listed", (m) => {
+        cut(path.join(m.data, "copies"));
+        writeFileSync(path.join(m.data, "copies"), "a file");
+      }],
+      ["its folder may not be listed", (m) => {
+        calls.list = (folder) => {
+          if (folder === m.folder) throw Object.assign(new Error("EPERM: made-up refusal"), { code: "EPERM" });
+        };
+        onTestFinished(() => void (calls.list = () => {}));
+      }],
+    ])("fails when %s: nothing is touched, no lock is made and Docker is not asked", async (_, change) => {
+      const m = unchanged();
+      change(m);
+      const list = calls.list;
+      const everything = () => {
+        calls.list = () => {};
+        const got = under(m.dir);
+        calls.list = list;
+        return got;
+      };
+      const before = everything();
+      expect(await retire(m)).toEqual({ answer: "failed", asked: [] });
+      expect(everything()).toEqual(before);
+    });
+
+    // The copy changes while its merge lock is waited for, its own lock held by then.
+    it.each<[string, string, (m: Made) => void]>([
+      ["is gone", "absent", (m) => cut(m.folder)],
+      ["is another session's", "failed", (m) => says(m, { session: OTHER })],
+      ["is out of reach", "failed", (m) => {
+        const copies = path.join(m.data, "copies");
+        unlinkSync(copies); // the link alone
+        link(path.join(m.dir, "nowhere"), copies);
+      }],
+      ["has a change", "kept", (m) => writeFileSync(m.at("work/a.txt"), "edited since\n")],
+    ])("is looked at again under its locks: one that %s by then is %s", async (_, want, change) => {
+      const m = unchanged();
+      renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
+      link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
+      let go!: () => void;
+      const held = inMergeLock(m.at("work"), () => new Promise<void>((resolve) => (go = resolve)), { data: m.data });
+      await vi.waitFor(() => expect(go).toBeDefined());
+      const asked: string[][] = [];
+      const retired = retireCopy(m.data, m.loops, ID, async (args) => (asked.push(args), ok()));
+      await vi.waitFor(() => expect(existsSync(copyLock(m.folder))).toBe(true));
+      expect(asked).toEqual([]);
+      change(m);
+      go();
+      await held;
+      expect(await retired).toBe(want);
+      expect(asked).toEqual(want === "kept" ? [REMOVAL] : []);
+    });
+
+    it.each<[string, DockerRun]>([
+      ["with an error", async () => ({ code: 1, out: "", err: "Error response from daemon: made-up failure\n" })],
+      ["with an exit code and the name all the same", async () => ({ code: 1, out: `${REMOVAL[2]}\n`, err: "" })],
+      ["by not being there", async () => "missing"],
+      ["by not starting", async () => {
+        throw new Error("spawn EPERM");
+      }],
+    ])("fails, the copy whole, when Docker answers the container's removal %s", async (_, answer) => {
+      const m = unchanged();
+      const before = all(m);
+      expect(await retire(m, { answer })).toEqual({ answer: "failed", asked: [REMOVAL] });
+      expect(all(m)).toEqual(before);
+    });
+
+    it.each<[string, (m: Made) => void]>([
+      ["its work folder has gone", (m) => renameSync(m.at("work"), m.at("elsewhere"))],
+      ["a file changed and its copy from the launch is out of reach", (m) => (writeFileSync(m.at("work/a.txt"), "edited\n"), swapped(m, m.at("base")))],
+    ])("fails when it cannot be counted, as when %s", async (_, change) => {
+      const m = unchanged();
+      let left: unknown;
+      const answer: DockerRun = async () => {
+        change(m);
+        left = all(m).filter(([at]) => !locks(m).includes(at!));
+        return ok();
+      };
+      expect(await retire(m, { answer })).toEqual({ answer: "failed", asked: [REMOVAL] });
+      expect(all(m)).toEqual(left);
+    });
+
+    // The two sides of the unlink of manifest.json, which removeCopy does first.
+    it("fails when its removal is cut before the manifest goes: the copy is whole, and the next call removes it", async () => {
+      const m = unchanged();
+      const before = all(m);
+      const remove = async () => {
+        throw new Error("made-up failure");
+      };
+      expect((await retire(m, { remove })).answer).toBe("failed");
+      expect(all(m)).toEqual(before);
+      expect((await retire(m)).answer).toBe("removed");
+      expect(all(m)).toEqual(besides(m, before));
+    });
+
+    it("fails when its removal is cut after the manifest went: the next call finds none, and leaves the files there", async () => {
+      const m = unchanged();
+      const before = all(m);
+      const remove = async (folder: string) => {
+        await unlink(path.join(folder, "manifest.json"));
+        throw new Error("made-up failure");
+      };
+      expect((await retire(m, { remove })).answer).toBe("failed");
+      const left = before.filter(([at]) => at !== m.at("manifest.json"));
+      expect(all(m)).toEqual(left);
+      expect(await retire(m)).toEqual({ answer: "absent", asked: [] });
+      expect(all(m)).toEqual(left);
+    });
   });
 });

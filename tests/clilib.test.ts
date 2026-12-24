@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
@@ -119,6 +120,7 @@ import { nextWaitTool, reportStuckTool } from "../src/tools/loop.js";
 import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
 import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { startClaudeBox } from "../src/sandbox/claudeBox.js";
+import { copyOfLoop } from "../src/sandbox/copies.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { atExit, DockerExecutor } from "../src/sandbox/executor.js";
 import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
@@ -5288,6 +5290,151 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
     });
   });
 
+  // Release 13a, piece 16 of the plan of its part 2b (answers.md item 107 d): the session goes on in the project's folder, not
+  // in the copy its loop left, so it says how the loop is carried on in that copy.
+  describe("a loop's conversation opened outside its copy", { timeout: 30_000 }, () => {
+    const RESUMED = "Resumed: one.";
+    const line = (id: string) =>
+      "This conversation belongs to an unfinished loop with a kept copy, which this session does not use. " +
+      `To carry the loop on in its copy: tachi loop resume ${id}`;
+    const loopStart = (id: string, sandbox: Sandbox = "copy", repeat: StartRow["repeat"] = { until: "npm test" }): StartRow => ({
+      row: "start", id, name: "nightly", prompt: "one", repeat, limits: { rounds: 5, time: null, requests: null, cost: null },
+      options: {
+        lead: "fake:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "auto", sandbox, network: "off",
+        allowedSites: [], sandboxLimits: null, dangerousCommands: null, maxTasks: 4, memory: "off", search: false, timeCounts: "working",
+      },
+    });
+
+    // One project and one copy of it, made once, as each folder made private starts PowerShell on Windows.
+    let root: string, data: string, own: string, copies: string, made: string;
+    beforeAll(async () => {
+      const base = realpathSync.native(fileTempDir("tachi-clilib-keptcopy-"));
+      [root, data, made] = [path.join(base, "project"), path.join(base, "data"), path.join(base, "made")];
+      [own, copies] = [sessionsDir(root, data), path.join(data, "copies")];
+      mkdirSync(root);
+      writeFileSync(path.join(root, "a.txt"), "made-up a\n");
+      renameSync(path.dirname((await snapshot(root, "made", data)).work), made);
+      mkdirSync(own, { recursive: true });
+    }, 30_000);
+
+    const talked = (id: string) => saved(own, id, [{ ...start(id), project: root }, message(prompt("one")), message(said("Done."))]);
+    // The copy a launch of that session kept.
+    const keep = (id: string) => {
+      const folder = path.join(copies, id);
+      cpSync(made, folder, { recursive: true });
+      const manifest = JSON.parse(read(path.join(folder, "manifest.pending.json")));
+      writeFileSync(path.join(folder, "manifest.json"), JSON.stringify({ ...manifest, session: id }));
+      return folder;
+    };
+    // An unfinished until-done loop: its record, its conversation and its kept copy.
+    const world = () => {
+      const id = randomUUID();
+      const record = recordFile(recordFolder(loopsDir(root, data), id));
+      // The loop's record, made anew: it ran, unless `ran` says not.
+      const recorded = (first: StartRow, ran = true) => {
+        if (existsSync(record)) unlinkSync(record);
+        createRecord(loopsDir(root, data), id, first);
+        if (ran) addRow(path.dirname(record), { row: "running", time: 0 });
+      };
+      recorded(loopStart(id));
+      talked(id);
+      return { id, record, recorded, folder: keep(id) };
+    };
+    type World = ReturnType<typeof world>;
+    // What a resume of the session says, opened as the launch opens it, and let go.
+    const says = (id: string, o: { fork?: boolean; loop?: string } = {}) => {
+      const s = openSaved(own, id, { fork: false, ...o });
+      if ("problem" in s) throw new Error(s.problem);
+      try {
+        return resumed(s, { tools, lead: "fake:a", prompt: SAVED, interactive: true }).lines.map((l) => l.text);
+      } finally {
+        s.release();
+      }
+    };
+
+    it("says so, by the launch and by a window's /resume, with the loop's id, its record and its copy left as they were", () => {
+      const { id, record, folder } = world();
+      const all = () => [read(record), readdirSync(folder, { recursive: true }).sort(), read(path.join(folder, "manifest.json"))];
+      const before = all();
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+      const window = new WindowSessions(own, { project: root, version: "0.8.0", tools: () => tools }, SAVED);
+      const o = window.resume(id, (lead) => lead);
+      if ("problem" in o) throw new Error(o.problem);
+      o.release();
+      expect(o.lines).toEqual([{ text: RESUMED, oneLine: true }, { text: line(id) }]); // the new one never cut to one row
+      expect(all()).toEqual(before);
+    });
+
+    it.each<[string, (w: World) => void]>([
+      ["its copy is gone", (w) => renameSync(w.folder, path.join(data, w.id))],
+      ["the copy there names another loop", (w) => {
+        const file = path.join(w.folder, "manifest.json");
+        writeFileSync(file, JSON.stringify({ ...JSON.parse(read(file)), session: randomUUID() }));
+      }],
+      ["the copy's manifest cannot be read", (w) => writeFileSync(path.join(w.folder, "manifest.json"), "{")],
+      ["the loop is finished", (w) => {
+        const rows = [
+          { row: "round", n: 1, id: null, time: 0 }, { row: "check begun", time: 0 }, { row: "check ended", result: { code: 0 }, time: 0 },
+        ] as const;
+        for (const row of rows) addRow(path.dirname(w.record), row);
+      }],
+      ["the loop never ran", (w) => w.recorded(loopStart(w.id), false)],
+      ["the loop had its sandbox off", (w) => w.recorded(loopStart(w.id, "off"))],
+      ["the loop ran in a live link", (w) => w.recorded(loopStart(w.id, "live"))],
+      ["it is a timer loop", (w) => w.recorded(loopStart(w.id, "copy", { every: { shortest: 60_000, longest: null }, typed: [] }))],
+      ["the loop's record is damaged", (w) => writeFileSync(w.record, `${read(w.record)}not a row\n`)],
+      ["the loop's record names another loop", (w) => w.recorded(loopStart(randomUUID()))],
+    ])("does not say so when %s", (_, change) => {
+      const w = world();
+      expect(says(w.id)).toEqual([RESUMED, line(w.id)]);
+      change(w);
+      expect(says(w.id)).toEqual([RESUMED]);
+    });
+
+    it("does not say so of a fork, of a copy opened as the session is held, or to the loop's own resume", () => {
+      const { id } = world();
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+      expect(says(id, { fork: true })).toEqual([RESUMED]);
+      expect(says(id, { fork: false, loop: id })).toEqual([RESUMED]);
+      const lock = openSession(own, id);
+      onTestFinished(() => lock?.release());
+      expect(says(id)).toEqual(["Opened a copy: that session is open in another window.", RESUMED]);
+    });
+
+    // As when the folder was moved to another disk by a link, and that disk is not connected for now (answers.md item 224).
+    it("opens without the line while the folder of copies cannot be listed, and says so once it can", () => {
+      const { id } = world();
+      const [there, away] = [path.join(data, "there"), path.join(data, "away")];
+      renameSync(copies, away);
+      onTestFinished(() => {
+        unlinkSync(copies); // the link alone
+        renameSync(existsSync(there) ? there : away, copies);
+      });
+      symlinkSync(there, copies, "junction");
+      expect(() => copyOfLoop(data, loopsDir(root, data), id)).toThrow("ENOENT");
+      expect(says(id)).toEqual([RESUMED]);
+      renameSync(away, there);
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+    });
+
+    it("is said in a launch with a new copy too, and not of an ordinary session with a copy; the new copy has the launch's id", async () => {
+      const { id } = world();
+      const [plain, launch] = [randomUUID(), randomUUID()];
+      talked(plain);
+      keep(plain);
+      vi.stubEnv("TACHI_DATA_DIR", data);
+      onTestFinished(() => void vi.unstubAllEnvs());
+      const got = await sandboxReady(root, {
+        out: () => {}, err: () => {}, note: () => {}, signal: new AbortController().signal,
+        run: async ([verb]) => ({ code: 0, out: verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "", err: "" }),
+        gitSettings: async () => ({ files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} }),
+      }, { session: launch });
+      expect(got).toMatchObject({ copy: { folder: path.join(copies, launch), manifest: { session: launch } } });
+      expect(says(plain)).toEqual([RESUMED]);
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+    });
+  });
+
   // Release 8a plan, Task 6: the window's picture numbers are one counter, the session's and the screen's, so a picture
   // made after a resume never takes a saved one's number.
   it("makes the lead's session with the Pictures the screen is given, which a loaded conversation raises", async () => {
@@ -5660,6 +5807,301 @@ describe("a named box: the launch's start", () => {
     const named = await start({ name: "tachikoma-loop-l1" });
     expect(named[named.indexOf("--name") + 1]).toBe("tachikoma-loop-l1");
     expect((await start({})).includes("--name")).toBe(false);
+  });
+});
+
+// Release 13a, the plan of its part 2b, pieces 8 and 9: a launch over the copy a loop left, in place of a new one.
+describe("a kept copy", () => {
+  const ID = "4be0c1d2-6f3a-4b5c-8d7e-9fa0b1c2d3e4";
+  const DISCARDED = `Loop ${ID} cannot be carried on: its copy was discarded.`;
+  const GIT = { files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} };
+  const ok = (out = "") => ({ code: 0, out, err: "" });
+  const docker: DockerRun = async ([verb]) => ok(verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "");
+  type Said = { run?: DockerRun; gitSettings?: (stop: AbortController) => Promise<typeof GIT | undefined> };
+
+  // A project on a branch, and its loop's copy as a launch leaves it once its session has started, with an edit in it.
+  const world = async () => {
+    const top = realpathSync.native(tempDir("tachi-kept-copy-"));
+    const root = path.join(top, "project");
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    mkdirSync(path.join(root, ".git"), { recursive: true });
+    writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/made-up\n");
+    writeFileSync(path.join(root, "a.txt"), "made-up a\n");
+    const { manifest, work } = await snapshot(root, ID, data);
+    const folder = path.dirname(work);
+    renameSync(path.join(folder, "manifest.pending.json"), path.join(folder, "manifest.json"));
+    writeFileSync(path.join(work, "a.txt"), "edited\n");
+    // Everything there, each file with its bytes.
+    const all = () =>
+      readdirSync(top, { recursive: true, withFileTypes: true })
+        .map((e) => [path.join(e.parentPath, e.name), e.isFile() ? readFileSync(path.join(e.parentPath, e.name), "base64") : "no file"])
+        .sort();
+    const launch = async (copy: { session: string } | { loop: string; loops: string }, { run = docker, gitSettings = async () => GIT }: Said = {}) => {
+      const lines: string[] = [];
+      const notes: string[] = [];
+      const calls: string[][] = [];
+      const stop = new AbortController();
+      const got = await sandboxReady(root, {
+        out: (l) => lines.push(l),
+        err: (l) => lines.push(l),
+        note: (l) => notes.push(l),
+        signal: stop.signal,
+        run: (args, opts) => (calls.push(args), run(args, opts)),
+        gitSettings: () => gitSettings(stop),
+      }, copy);
+      return { got, lines, notes, calls };
+    };
+    // The launch over the kept copy, with everything on disk as before.
+    const kept = async (said?: Said) => {
+      const before = all();
+      const r = await launch({ loop: ID, loops: loopsDir(root, data) }, said);
+      expect(all()).toEqual(before);
+      return r;
+    };
+    return { root, data, folder, manifest: JSON.parse(JSON.stringify(manifest)), all, launch, kept };
+  };
+
+  it.each<[string, Said]>([
+    ["", {}],
+    [", also when git's settings cannot be read", { gitSettings: () => Promise.reject(new Error("git was ended by SIGKILL")) }],
+  ])("is used as it is, with nothing copied or said of copying, and the rest as with a new copy%s", async (_, said) => {
+    const w = await world();
+    const fresh = await w.launch({ session: "s1" }, said);
+    expect(fresh.notes).toEqual([`Copying ${w.root} for the sandbox...`]);
+    expect(fresh.got).toMatchObject({ copy: { ms: expect.any(Number), branch: "made-up" } });
+    expect(await w.kept(said)).toEqual({ ...fresh, notes: [], got: { ...fresh.got, copy: { kept: true, folder: w.folder, manifest: w.manifest } } });
+  });
+
+  // Also over a copy that is not there any more: Docker and the image come first.
+  it.each<[string, number, Said]>([
+    ["Docker is not running", 1, { run: async () => ({ code: 1, out: "", err: "Cannot connect to the Docker daemon (made up)\n" }) }],
+    ["Docker is not installed", 1, { run: async () => "missing" }],
+    ["the image is not built", 1, { run: async (args, opts) => (args[0] === "image" ? { code: 1, out: "", err: "No such image\n" } : docker(args, opts)) }],
+    ["Ctrl-C comes as git's settings are read", 130, { gitSettings: async (stop) => (stop.abort(), undefined) }],
+  ])("ends as a launch with a new copy does when %s", async (_, exit, said) => {
+    const w = await world();
+    const before = w.all();
+    const fresh = await w.launch({ session: "s1" }, said);
+    expect(fresh.got).toEqual({ exit });
+    expect(fresh.lines.length).toBe(exit === 1 ? 1 : 0);
+    expect(w.all()).toEqual(before); // stopped before anything was copied
+    expect(await w.kept(said)).toEqual(fresh);
+    renameSync(w.folder, `${w.folder}-away`);
+    expect(await w.kept(said)).toEqual(fresh);
+  });
+
+  it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void]>([
+    ["is gone", (w) => renameSync(w.folder, `${w.folder}-away`)],
+    ["names another session", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" }))],
+    ["names another project", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, root: w.data }))],
+  ])("is refused as discarded when it %s", async (_, change) => {
+    const w = await world();
+    change(w);
+    const r = await w.kept();
+    expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [DISCARDED], []]);
+  });
+
+  // What can stand in the place of the folder of copies when it cannot be looked into.
+  const AWAY: [string, (copies: string) => void][] = [
+    ["a file", (copies) => writeFileSync(copies, "a file in the folder's place\n")],
+    ["a link whose place is away", (copies) => symlinkSync(`${copies}-nowhere`, copies, "junction")],
+  ];
+  it.each(AWAY)("is not called discarded when %s is where the copies were: the launch ends with the system's own words", async (_, put) => {
+    const w = await world();
+    const copies = path.dirname(w.folder);
+    renameSync(copies, `${copies}-away`);
+    put(copies);
+    let words = "";
+    try {
+      readdirSync(copies, { withFileTypes: true });
+    } catch (err) {
+      words = (err as Error).message;
+    }
+    expect(words).toMatch(/^E[A-Z]+: .*scandir/);
+    const r = await w.kept();
+    expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [words], []]);
+  });
+
+  // Piece 9: the box's start over that copy. `answer` speaks for Docker first; what it leaves is answered as by a Docker
+  // where all goes well, a sites launch's network and proxy included.
+  const NAME = `tachikoma-loop-${ID}`;
+  const SITES = [{ name: "github.com", port: 443 }];
+  type Answer = (args: string[]) => ReturnType<DockerRun> | undefined;
+  const failed = (err: string, code = 1) => Promise.resolve({ code, out: "", err });
+  const byName = (args: string[]) => args[0] === "rm" && args.includes(NAME);
+  const starting = async (w: Awaited<ReturnType<typeof world>>, network: "off" | "sites" = "off", answer: Answer = () => undefined, fresh = false) => {
+    const { got: ready } = await w.kept();
+    if ("exit" in ready) throw new Error("the launch stopped");
+    if (fresh) ready.copy = { folder: w.folder, manifest: w.manifest, ms: 0 };
+    const mergeLock = mergeLockFile(path.join(w.folder, "work"), w.data);
+    // Everything on disk, but for the folder the merge locks are kept in; a lock left behind would show.
+    const disk = () => w.all().filter(([file]) => file !== path.dirname(mergeLock));
+    const before = disk();
+    const calls: { args: string[]; locks: string }[] = [];
+    const run: DockerRun = async (args, opts) => {
+      const locks = [...(existsSync(`${w.folder}.lock`) ? ["copy"] : []), ...(existsSync(mergeLock) ? ["merge"] : [])].join(" and ");
+      calls.push({ args, locks });
+      const said = answer(args);
+      if (said) return said;
+      const [verb, sub] = args;
+      if (verb === "info") return ok(JSON.stringify({ NCPU: 24, MemTotal: 33518923776, SecurityOptions: [], MemoryLimit: true, CpuCfsQuota: true, PidsLimit: true }));
+      if (verb === "run") return ok("b0x\n");
+      if (verb === "inspect") return ok(args[2]!.startsWith("{{(index") ? "172.23.0.2\n" : "true\n"); // the proxy's address, or that the box runs
+      if (verb === "exec" && args.at(-1)!.startsWith("node -e")) return ok("v24.22.2 function");
+      if (verb === "logs" && sub === "--follow") opts?.line?.('{"port":40103}'); // which stops the follow at once
+      return ok();
+    };
+    const lines: string[] = [];
+    const notes: string[] = [];
+    const start = (named: { name?: string } = { name: NAME }) =>
+      sandboxStart(
+        w.root,
+        ready,
+        { network, sites: SITES, limits: undefined, session: ID, waits: { setup: 1000, check: 1000 }, data: w.data, ...named },
+        { err: (l) => lines.push(l), note: (l) => notes.push(l), run },
+      );
+    // Refused in the start's own way: one line, exit code 1, no box started, a sites launch's network taken down, and
+    // everything on disk as it was before (`now`, for a test that changes it on the way).
+    const refused = async (line: string | RegExp, now = () => before) => {
+      expect(await start()).toEqual({ exit: 1 });
+      expect(lines).toEqual([typeof line === "string" ? line : expect.stringMatching(line)]);
+      expect(calls.filter((c) => c.args[0] === "run" && !c.args.includes("/proxy/proxy.cjs"))).toEqual([]);
+      const net = calls.find((c) => c.args[1] === "create")?.args.at(-1);
+      expect(net === undefined).toBe(network === "off");
+      const removed = calls.map((c) => c.args.join(" ")).filter((c) => /^(rm|network rm)/.test(c) && !c.includes(NAME));
+      expect(removed).toEqual(net === undefined ? [] : [expect.stringMatching(/^rm -f tachikoma-proxy-/), `network rm ${net}`]);
+      expect(disk()).toEqual(now());
+    };
+    return { ready, start, refused, calls, lines, notes, disk, before, mergeLock };
+  };
+
+  it("gets its box as a new copy does, with no git step, once the loop's container is removed by name under both locks", async () => {
+    const w = await world();
+    w.manifest.leftOut.push({ path: "made-up.lnk", why: "made up" });
+    writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify(w.manifest));
+    const fresh = await starting(w, "off", undefined, true);
+    const s = await starting(w);
+    for (const it of [fresh, s]) {
+      const got = await it.start();
+      if ("exit" in got) throw new Error(it.lines.join("\n"));
+      onTestFinished(async () => void (await got.box.stop()));
+      expect(got.copy).toBe(it.ready.copy);
+      expect(got.lines[0]).toBe(
+        it === fresh
+          ? `Sandbox: copy of ${w.root} (1 file, 0.0 s), network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`
+          : `Sandbox: the loop's kept copy of ${w.root}, network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`,
+      );
+      expect(got.lines.slice(1)).toEqual(["Left out, never applied: made-up.lnk (made up)"]);
+      expect([it.lines, it.notes]).toEqual([[], []]);
+      expect(it.disk()).toEqual(it.before);
+    }
+    const locked = s.calls.filter((c) => c.locks !== "");
+    expect(locked.map((c) => c.locks)).toEqual(locked.map(() => "copy and merge"));
+    expect(locked[0]!.args).toEqual(["rm", "-f", NAME]);
+    expect(locked[1]!.args.slice(0, 7)).toEqual(["run", "-d", "--pull", "never", "--init", "--name", NAME]);
+    // Each command in the box has an id of its own.
+    const others = (calls: { args: string[] }[]) =>
+      calls.map((c) => c.args).filter((args) => !byName(args) && !args.includes("git")).map((args) => args.join(" ").replace(/tachikoma-[\da-f]{8}-[-\da-f]{27}/g, "<id>"));
+    expect(others(s.calls)).toEqual(others(fresh.calls));
+    expect([fresh, s].map((it) => it.calls.filter((c) => c.args.includes("git")).length)).toEqual([3, 0]);
+  });
+
+  const CONTAINER = (docker: string) =>
+    `Loop ${ID} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
+  describe.each(["off", "sites"] as const)("with the network %s", (network) => {
+    it.each<[string, () => ReturnType<DockerRun>, string]>([
+      ["is answered with an error", () => failed("Error response from daemon: made up\n"), "Error response from daemon: made up"],
+      ["is answered with an exit code alone", () => failed("", 3), "exit code 3"],
+      ["finds no docker any more", async () => "missing", "no docker program is on PATH any more"],
+      ["cannot be run", () => Promise.reject(new Error("spawn made up")), "spawn made up"],
+    ])("starts nothing when the removal by name %s", async (_, answer, words) => {
+      const s = await starting(await world(), network, (args) => (byName(args) ? answer() : undefined));
+      await s.refused(CONTAINER(words));
+      expect(s.calls.filter((c) => byName(c.args))).toHaveLength(1);
+    });
+
+    it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void, RegExp | undefined]>([
+      ["another loop's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" })), undefined],
+      ["another project's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, root: w.data })), undefined],
+      ["gone", (w) => renameSync(w.folder, `${w.folder}-away`), undefined],
+      ...AWAY.map(([what, put]): [string, (w: Awaited<ReturnType<typeof world>>) => void, RegExp] => [
+        `not to be looked for, with ${what} where the copies were`,
+        (w) => (renameSync(path.dirname(w.folder), `${path.dirname(w.folder)}-away`), put(path.dirname(w.folder))),
+        /^E[A-Z]+: /,
+      ]),
+    ])("removes and starts nothing over a copy that has become %s since it was first looked at", async (_, change, words) => {
+      const w = await world();
+      let changed: ReturnType<typeof w.all> = [];
+      // As Docker's room is asked for, before the locks.
+      const s = await starting(w, network, (args) => void (args[0] === "info" && (change(w), (changed = s.disk()))));
+      await s.refused(words ?? DISCARDED, () => changed);
+      expect(s.calls.filter((c) => byName(c.args))).toEqual([]);
+    });
+
+    it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void, string | RegExp]>([
+      ["another loop's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" })), DISCARDED],
+      ["out of reach, its folder of copies a link whose place is away", (w) => {
+        const copies = path.dirname(w.folder);
+        renameSync(copies, `${copies}-away`);
+        AWAY[1]![1](copies);
+      }, /^ENOENT: .*scandir/],
+    ])("is looked at again only once both locks are held, and refused when it has become %s", async (_, change, words) => {
+      const w = await world();
+      const s = await starting(w, network);
+      mkdirSync(path.dirname(s.mergeLock));
+      writeFileSync(s.mergeLock, String(process.ppid)); // running, and not this process
+      // The copy's own lock goes with its folder when that is moved.
+      const bare = (all: ReturnType<typeof s.disk>) => all.filter(([file]) => !file!.endsWith(`${ID}.lock`));
+      let changed: ReturnType<typeof s.disk> = [];
+      const refused = s.refused(words, () => (expect(bare(s.disk())).toEqual(changed), s.disk()));
+      await vi.waitFor(() => expect(s.notes).toEqual([mergeUnderWay(path.join(w.folder, "work"))]));
+      expect(existsSync(`${w.folder}.lock`)).toBe(true);
+      change(w);
+      unlinkSync(s.mergeLock);
+      changed = bare(s.disk());
+      await refused;
+      expect(s.calls.filter((c) => byName(c.args))).toEqual([]);
+    });
+  });
+
+  it("gets no box without the container's name, which Docker keeps a second box off the copy by", async () => {
+    const s = await starting(await world());
+    expect(await s.start({})).toEqual({ exit: 1 });
+    expect(s.lines).toEqual(["A box over a loop's kept copy needs a name."]);
+    expect(s.calls.filter((c) => c.args[0] === "rm" || c.args[0] === "run")).toEqual([]);
+  });
+
+  it("ends as any launch when the box has no node, the box removed and the copy as it was", async () => {
+    const s = await starting(await world(), "off", (args) => (args.at(-1)!.startsWith("node -e") ? failed("bash: line 1: node: command not found\n", 127) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual(["The sandbox's image has no node, which Tachikoma's file tools need in the box."]);
+    expect(s.calls.map((c) => c.args).filter((args) => args[0] === "rm")).toEqual([["rm", "-f", NAME], ["rm", "-f", "b0x"]]);
+    expect(s.disk()).toEqual(s.before);
+  });
+
+  it("ends as any launch when the sites check fails, with all that was made taken down and the copy as it was", async () => {
+    const s = await starting(await world(), "sites", (args) => (args[1] === "inspect" ? Promise.resolve(ok("[null]")) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual([expect.stringMatching(/^The sandbox's allowed sites cannot be held on this machine: the check could not run/)]);
+    const net = s.calls.find((c) => c.args[1] === "create")!.args.at(-1)!;
+    const removed = s.calls.map((c) => c.args.join(" ")).filter((c) => /^(rm|network rm)/.test(c));
+    expect(removed).toEqual([`rm -f ${NAME}`, "rm -f b0x", expect.stringMatching(/^rm -f tachikoma-proxy-/), `network rm ${net}`]);
+    expect(s.disk()).toEqual(s.before);
+  });
+
+  it("is refused with Docker's words while an earlier start still has the name, and a second call works", async () => {
+    let taken = true;
+    const conflict = `docker: Error response from daemon: Conflict. The container name "/${NAME}" is already in use (made up).`;
+    const s = await starting(await world(), "off", (args) => (args[0] === "run" && taken ? ((taken = false), failed(`${conflict}\n`, 125)) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual([`The sandbox could not start: ${conflict}`]);
+    expect(s.disk()).toEqual(s.before);
+    const got = await s.start();
+    if ("exit" in got) throw new Error(s.lines.join("\n"));
+    onTestFinished(async () => void (await got.box.stop()));
+    expect(s.calls.map((c) => c.args).filter((args) => args[0] === "rm" || args[0] === "run").map((args) => args[0])).toEqual(["rm", "run", "rm", "run"]);
+    expect(s.disk()).toEqual(s.before);
   });
 });
 

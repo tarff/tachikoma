@@ -10,17 +10,20 @@ import type { Budget, BudgetSnapshot, BudgetUsed, LimitKind, Reason } from "./co
 import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts, timeText } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
+import { dataDir } from "./core/datadir.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
+import { readById } from "./core/loopCommand.js";
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
-import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
 import type {
   HandedRow, LoopHow, LoopLimits, LoopOptions, ReadAfresh, RoundHow, Row as LoopRow, SafetyOptions, StartRow,
 } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
-  costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT, parseEvery,
-  parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
+  containerStays, copyDiscarded, costAlone, endEvent, keptCopyNotUsed, keptCopyOf, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore,
+  notFinished, ONLY_WITH_PRINT, parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
+  UNTIL_AND_EVERY,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -51,7 +54,7 @@ import { NO_RULES, type UserRules } from "./safety/rules.js";
 import { type Shell, shellOf } from "./safety/split.js";
 import { BoxWorkspace } from "./sandbox/boxWorkspace.js";
 import type { ClaudeBoxInfo } from "./sandbox/claudeBox.js";
-import { boxCheck, dropIfNothing } from "./sandbox/copies.js";
+import { boxCheck, copyOfLoop, dropIfNothing } from "./sandbox/copies.js";
 import { docker, type DockerRun } from "./sandbox/docker.js";
 import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
@@ -998,14 +1001,22 @@ export type Ready = {
   gitLine?: string;
 };
 // The copy's folder (`copies/<session>/` in the data folder), its manifest, how long the copy took, and the host's branch
-// for the box's repository, if it has one the box can take (boxBranch).
-export interface Copied { folder: string; manifest: Manifest; ms: number; branch?: string }
+// for the box's repository, if it has one the box can take (boxBranch). A loop's kept copy, `kept`, took no time now, and
+// has its repository already (release 13a, the plan of its part 2b, D4).
+export type Copied = { folder: string; manifest: Manifest } & ({ ms: number; branch?: string } | { kept: true });
 
 // With `copy`, copy mode's launch (Task 21): Task 16's order, with the snapshot (Task 17) in the mounts' place. It is not
 // refused on a folder that ignores letter case, which is live link's alone (choice 104), and it goes on when git's
 // settings cannot be read, which only add to the gate's protected paths. A copy the launch stops after is removed at
 // exit (dropOnExit), as nothing has run in it.
-export async function sandboxReady(root: string, io: SandboxIo, copy?: { session: string }): Promise<Ready | { exit: number }> {
+// With `loop`, a loop's id, in place of a session, the copy that loop left is used as it is, once the steps before the
+// snapshot are done; `loops` is the folder its record is in (loopLock.ts, loopsDir). A copy that is gone or not the loop's
+// refuses the launch as discarded; one that cannot be looked for refuses it with the system's own words.
+export async function sandboxReady(
+  root: string,
+  io: SandboxIo,
+  copy?: { session: string } | { loop: string; loops: string },
+): Promise<Ready | { exit: number }> {
   const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
   const held = heldLine(root);
   if (held) return refuse(held);
@@ -1030,6 +1041,18 @@ export async function sandboxReady(root: string, io: SandboxIo, copy?: { session
   if (copy) {
     const gitLine = failed === undefined ? undefined : gitUnread(failed);
     if (gitLine) io.err(gitLine);
+    // safe.directory, as live link's mounts give it (mounts.ts): the copy's folder is not the box's user's either.
+    const env = sessionSettings({ "safe.directory": BOX_ROOT });
+    const readyWith = (copied: Copied): Ready => ({ tag: image.tag, git, mounts: [], env, gitOutside: false, copy: copied, ...(gitLine ? { gitLine } : {}) });
+    if ("loop" in copy) {
+      let its: ReturnType<typeof copyOfLoop>;
+      try {
+        its = copyOfLoop(dataDir(), copy.loops, copy.loop);
+      } catch (err) {
+        return refuse(errorText(err));
+      }
+      return typeof its === "string" ? refuse(copyDiscarded(copy.loop)) : readyWith({ ...its, kept: true });
+    }
     (io.note ?? io.err)(visible(`Copying ${root} for the sandbox...`)); // the user's choice and words
     const from = performance.now();
     let got: Awaited<ReturnType<typeof snapshot>>;
@@ -1044,9 +1067,7 @@ export async function sandboxReady(root: string, io: SandboxIo, copy?: { session
     const copied = { folder: path.dirname(got.work), manifest: got.manifest, ms: performance.now() - from, ...(branch ? { branch } : {}) };
     // A Ctrl-C after the copy's last entry.
     if (io.signal.aborted) return { exit: 128 + constants.signals.SIGINT };
-    // safe.directory, as live link's mounts give it (mounts.ts): the copy's folder is not the box's user's either.
-    const env = sessionSettings({ "safe.directory": BOX_ROOT });
-    return { tag: image.tag, git, mounts: [], env, gitOutside: false, copy: copied, ...(gitLine ? { gitLine } : {}) };
+    return readyWith(copied);
   }
   // Without them the mounts cannot be worked out, so live link is refused, as for Task 5's problems.
   if (failed) return refuse(`Live link is refused: git's settings could not be read (${errorText(failed)}). Launch with --sandbox copy instead.`);
@@ -1173,7 +1194,7 @@ export async function sandboxStart(
     waits?: { setup: number; check: number };
     // Whether memory is on at the launch, which names memory_search in the subagents' line (8d plan, steps 23, 27).
     memory?: boolean;
-    // The box's own name, for a loop's copy (executor.ts, BoxOptions).
+    // The box's own name, for a loop's copy (executor.ts, BoxOptions). Over a kept one no box starts without it.
     name?: string;
     // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
     data?: string;
@@ -1183,6 +1204,12 @@ export async function sandboxStart(
   const run = io.run ?? docker;
   const { copy } = ready;
   const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
+  // Docker's words when a command does not succeed, undefined when it does.
+  const failing = async (args: string[]) => {
+    const got = await run(args).catch((err: Error) => err);
+    if (got !== "missing" && !(got instanceof Error) && got.code === 0) return undefined;
+    return got === "missing" ? NO_DOCKER : got instanceof Error ? errorText(got) : got.err.trim() || `exit code ${got.code}`;
+  };
   const waits = opts.waits ?? { setup: SETUP_LIMIT_MS, check: CHECK_LIMIT_MS };
   await sweepBoxes(run, waits.setup);
   let box: DockerExecutor;
@@ -1227,7 +1254,21 @@ export async function sandboxStart(
     // note, while another process holds it.
     const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(io.note && { say: io.note }) };
     const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels, ...(opts.name !== undefined && { name: opts.name }) };
-    box = await inMergeLock(folder, () => DockerExecutor.start(spec, run), lock);
+    const start = () => DockerExecutor.start(spec, run);
+    // Over a loop's kept copy, under the copy's own lock too, taken first (release 13a plan, R4): asked again whether it is
+    // still the loop's, then any container an earlier run left over it is removed by the name both have. Only Docker's
+    // success, which it also gives when there is none, lets the box start.
+    const again = async (id: string) => {
+      const data = opts.data ?? dataDir();
+      if (typeof copyOfLoop(data, loopsDir(root, data), id) === "string") throw new Error(copyDiscarded(id));
+      if (opts.name === undefined) throw new Error("A box over a loop's kept copy needs a name.");
+      const words = await failing(["rm", "-f", opts.name]);
+      if (words !== undefined) throw new Error(containerStays(id, words));
+      return start();
+    };
+    box = copy && "kept" in copy
+      ? await withLock(copyLock(copy.folder), () => inMergeLock(folder, () => again(copy.manifest.session), lock))
+      : await inMergeLock(folder, start, lock);
   } catch (err) {
     return net ? dropSites(errorText(err), net) : refuse(errorText(err));
   }
@@ -1263,11 +1304,11 @@ export async function sandboxStart(
     );
     if (ending) return dropSites(holdLine(ending), net, box.id);
   }
-  if (copy) {
+  // A kept copy has its repository already.
+  if (copy && !("kept" in copy)) {
     for (const args of commitArgs(copy.branch)) {
-      const made = await run(["exec", "-w", BOX_ROOT, box.id, "git", ...args]).catch((err: Error) => err);
-      if (made !== "missing" && !(made instanceof Error) && made.code === 0) continue;
-      const words = made === "missing" ? NO_DOCKER : made instanceof Error ? errorText(made) : made.err.trim() || `exit code ${made.code}`;
+      const words = await failing(["exec", "-w", BOX_ROOT, box.id, "git", ...args]);
+      if (words === undefined) continue;
       const line = `The sandbox could not make the copy a git repository in the box (${words}).`;
       if (net) return dropSites(line, net, box.id);
       await box.stop();
@@ -1279,10 +1320,12 @@ export async function sandboxStart(
   const shownNetwork = net ? `sites (${count})` : opts.network; // W12
   const tail =
     `network ${shownNetwork}, limits ${memoryText(limits.memory)}, ${limits.cpus} CPUs, ${limits.pids} processes.`;
-  const line = copy
-    ? `Sandbox: copy of ${root} (${files(Object.values(copy.manifest.entries).filter((e) => e.type === "file").length)}, ` +
-      `${(copy.ms / 1000).toFixed(1)} s), ${tail} Your folder is not touched until you review the changes.`
-    : `Sandbox: live link on ${root}, ${tail}`;
+  const what = !copy
+    ? `Sandbox: live link on ${root}`
+    : "kept" in copy
+      ? keptCopyOf(root)
+      : `Sandbox: copy of ${root} (${files(Object.values(copy.manifest.entries).filter((e) => e.type === "file").length)}, ${(copy.ms / 1000).toFixed(1)} s)`;
+  const line = `${what}, ${tail}${copy ? " Your folder is not touched until you review the changes." : ""}`;
   return {
     box,
     root: BOX_ROOT,
@@ -1576,17 +1619,34 @@ const LOCK_HELD = "its lock could not be taken";
 
 // A saved session opened and read, before anything of the launch starts, so one that cannot be read starts nothing
 // (release 8a design, "When something goes wrong"; plan, Task 6). `copied`: a copy was opened as another window holds it.
+// `keptCopy`: the line about its loop's kept copy, when there is one to say (keptCopyLine).
 export interface Saved {
   id: string;
   transcript: Transcript;
   read: Read;
   copied: boolean;
+  keptCopy: string | undefined;
   release: () => void;
 }
 
 // The lock of the loop a session belongs to, tried once and before the session's own (release 13a plan, R4): undefined
 // when it belongs to none, and then nothing of a loop's is made.
 const takeLoop = (dir: string, id: string) => (hasLoop(dir, id) ? makeAndTake(lockFolder(loopsBeside(dir), id)) : undefined);
+
+// The line for a loop's own conversation, no copy of it, the loop's lock held, when it is an unfinished until-done loop
+// whose kept copy is still there: the session does not use it (release 13a, the plan of its part 2b, piece 16). The line is
+// a help, never a reason to refuse, so a loop or a copy that cannot be read or reached gives none.
+function keptCopyLine(dir: string, id: string): string | undefined {
+  const loops = loopsBeside(dir);
+  const loop = readById(loops, id);
+  if (typeof loop !== "object" || !("state" in loop) || loop.state !== "unfinished") return undefined;
+  if (!("until" in loop.start.repeat) || loop.start.options.sandbox !== "copy") return undefined;
+  try {
+    return typeof copyOfLoop(path.dirname(path.dirname(loops)), loops, id) === "object" ? keptCopyNotUsed(id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 // A saved session opened under its lock, or a copy of it when another window holds it or `fork` asks for one, the copy's
 // lock taken too (release 8a design, "Resuming" and "Names, branches and export"; plan, choice 8). A torn last line is
@@ -1608,6 +1668,7 @@ export function openSaved(
   const unread = (why: string) => ({ problem: `${source} could not be read as a session (${why}).` });
   let lock: { release: () => void } | null = null;
   let letLoopGo = () => {};
+  let ofLoop = false;
   try {
     privateDir(dir); // before the lock's file is made there
     if (!o.fork && o.loop === undefined) {
@@ -1615,6 +1676,7 @@ export function openSaved(
       const loop = takeLoop(dir, id);
       if (loop === "busy") return { problem: sessionInUse(readHolder(folder)) };
       if (loop) {
+        ofLoop = true;
         writeHolder(folder, "an open session");
         // The note is emptied while the lock is still held, and once only: a later holder's note is not this one's to empty.
         letLoopGo = () => {
@@ -1666,7 +1728,8 @@ export function openSaved(
     } catch {}
     return { problem: read.problem.replace(file, () => source) }; // the session asked for, not the copy just removed
   }
-  return { id: open, transcript, read, copied: open !== id && !o.fork, release };
+  const keptCopy = ofLoop && open === id ? keptCopyLine(dir, id) : undefined;
+  return { id: open, transcript, read, copied: open !== id && !o.fork, keptCopy, release };
 }
 
 // Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
@@ -1788,6 +1851,7 @@ export function resumed(
   const lines = [
     ...(s.copied ? [{ text: "Opened a copy: that session is open in another window." }] : []),
     { text: `Resumed: ${o.name || read.name || read.firstPrompt?.split(/\r?\n/)[0] || s.id}.`, oneLine: true },
+    ...(s.keptCopy ? [{ text: s.keptCopy }] : []),
     ...(read.damaged ? [{ text: `${read.damaged} damaged lines of this session were skipped.` }] : []),
     // Said at the resume that changed the setting, its thinking part only when a reply had the provider's own content to
     // leave out; a later resume leaves out the same replies' thinking without a word (user, 2026-11-07: "Only at the
