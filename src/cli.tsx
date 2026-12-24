@@ -528,8 +528,8 @@ if ("problem" in loaded) fail(visible(loaded.problem));
 // The loop `tachi loop resume` carries on (release 13a, part 2b, piece 18), taken over: what takeOver gives, with the models
 // a timer loop's next round will use, the launch's stop and its lines. `time`: the time the loop has used, which whoever runs
 // it sets before "running again" is written; it throws until then, as a 0 would wipe that time. `handled`: the launch's own
-// handlers of the signals that end it are on, which is set beside them. A refusal ends the launch, as the loop's lock is held
-// until the process ends. Undefined in every other launch.
+// handlers of the signals that end it are on (endOnSignals). `end`: what a second Ctrl-C does, which a timer loop sets. A
+// refusal ends the launch, as the loop's lock is held until the process ends. Undefined in every other launch.
 const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
   const loops = loopsDir(process.cwd());
   const now = {
@@ -538,10 +538,11 @@ const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
     },
     models: [] as (string | undefined)[],
     handled: false,
+    end: quit as () => void,
   };
   const lines = loopLines((line) => console.error(line));
   let taken: TakenOver | undefined;
-  const stop = loopStop({ stopped: () => taken?.owner.ended("stopped"), quit });
+  const stop = loopStop({ stopped: () => taken?.owner.ended("stopped"), quit: () => now.end() });
   // Set up before the count, which listens for Ctrl-C itself: during its wait a Ctrl-C ends that wait, at any other moment the
   // launch. An until-done loop runs again a little before the run's own listener is on, so its record is told of the stop here.
   const stopped = userStops(stop, (how) => taken?.owner.ended(how), () => {
@@ -560,14 +561,19 @@ const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
     process.exit(got.code);
   }
   taken = got;
-  return Object.assign(now, taken, { lines, stop, stopped });
+  return Object.assign(now, taken, { start: taken.loop.start, lines, stop, stopped });
 };
 const carried = resumeAsked && (await takeLoop(resumeAsked));
-if (carried?.clock) fail(LOOP_USAGE); // a timer loop's: piece 25 goes on from here
-// An until-done loop's launch goes by its record where any other goes by its command line, the variables and the settings file
-// (piece 19): the flags read from here on are the saved ones, the lead's among them, so no other model comes in its place.
-const again = carried && savedLaunch(carried.loop.start, carried.limits, loaded.settings);
-if (again) Object.assign(parsed, again.flags, { lead: again.lead });
+// The launch's own handlers of the signals that end it, from which on a take-over's are quiet.
+const endOnSignals = (handler: (sig: NodeJS.Signals) => () => void) => {
+  for (const sig of exitSignals(process.platform)) process.on(sig, handler(sig));
+  if (carried) carried.handled = true;
+};
+// The launch of a loop carried on goes by its record where any other goes by its command line, the variables and the settings
+// file (piece 19): the flags read from here on are the saved ones, the lead's among them, so no other model comes in its place.
+// A timer loop's lead is the one its next round will use, as its models that were not typed are read afresh (piece 25).
+const again = carried && savedLaunch(carried.start, carried.limits, loaded.settings);
+if (again) Object.assign(parsed, again.flags, { lead: carried.clock ? carried.models[0] : again.lead });
 const safety = round?.handed.options ?? carried?.loop.start.options;
 if (safety) loaded.settings = roundSettings(loaded.settings, safety);
 // A project's MCP servers are read with the settings (release 8c plan, Task 9), at the launch only (Task 2), their
@@ -666,30 +672,34 @@ const startRoundProcess = (folder: string, args: string[], ending: ReturnType<ty
 };
 // A timer loop, `tachi -p "<prompt>" --every <time>` (release 13a plan, part 2a), all of it: this process keeps the schedule
 // and the record, and each round is a process of its own, so nothing below this runs here: no budget, model, session or
-// box. What only a round can find, such as a missing key, the first round says.
+// box. What only a round can find, such as a missing key, the first round says. One carried on was taken over above, its rounds
+// left behind counted; its start row, clock, limits and models are that take-over's (part 2b, piece 25).
 if (options.every) {
-  const models = [leadSpec, options.fallback, options.worker, options.judge];
+  const models = carried?.models ?? [leadSpec, options.fallback, options.worker, options.judge];
   const unpriced = unpricedUnderCostAlone(options.limits, models);
   if (unpriced !== undefined) fail(visible(noPriceAtLaunch(unpriced)));
   const local = costAloneRefusal(options.limits, options.maxRounds, models);
   if (local !== undefined) fail(visible(local));
   const { shortest, longest = null } = options.every;
   const counts = options.timeCounts;
-  const clock = loopClock({ counts, held: 0, limit: options.limits.time ?? null, launched });
+  const clock = carried?.clock ?? loopClock({ counts, held: 0, limit: options.limits.time ?? null, launched });
   const ending = endAfterRound((code) => process.exit(code));
-  const { start, lines, stop, owner, stopped } = startLoop(
-    { every: { shortest, longest }, typed: typedOptions(parsed) }, clock.time, () => ending.end(128 + constants.signals.SIGINT),
-  );
+  const end = () => ending.end(128 + constants.signals.SIGINT);
+  if (carried) Object.assign(carried, { time: clock.time, end });
+  const { start, lines, stop, owner, stopped } =
+    carried ?? startLoop({ every: { shortest, longest }, typed: typedOptions(parsed) }, clock.time, end);
   try {
-    owner.running();
+    if ("running" in owner) owner.running();
+    else owner.runningAgain(carried!.limits);
   } catch (err) {
     fail(visible(recordNotWritten(errorText(err))));
   }
+  if (carried) lines.say(carried.line);
   // A Ctrl-C in the wait for a round ends that wait, also when it is the first one, after another signal.
-  process.on("SIGINT", () => (ending.waiting ? ending.end(128 + constants.signals.SIGINT) : stop.press()));
+  process.on("SIGINT", () => (ending.waiting ? end() : stop.press()));
   // After userStops' own, which tells the owner and lets go of the round. The round is counted by the next process to have the
   // loop's lock.
-  for (const sig of exitSignals(process.platform)) process.on(sig, () => ending.end(128 + constants.signals[sig]));
+  endOnSignals((sig) => () => ending.end(128 + constants.signals[sig]));
   const emit = (data: unknown) => void (parsed.json && console.log(jsonLine("loop", data)));
   const { how, failed } = await runTimer({
     loops: loopsDir(root),
@@ -890,8 +900,7 @@ const stopServers = () => {
     .then(() => {})
     .finally(() => memoryKilled?.());
 };
-for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
-if (carried) carried.handled = true;
+endOnSignals((sig) => exitOn(sig, programRunning, stopServers));
 if (round) round.close = stopServers;
 // A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`, made before the copy is listed, before any
 // other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the owner's

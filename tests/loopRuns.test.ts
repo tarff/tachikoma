@@ -1683,7 +1683,6 @@ describe("tachi loop", { timeout: 60_000 }, () => {
 // again from its own round, its first prompt with the approved sentences around it. A timer loop ends with the usage line once it
 // has been taken over, which piece 25 changes.
 describe("tachi loop resume", { timeout: 60_000 }, () => {
-  const NOT_BUILT = [1, "", `${LOOP_USAGE}\n`];
   const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
   // An until-done loop with its one round used up, and all it left: its record and its conversation. `codes`: the check's, those
   // of a resume's rounds after the first; `more`: more words for its launch.
@@ -2193,13 +2192,19 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(await answer(h.resume([id], { env: { TACHI_WORKER: "ollama:x" } }))).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`]);
     settings(h, { worker: "ollama:x" });
     expect(await answer(h.resume([id]))).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`]);
-    expect(await answer(h.resume([id, "--max-requests", "9"]))).toEqual(NOT_BUILT);
     expect([rowsOf(h, id), h.sent.length]).toEqual([before, 1]);
+    // With a limit that does run out it goes on, and has finished once that has.
+    const again = h.resume([id, "--max-requests", "2"]);
+    expect([await again.closed, again.stdout()]).toEqual([0, "done\n"]);
+    expect(lines(again.stderr()).slice(0, 2)).toEqual([carryingOn(id, 2), roundLine(2, undefined, "finished")]);
+    expect([records(h), h.sent.length]).toEqual([[], 2]);
   });
 
   // The round's lock is held here, as by a round still stopping.
   it.each(["SIGINT", ...exitSignals(process.platform)] as const)("resume: timer, %s in the wait for a round", async (sig) => {
-    const h = await harness();
+    let reply!: (reply: Reply) => void;
+    const h = await harness(() => new Promise<Reply>((resolve) => (reply = resolve)));
+    settings(h, { lead: "openai:lead", memory: false }); // for the round: this loop has no option typed
     const { id, round } = madeRound(h, {}, loops(h), randomUUID());
     const before = rowsOf(h, id);
     const lock = take(roundLockFolder(loops(h), id, round)) as OsLock;
@@ -2211,8 +2216,188 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(await answer(r)).toEqual([128 + constants.signals[sig], "", ""]);
     lock.release();
     expect([rowsOf(h, id), underLock(h, id, () => "taken")]).toEqual([before, "taken"]);
-    expect(await answer(h.resume([id]))).toEqual(NOT_BUILT);
-    const rows = rowsOf(h, id);
-    expect([rows.slice(0, -1), rows.at(-1)]).toEqual([before, expect.objectContaining({ row: "totals", id: round, how: "notStarted" })]);
+    const again = h.resume([id, "--max-rounds", "1"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const now = added(h, id, before);
+    expect(now[0]).toMatchObject({ row: "totals", id: round, how: "notStarted" });
+    expect(now.map((row) => row.row)).toEqual(["totals", "running again", "round"]);
+    reply({ text: "done" });
+    expect([await again.closed, again.stdout(), lines(again.stderr())[0]]).toEqual([0, "done\n", carryingOn(id, 1, 1)]);
+  });
+});
+
+// `tachi loop resume` of a timer loop, which goes on with its next round at once (release 13a, part 2b, piece 25).
+describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
+  const EVERY = ["--every", "1s", "--max-rounds"];
+  // The one round begun and not counted yet: its record's folder, and what that says.
+  const running = (h: Harness) => {
+    const { id, state } = left(h);
+    expect(state.uncounted).toHaveLength(1);
+    const folder = roundFolder(loops(h), id, state.uncounted[0]!);
+    return { id, round: state.uncounted[0]!, folder, ...(readRound(folder) as Exclude<ReturnType<typeof readRound>, "missing">) };
+  };
+  const roundsLeft = (h: Harness, id: string) => inFolder(path.join(recordFolder(loops(h), id), "rounds"));
+  // The loop's own lines on stderr, without a round's.
+  const own = (r: Run) => lines(r.stderr()).filter((line) => /^(Carrying on|The loop|Round) /.test(line));
+
+  it("resume: timer, after a round with no result", async () => {
+    const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
+    const first = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "2", "-p", "look", "--json"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id, pid } = running(h);
+    process.kill(pid!, "SIGKILL");
+    expect([await first.closed, lines(first.stderr())]).toEqual([1, [noResult(1), notFinished(id)]]);
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]); // --json is not brought back
+    expect(lines(r.stderr())).toEqual([carryingOn(id, 1, 2), roundLine(1, 2, "finished"), roundLine(2, 2, "finished"), loopFinished(2, 2)]);
+    expect([h.sent.length, h.sent.map((request) => lastText(request).includes("look"))]).toEqual([3, [true, true, true]]);
+    const again = h.resume([id]);
+    expect([await again.closed, again.stdout(), again.stderr()]).toEqual([1, "", `${noSuchLoop(id)}\n`]);
+  });
+
+  // Ended by a round that sent no request, whose cause is then mended. The lead was not typed, so it is the one set now; the sandbox
+  // stays the loop's own, the default when it was started.
+  it("resume: timer, defaults kept after the settings changed", async () => {
+    const h = await harness();
+    settings(h, { lead: "openai:one", fallback: "openai:gone" });
+    h.box("hold-start");
+    h.box("start", "fail");
+    const first = h.tachi(["--no-memory", ...EVERY, "1", "-p", "look"]);
+    expect(await first.closed).toBe(1);
+    const { id, state } = left(h);
+    expect([state.ended, h.sent.length]).toEqual(["noRequest", 0]);
+    h.box("start");
+    writeFileSync(path.join(settingsDir(h.home), SETTINGS), JSON.stringify({ lead: "openai:two", sandbox: "off" }));
+    const boxes = () => h.calls().filter((c) => c[0] === "run" && c.some((a) => a.endsWith(":/work"))).length;
+    const before = boxes();
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout(), own(r)]).toEqual([0, "done\n", [carryingOn(id, 1, 1), roundLine(1, 1, "finished"), loopFinished(1, 1)]]);
+    expect(h.sent.map((request) => (request as Request & { model: string }).model)).toEqual(["two"]);
+    expect(boxes()).toBe(before + 1);
+  });
+
+  // The loop's process is ended while its round runs, by two quick Ctrl-Cs and by a signal that ends it, at its first launch and as it
+  // is carried on. It exits only once its round has (answers.md item 178), whose record then has its ending, and counts nothing:
+  // each round is counted by the next launch, once. The round only loses its channel, as the events reach the loop's process alone.
+  it("resume: timer, ended in a round", async () => {
+    let reply!: (reply: Reply) => void;
+    const h = await harness((n) => new Promise<Reply>((resolve) => n === 4 && (reply = resolve)));
+    const rounds: string[] = [];
+    const endedBy = async (launch: (o: { imports: string[] }) => Run, ...sigs: NodeJS.Signals[]) => {
+      const asked = h.sent.length + 1;
+      const go = path.join(h.top, "box", `go-${asked}`);
+      const r = launch({ imports: [imported(`import { copyFileSync, existsSync, readFileSync } from "node:fs";
+        const timer = !process.env.TACHI_LOOP_ROUND && setInterval(() => {
+          if (!existsSync(${JSON.stringify(go)})) return;
+          clearInterval(timer);
+          const record = readFileSync(${JSON.stringify(go)}, "utf8");
+          process.on("exit", () => copyFileSync(record, ${JSON.stringify(`${go}.at-exit`)}));
+          for (const sig of ${JSON.stringify(sigs)}) process.emit(sig, sig);
+        }, 20).unref();`)] });
+      await h.until(() => expect(h.sent).toHaveLength(asked));
+      const { round, folder, handed } = running(h);
+      rounds.push(round);
+      expect(handed.before.requests).toBe(asked - 1);
+      h.box(`go-${asked}`, recordFile(folder));
+      expect([await r.closed, r.stdout(), h.sent.length]).toEqual([128 + constants.signals[sigs[0]!], "", asked]);
+      expect(JSON.parse(lines(readFileSync(`${go}.at-exit`, "utf8")).at(-1)!)).toMatchObject({ row: "round ended", how: "loopGone" });
+      expect(left(h).state).toMatchObject({ ended: "stopped", uncounted: [round] });
+      return lines(r.stderr());
+    };
+    expect(await endedBy((o) => h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "1", "--time-counts", "working", "-p", "look"], o), "SIGINT", "SIGINT")).toEqual([LOOP_GONE]);
+    const { id } = left(h);
+    expect(await endedBy((o) => h.resume([id], o), "SIGINT", "SIGINT")).toEqual([carryingOn(id, 1, 1), LOOP_GONE]);
+    expect(await endedBy((o) => h.resume([id], o), "SIGTERM")).toEqual([carryingOn(id, 1, 1), LOOP_GONE]);
+    const r = h.resume([id]);
+    await h.until(() => expect(h.sent).toHaveLength(4));
+    const { handed } = running(h);
+    const rows = rowsOf(h, id) as { row: string; id?: string; time: number; limits?: object }[];
+    expect(rows.flatMap((row) => (row.row === "totals" ? [row.id] : []))).toEqual(rounds);
+    expect(left(h).state.used).toMatchObject({ requests: 3, unknown: 3 });
+    // In working time the loop goes on from what the rounds before it had used, to the millisecond.
+    const [counted, again] = [rows.at(-3)!, rows.at(-2)!];
+    expect([counted.row, again]).toEqual(["totals", { row: "running again", limits: { rounds: 1, time: null, requests: null, cost: null }, time: counted.time }]);
+    expect(counted.time).toBeGreaterThan(0);
+    expect(handed.before).toMatchObject({ requests: 3, unknown: 3, time: counted.time });
+    reply({ text: "done" });
+    expect([await r.closed, r.stdout(), records(h)]).toEqual([0, "done\n", []]);
+    expect(lines(r.stderr())).toEqual([carryingOn(id, 1, 1), roundLine(1, 1, "finished"), loopFinished(1, 1)]);
+  });
+
+  // In wall-clock time the launch's own time counts from its start: the clock goes two hours on as the settings are read, just before
+  // the loop is taken over. The loop has half an hour behind it, and a round that never started.
+  it("resume: timer, the clock goes on from the launch, to the limit typed", async () => {
+    let reply!: (reply: Reply) => void;
+    const h = await harness(() => new Promise<Reply>((resolve) => (reply = resolve)));
+    settings(h, { lead: "openai:lead", memory: false });
+    const [USED, MOVED, LIMIT] = [1_800_000, 7_200_000, 10_800_000];
+    const { id, round } = madeRound(h, { limits: { time: 3_600_000 } }, loops(h), randomUUID());
+    addRow(recordFolder(loops(h), id), { row: "time", time: USED });
+    const before = rowsOf(h, id);
+    const clock = imported(`import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const [real, { readFileSync }] = [Date.now, fs];
+      let moved = process.env.TACHI_LOOP_ROUND ? ${MOVED} : 0;
+      Date.now = () => real() + moved;
+      fs.readFileSync = (file, ...more) => {
+        if (String(file).endsWith(${JSON.stringify(SETTINGS)})) moved = ${MOVED};
+        return readFileSync(file, ...more);
+      };
+      syncBuiltinESMExports();`);
+    const from = Date.now();
+    const r = h.resume([id, "--max-time", "3h", "--max-rounds", "1"], { imports: [clock] });
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { handed } = running(h);
+    const [counted, again] = [rowsOf(h, id)[before.length]!, rowsOf(h, id)[before.length + 1]!];
+    expect(counted).toMatchObject({ row: "totals", id: round, how: "notStarted" });
+    expect(again).toMatchObject({ row: "running again", limits: { rounds: 1, time: LIMIT, requests: null, cost: null } });
+    for (const { time } of [counted, again, handed.before]) expect(time).toBeGreaterThanOrEqual(USED + MOVED);
+    expect(handed.limits.time).toBe(LIMIT - handed.before.time);
+    expect(handed.deadline).toBeGreaterThanOrEqual(from + LIMIT - USED);
+    expect(handed.deadline).toBeLessThanOrEqual(Date.now() + LIMIT - USED);
+    reply({ text: "done" });
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [carryingOn(id, 1, 1), roundLine(1, 1, "finished"), loopFinished(1, 1)]]);
+  });
+
+  // Neither the lead nor a worker was typed, so they are those set now: first a worker without a price, then no lead.
+  it("resume: timer, a start check refuses", async () => {
+    const h = await harness(() => ({ text: "done", cost: 0.01 }));
+    settings(h, { lead: "openrouter:lead" });
+    const first = h.tachi(["--no-memory", "--sandbox", "off", "--every", "1h", "--max-cost", "1", "-p", "look"]);
+    await h.until(() => expect([lines(first.stderr()), left(h).state.totals.length]).toEqual([[roundLine(1, undefined, "finished")], 1]));
+    h.ctrlC();
+    expect(await first.closed).toBe(CTRL_C);
+    rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
+    const { id, state } = left(h);
+    const limits = { time: null, requests: null, cost: UNITS_PER_DOLLAR };
+    const round = makeRound(loops(h), id, { n: 2, time: state.used.time }, { prompt: "look", range: null, rounds: false, limits, before: state.used, deadline: null, note: null, options: SAFE });
+    const before = rowsOf(h, id);
+    const counted = [...before, expect.objectContaining({ row: "totals", id: round, how: "notStarted" })];
+    const r = h.resume([id], { env: { TACHI_WORKER: "openai:helper" } });
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${noPriceAtLaunch("openai:helper")}\n`]);
+    expect([rowsOf(h, id), roundsLeft(h, id)]).toEqual([counted, []]);
+    writeFileSync(path.join(settingsDir(h.home), SETTINGS), "{}");
+    const none = h.resume([id]);
+    expect([await none.closed, none.stdout(), lines(none.stderr())[0]]).toEqual([1, "", expect.stringMatching(/^No lead model given\. /)]);
+    expect([rowsOf(h, id), roundsLeft(h, id), h.sent.length, underLock(h, id, () => "taken")]).toEqual([counted, [], 1, "taken"]);
+  });
+
+  it("resume: timer, the record cannot be written", async () => {
+    const h = await harness();
+    settings(h, { lead: "openai:lead", memory: false });
+    const { id, round } = madeRound(h, {}, loops(h), randomUUID());
+    const closed = await closeRound(loops(h), id, round, new AbortController().signal);
+    if (closed === "stopped" || (closed !== "notThere" && "unreadable" in closed)) throw new Error("not closed");
+    countRound(loops(h), id, round, closed, { time: 0 });
+    const record = recordFile(recordFolder(loops(h), id));
+    const before = readFileSync(record, "utf8");
+    chmodSync(record, 0o444);
+    onTestFinished(() => chmodSync(record, 0o666));
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    const shown = lines(r.stderr());
+    expect(shown).toHaveLength(1);
+    expect(errorIn(shown[0], recordNotWritten)).toContain(record);
+    expect([readFileSync(record, "utf8"), roundsLeft(h, id), h.sent.length]).toEqual([before, [], 0]);
   });
 });
