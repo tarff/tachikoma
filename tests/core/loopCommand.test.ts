@@ -5,16 +5,17 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { findLoop, listLoops, loopIds, readById } from "../../src/core/loopCommand.js";
+import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { findLoop, listLoops, loopArgs, loopIds, readById, resumeLimits } from "../../src/core/loopCommand.js";
 import { lockFolder, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
-  type HandedRow, type LoopLimits, type LoopOptions, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
+  type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { when } from "../../src/sandbox/copies.js";
 import { tempDir } from "../helpers.js";
 
-// Release 13a plan of part 2b, pieces 2 and 4. The records are written here by hand, each test's in a data folder of its own.
+// Release 13a plan of part 2b, pieces 2, 4 and 5. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -560,5 +561,202 @@ describe("the list of the project's loops", () => {
     const id = loop(loops, { name: "a\u001b[2Jb", repeat: { until: "one\ntwo" } });
     const at = dated(loops, id, 1);
     expect(listLoops(loops)).toEqual([HEADING, `  ${id} (a\\u001b[2Jb)  until "one⏎two"  round 1  cut off  ${at}`]);
+  });
+});
+
+describe("the arguments of tachi loop", () => {
+  const USAGE =
+    "Usage: tachi loop, tachi loop resume <name> [--max-rounds <n>] [--max-time <time>] [--max-requests <n>] [--max-cost <dollars>]"; // W29
+
+  it("are the list's when there are none", () => {
+    expect(loopArgs([])).toBe("list");
+  });
+
+  it("are a loop to carry on, its name as typed, whatever it is but a flag", () => {
+    for (const typed of [randomUUID(), "nightly", "every hour", "resume", "constructor", "a=b", ""])
+      expect(loopArgs(["resume", typed])).toEqual({ typed, limits: {} });
+  });
+
+  it("take each of the four limits, its value joined or apart, in any order, as its flag's parser gives it", () => {
+    const limits = { rounds: 8, time: 5_400_000, requests: 40, cost: 2.5 * UNITS_PER_DOLLAR };
+    expect(loopArgs(["resume", "x", "--max-rounds", "8", "--max-time=1h30m", "--max-requests", "40", "--max-cost=2.50"]))
+      .toEqual({ typed: "x", limits });
+    expect(loopArgs(["resume", "x", "--max-cost", "2.50", "--max-requests=40", "--max-time", "1h30m", "--max-rounds=8"]))
+      .toEqual({ typed: "x", limits });
+    expect(loopArgs(["resume", "x", "--max-requests=40"])).toEqual({ typed: "x", limits: { requests: 40 } });
+  });
+
+  it.each([
+    [["list"]], [["nightly"]], [["Resume", "x"]], [["--help"]], [["--max-rounds=3"]], [[""]],
+    [["resume"]], [["resume", "--max-rounds", "3"]], [["resume", "--max-rounds=3"]], [["resume", "--max-rounds=3", "x"]], [["resume", "-x"]],
+    [["resume", "x", "y"]], [["resume", "x", ""]], [["resume", "x", "--max-rounds=3", "y"]], [["resume", "x", "constructor"]],
+    [["resume", "x", "--max-rounds"]], [["resume", "x", "--max-time=1h", "--max-cost"]], [["resume", "x", "--max-rounds", "--max-time", "1h"]],
+    [["resume", "x", "--max-rounds=3", "--max-rounds", "4"]], [["resume", "x", "--max-time=1h", "--max-time=1h"]],
+    [["resume", "x", "--max-requests", "3", "--max-requests=4"]], [["resume", "x", "--max-cost", "3", "--max-cost", "4"]],
+    [["resume", "x", "--json"]], [["resume", "x", "--every", "5m"]], [["resume", "x", "--MAX-ROUNDS=3"]], [["resume", "x", "-max-rounds=3"]],
+    [["resume", "x", "max-rounds=3"]], [["resume", "x", "--max-round=3"]], [["resume", "x", "--"]],
+    [["resume", "x", "--max-rounds=0", "y"]], [["resume", "x", "--max-rounds=0", "--max-rounds=3"]], // before the bad value
+  ])("are refused with the usage line: %j", (args) => {
+    expect(loopArgs(args)).toEqual({ refused: USAGE });
+  });
+
+  it.each([
+    [["--max-rounds", "0"], '--max-rounds must be a whole number from 1 (got "0")'], // W14
+    [["--max-rounds="], '--max-rounds must be a whole number from 1 (got "")'],
+    [["--max-rounds", "-3"], '--max-rounds must be a whole number from 1 (got "-3")'],
+    [["--max-rounds", "--max-time=1h"], '--max-rounds must be a whole number from 1 (got "--max-time=1h")'],
+    [["--max-time", "30"], '--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "30")'],
+    [["--max-time=1h=2"], '--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "1h=2")'],
+    [["--max-requests=1.5"], '--max-requests must be a whole number from 1 (got "1.5")'],
+    [["--max-cost", "$5"], '--max-cost must be a number of US dollars above 0, such as 2 or 0.50 (got "$5")'],
+    [["--max-cost=0", "--max-rounds=0"], '--max-cost must be a number of US dollars above 0, such as 2 or 0.50 (got "0")'],
+  ])("are refused with the flag's own line for a bad value: %j", (flags, refused) => {
+    expect(loopArgs(["resume", "x", ...flags])).toEqual({ refused });
+  });
+});
+
+describe("the limits a loop is carried on with", () => {
+  const MIN = 60_000;
+  const CLOUD = ["openai:a", null, undefined];
+  const failed: Row[] = [{ row: "check begun", time: 0 }, { row: "check ended", result: { code: 1 }, time: 0 }];
+  const begin = (n: number): Row => ({ row: "round", n, id: null, time: 0 });
+  // An until-done loop's rows after this many rounds, each one's check failed.
+  const rounds = (count: number): Row[] => [RUNNING, ...Array.from({ length: count }, (_, i) => [begin(i + 1), ...failed]).flat()];
+  // One request, charged this much.
+  const request = (charge: number | "unknown"): Row[] => {
+    const id = randomUUID();
+    return [{ row: "sent", id, free: false, time: 0 }, { row: "settled", id, charges: [charge], time: 0 }];
+  };
+  const again = (limits: Partial<LoopLimits>): Row => ({ row: "running again", limits: { ...NO_LIMITS, ...limits }, time: 0 });
+
+  // A loop with these limits and rows as its record reads, and what is said when it is carried on.
+  function saved(limits: Partial<LoopLimits>, rows: Row[] = [RUNNING], more: Partial<StartRow> = {}) {
+    const { loops } = project();
+    const id = loop(loops, { limits: { ...NO_LIMITS, ...limits }, ...more }, rows);
+    const state = readById(loops, id) as LoopState;
+    expect(state.state).toBe("unfinished");
+    const resume = (typed: Partial<LoopLimits> = {}, time = state.used.time, models: (string | null | undefined)[] = CLOUD) =>
+      resumeLimits(state, typed, time, models);
+    return { id, state, resume };
+  }
+  const left = (id: string, what: string, flag: string) => ({
+    refused: `Loop ${id} has no ${what}; raise the limit to carry it on, such as tachi loop resume ${id} ${flag}.`, // W35
+  });
+  const on = (id: string, limits: Partial<LoopLimits>, round: number, words: string) => ({
+    limits: { ...NO_LIMITS, ...limits }, round, line: `Carrying on loop ${id}: round ${words}.`, // W36
+  });
+
+  it("are the saved ones, with the round to run, and nothing of what was read is changed", () => {
+    const some = { rounds: 5, time: 30 * MIN, requests: 10, cost: UNITS_PER_DOLLAR };
+    const { id, state, resume } = saved(some, [...rounds(2), ...request(7), { row: "ended", how: "stopped", time: 0 }], { name: "nightly" });
+    const before = structuredClone(state);
+    expect(resume()).toEqual(on(id, some, 3, "3 of 5"));
+    expect(resume({ rounds: 9 })).toEqual(on(id, { ...some, rounds: 9 }, 3, "3 of 9"));
+    expect(state).toEqual(before);
+    const timed = saved({ time: MIN }, [RUNNING], { repeat: TIMER });
+    expect(timed.resume()).toEqual(on(timed.id, { time: MIN }, 1, "1"));
+  });
+
+  it("are the last resume's, not those the loop was started with", () => {
+    const { id, resume } = saved({ rounds: 5, time: MIN }, [...rounds(5), again({ rounds: 8, requests: 9 }), begin(6), ...failed]);
+    expect(resume()).toEqual(on(id, { rounds: 8, requests: 9 }, 7, "7 of 8"));
+    expect(resume({ cost: 4 })).toEqual(on(id, { rounds: 8, requests: 9, cost: 4 }, 7, "7 of 8"));
+  });
+
+  it("let a loop cut short in its last round go on as they are", () => {
+    const cuts: Row[][] = [
+      [], [failed[0]!], [failed[0]!, { row: "check interrupted", how: "stopped", time: 0 }, { row: "ended", how: "stopped", time: 0 }],
+    ];
+    for (const cut of cuts) {
+      const { id, resume } = saved({ rounds: 5 }, [...rounds(4), begin(5), ...cut]);
+      expect(resume()).toEqual(on(id, { rounds: 5 }, 5, "5 of 5"));
+    }
+    const round = randomUUID();
+    const used = { requests: 1, units: 0, unknown: 0, time: 0, counted: [] };
+    const timer = saved({ rounds: 1 }, [
+      RUNNING, { row: "round", n: 1, id: round, time: 0 }, { row: "totals", id: round, used, how: "noResult", wait: null, note: null, time: 0 },
+    ], { repeat: TIMER });
+    expect(timer.resume()).toEqual(on(timer.id, { rounds: 1 }, 1, "1 of 1"));
+  });
+
+  it("are refused when one is used up, with what was used, the limit and one that would do", () => {
+    const r = saved({ rounds: 5 }, [...rounds(5), { row: "ended", how: "rounds", time: 0 }], { name: "nightly" });
+    expect(r.resume()).toEqual(left(r.id, "rounds left (5 of 5)", "--max-rounds 10"));
+    const q = saved({ requests: 2 }, [RUNNING, ...request(1), ...request(1)]);
+    expect(q.resume()).toEqual(left(q.id, "requests left (2 of 2)", "--max-requests 4"));
+    const c = saved({ cost: 5 * UNITS_PER_DOLLAR }, [RUNNING, ...request(5 * UNITS_PER_DOLLAR + 1)]);
+    expect(c.resume()).toEqual(left(c.id, "money left ($5.00 of $5.00)", "--max-cost 10"));
+    const t = saved({ time: 30 * MIN }, [RUNNING, { row: "time", time: 30 * MIN + 200 }]);
+    expect(t.resume()).toEqual(left(t.id, "time left (30m of 30m)", "--max-time 1h"));
+  });
+
+  it("go by the time given, not by the record's", () => {
+    const { id, resume } = saved({ time: 10 * MIN }, [RUNNING, { row: "time", time: MIN }]);
+    expect(resume({}, 10 * MIN - 1)).toEqual(on(id, { time: 10 * MIN }, 1, "1"));
+    expect(resume({}, 12 * MIN)).toEqual(left(id, "time left (12m of 10m)", "--max-time 22m"));
+  });
+
+  it("are refused when a typed one is at or below what is used, and not just above it", () => {
+    const all = saved({ rounds: 9 }, [...rounds(3), ...request(3), ...request(4)]);
+    const { id, resume } = all;
+    for (const [typed, what, flag] of [
+      [{ rounds: 3 }, "rounds left (3 of 3)", "--max-rounds 6"],
+      [{ rounds: 2 }, "rounds left (3 of 2)", "--max-rounds 5"],
+      [{ requests: 2 }, "requests left (2 of 2)", "--max-requests 4"],
+      [{ requests: 1 }, "requests left (2 of 1)", "--max-requests 3"],
+      [{ time: MIN }, "time left (1m of 1m)", "--max-time 2m"],
+      [{ time: 30_000 }, "time left (1m of 30s)", "--max-time 1m30s"],
+      [{ cost: 7 }, "money left ($0.00 of $0.00)", "--max-cost 0.01"],
+    ] as const) expect(resume(typed, MIN)).toEqual(left(id, what, flag));
+    expect(resume({ rounds: 4, requests: 3, time: MIN + 1, cost: 8 }, MIN)).toEqual(
+      on(id, { rounds: 4, requests: 3, time: MIN + 1, cost: 8 }, 4, "4 of 4"),
+    );
+  });
+
+  it("are accepted once the limit is raised as the refusal says, one after the other when more are used up", () => {
+    const { id, resume } = saved({ rounds: 1, time: 90_000, requests: 1, cost: 40 }, [...rounds(1), ...request(50), { row: "time", time: 91_000 }]);
+    let typed: Partial<LoopLimits> = {};
+    const said: string[] = [];
+    for (let answer = resume(); "refused" in answer && said.length < 5; answer = resume(typed)) {
+      said.push(/has no (\w+)/.exec(answer.refused)![1]!);
+      const flags = / (--max-\S+ \S+)\.$/.exec(answer.refused)![1]!.split(" ");
+      const args = loopArgs(["resume", id, ...flags]) as { limits: Partial<LoopLimits> };
+      expect(Object.keys(args.limits)).toHaveLength(1);
+      typed = { ...typed, ...args.limits };
+    }
+    expect(said).toEqual(["time", "money", "requests", "rounds"]);
+    expect(resume(typed)).toEqual(on(id, { rounds: 2, time: 181_000, requests: 2, cost: UNITS_PER_DOLLAR / 100 }, 2, "2 of 2"));
+  });
+
+  it("are refused when a charge was not reported and neither time nor requests are limited", () => {
+    const { id, resume } = saved({ cost: 100, rounds: 5 }, [...rounds(1), ...request("unknown")]);
+    // W34
+    const refused = `Loop ${id} has a request whose charge was not reported, so the cost limit cannot be counted on alone: add --max-time or --max-requests to carry it on.`;
+    expect(resume()).toEqual({ refused });
+    expect(resume({ rounds: 9, cost: 900 })).toEqual({ refused });
+    expect(resume({}, 0, ["ollama:a"])).toEqual({ refused });
+    expect(resume({ requests: 3 })).toEqual(on(id, { cost: 100, rounds: 5, requests: 3 }, 2, "2 of 5"));
+    expect(resume({ time: MIN })).toEqual(on(id, { cost: 100, rounds: 5, time: MIN }, 2, "2 of 5"));
+    expect(resume({ rounds: 1 })).toEqual(left(id, "rounds left (1 of 1)", "--max-rounds 2"));
+    const alone = saved({ cost: 100 }, [RUNNING, ...request("unknown")]);
+    expect(alone.resume({}, 0, ["ollama:a"])).toEqual({ refused: refused.replace(id, alone.id) });
+  });
+
+  it("are refused when there are none at all, and accepted with one typed", () => {
+    const { id, resume } = saved({}, rounds(2));
+    expect(resume()).toEqual({ refused: "A loop needs a limit: add --max-rounds, --max-time, --max-requests or --max-cost." }); // W9
+    expect(resume({ rounds: 3 })).toEqual(on(id, { rounds: 3 }, 3, "3 of 3"));
+  });
+
+  it("are refused when the cost limit is the only one and a model runs on this computer", () => {
+    const { id, resume } = saved({ cost: 100 });
+    // W16
+    const refused = "--max-cost alone is no limit for a loop: ollama:a runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit.";
+    for (const models of [["ollama:a"], ["openai:a", undefined, null, "ollama:a", "ollama:b"]]) {
+      expect(resume({}, 0, models)).toEqual({ refused });
+      for (const more of [{ rounds: 3 }, { time: MIN }, { requests: 4 }])
+        expect(resume(more, 0, models)).toMatchObject({ limits: { ...NO_LIMITS, cost: 100, ...more } });
+    }
+    expect(resume()).toEqual(on(id, { cost: 100 }, 1, "1"));
   });
 });

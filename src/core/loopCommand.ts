@@ -2,10 +2,15 @@ import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import { when } from "../sandbox/copies.js";
+import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "./budgetText.js";
 import { lockFolder, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
 import { tidyLoop } from "./loopOwner.js";
-import { foldersIn, type LoopState, readLoop, recordFile } from "./loopRecord.js";
-import { HOW, inUse, LOOPS_HEADING, loopRow, NO_LOOPS, noSuchLoop, sharedName, unreadRow } from "./loopText.js";
+import { foldersIn, type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
+import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRules.js";
+import {
+  carryingOn, costAlone, HOW, inUse, limitFigures, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow, NEEDS_LIMIT, NO_LOOPS,
+  noSuchLoop, nothingLeft, onHold, parseRounds, sharedName, unreadRow,
+} from "./loopText.js";
 import { visible } from "./permissions.js";
 import { lookInto } from "./timerLoop.js";
 import { errorText } from "./types.js";
@@ -124,4 +129,60 @@ function changedAt(file: string): Date | undefined {
   } catch {
     return undefined;
   }
+}
+
+// The flags `tachi loop resume` takes, each with its limit and its parser.
+const FLAGS = new Map<string, [LoopLimit, (value: string) => number]>([
+  ["--max-rounds", ["rounds", parseRounds]],
+  [FLAG_NAMES.time, ["time", (value) => parseTime(value, FLAG_NAMES.time)]],
+  [FLAG_NAMES.requests, ["requests", (value) => parseRequests(value, FLAG_NAMES.requests)]],
+  [FLAG_NAMES.cost, ["cost", (value) => parseCost(value, FLAG_NAMES.cost)]],
+]);
+
+// What follows `tachi loop`: nothing, for the list; or `resume`, the loop's name as typed and any of the four limits, each
+// once, its value joined to the flag or after it, in the budget's units. Else the refusal, not escaped: the usage line, or
+// the flag's own for a value it does not take.
+export function loopArgs(args: string[]): "list" | { typed: string; limits: Partial<LoopLimits> } | { refused: string } {
+  const [verb, typed, ...rest] = args;
+  if (verb === undefined) return "list";
+  const usage = { refused: LOOP_USAGE };
+  if (verb !== "resume" || typed === undefined || typed.startsWith("-")) return usage;
+  const values = new Map<string, string>();
+  for (let i = 0; i < rest.length; i++) {
+    const [, flag, joined] = /^([^=]*)(?:=(.*))?$/s.exec(rest[i]!)!;
+    const value = joined ?? rest[++i];
+    if (!FLAGS.has(flag!) || values.has(flag!) || value === undefined) return usage;
+    values.set(flag!, value);
+  }
+  const limits: Partial<LoopLimits> = {};
+  try {
+    for (const [flag, value] of values) {
+      const [limit, parse] = FLAGS.get(flag)!;
+      limits[limit] = parse(value);
+    }
+  } catch (err) {
+    return { refused: errorText(err) };
+  }
+  return { typed, limits };
+}
+
+// The limits an unfinished loop is carried on with, those typed laid over the ones in force, with the round to run and the
+// line that says so; or why they do not let it go on, the first that applies. `time`: what it has used by now; `models`:
+// those that take part, for the rule on the cost limit alone. The lines name the loop by its id and are not escaped.
+export function resumeLimits(
+  loop: LoopState, typed: Partial<LoopLimits>, time: number, models: readonly (string | null | undefined)[],
+): { limits: LoopLimits; round: number; line: string } | { refused: string } {
+  const { start: { id }, nextRound: round } = loop;
+  const limits = { ...loop.limits, ...typed };
+  if (!hasLimit(limits)) return { refused: NEEDS_LIMIT };
+  const used = { time, cost: loop.used.units, requests: loop.used.requests, rounds: loop.roundsUsed };
+  const out = usedUp(limits, { ...used, units: used.cost });
+  if (out) {
+    const { used: shown, max, example } = limitFigures(out, used[out], limits[out]!);
+    return { refused: nothingLeft(id, out, shown, max, example) };
+  }
+  if (chargeUncounted(limits, loop.used.unknown)) return { refused: onHold(id) };
+  const model = localUnderCostAlone(limits, models);
+  if (model !== undefined) return { refused: costAlone(FLAG_NAMES.cost, model) };
+  return { limits, round, line: carryingOn(id, round, limits.rounds ?? undefined) };
 }
