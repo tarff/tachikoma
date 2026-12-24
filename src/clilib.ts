@@ -12,6 +12,7 @@ import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { dataDir } from "./core/datadir.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
+import { readById } from "./core/loopCommand.js";
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
@@ -20,8 +21,9 @@ import type {
 } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
-  containerStays, copyDiscarded, costAlone, endEvent, keptCopyOf, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished,
-  ONLY_WITH_PRINT, parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
+  containerStays, copyDiscarded, costAlone, endEvent, keptCopyNotUsed, keptCopyOf, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore,
+  notFinished, ONLY_WITH_PRINT, parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
+  UNTIL_AND_EVERY,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -1617,17 +1619,34 @@ const LOCK_HELD = "its lock could not be taken";
 
 // A saved session opened and read, before anything of the launch starts, so one that cannot be read starts nothing
 // (release 8a design, "When something goes wrong"; plan, Task 6). `copied`: a copy was opened as another window holds it.
+// `keptCopy`: the line about its loop's kept copy, when there is one to say (keptCopyLine).
 export interface Saved {
   id: string;
   transcript: Transcript;
   read: Read;
   copied: boolean;
+  keptCopy: string | undefined;
   release: () => void;
 }
 
 // The lock of the loop a session belongs to, tried once and before the session's own (release 13a plan, R4): undefined
 // when it belongs to none, and then nothing of a loop's is made.
 const takeLoop = (dir: string, id: string) => (hasLoop(dir, id) ? makeAndTake(lockFolder(loopsBeside(dir), id)) : undefined);
+
+// The line for a loop's own conversation, no copy of it, the loop's lock held, when it is an unfinished until-done loop
+// whose kept copy is still there: the session does not use it (release 13a, the plan of its part 2b, piece 16). The line is
+// a help, never a reason to refuse, so a loop or a copy that cannot be read or reached gives none.
+function keptCopyLine(dir: string, id: string): string | undefined {
+  const loops = loopsBeside(dir);
+  const loop = readById(loops, id);
+  if (typeof loop !== "object" || !("state" in loop) || loop.state !== "unfinished") return undefined;
+  if (!("until" in loop.start.repeat) || loop.start.options.sandbox !== "copy") return undefined;
+  try {
+    return typeof copyOfLoop(path.dirname(path.dirname(loops)), loops, id) === "object" ? keptCopyNotUsed(id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 // A saved session opened under its lock, or a copy of it when another window holds it or `fork` asks for one, the copy's
 // lock taken too (release 8a design, "Resuming" and "Names, branches and export"; plan, choice 8). A torn last line is
@@ -1649,6 +1668,7 @@ export function openSaved(
   const unread = (why: string) => ({ problem: `${source} could not be read as a session (${why}).` });
   let lock: { release: () => void } | null = null;
   let letLoopGo = () => {};
+  let ofLoop = false;
   try {
     privateDir(dir); // before the lock's file is made there
     if (!o.fork && o.loop === undefined) {
@@ -1656,6 +1676,7 @@ export function openSaved(
       const loop = takeLoop(dir, id);
       if (loop === "busy") return { problem: sessionInUse(readHolder(folder)) };
       if (loop) {
+        ofLoop = true;
         writeHolder(folder, "an open session");
         // The note is emptied while the lock is still held, and once only: a later holder's note is not this one's to empty.
         letLoopGo = () => {
@@ -1707,7 +1728,8 @@ export function openSaved(
     } catch {}
     return { problem: read.problem.replace(file, () => source) }; // the session asked for, not the copy just removed
   }
-  return { id: open, transcript, read, copied: open !== id && !o.fork, release };
+  const keptCopy = ofLoop && open === id ? keptCopyLine(dir, id) : undefined;
+  return { id: open, transcript, read, copied: open !== id && !o.fork, keptCopy, release };
 }
 
 // Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
@@ -1829,6 +1851,7 @@ export function resumed(
   const lines = [
     ...(s.copied ? [{ text: "Opened a copy: that session is open in another window." }] : []),
     { text: `Resumed: ${o.name || read.name || read.firstPrompt?.split(/\r?\n/)[0] || s.id}.`, oneLine: true },
+    ...(s.keptCopy ? [{ text: s.keptCopy }] : []),
     ...(read.damaged ? [{ text: `${read.damaged} damaged lines of this session were skipped.` }] : []),
     // Said at the resume that changed the setting, its thinking part only when a reply had the provider's own content to
     // leave out; a later resume leaves out the same replies' thinking without a word (user, 2026-11-07: "Only at the

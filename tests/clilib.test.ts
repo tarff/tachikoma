@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
@@ -119,6 +120,7 @@ import { nextWaitTool, reportStuckTool } from "../src/tools/loop.js";
 import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
 import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { startClaudeBox } from "../src/sandbox/claudeBox.js";
+import { copyOfLoop } from "../src/sandbox/copies.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
 import { atExit, DockerExecutor } from "../src/sandbox/executor.js";
 import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
@@ -5285,6 +5287,151 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(sweep(data, 0, new Date(Date.now() + 1000))).toEqual([]);
       expect(readdirSync(own)).toEqual([]);
       expect(readdirSync(data)).toEqual(["sessions"]);
+    });
+  });
+
+  // Release 13a, piece 16 of the plan of its part 2b (answers.md item 107 d): the session goes on in the project's folder, not
+  // in the copy its loop left, so it says how the loop is carried on in that copy.
+  describe("a loop's conversation opened outside its copy", { timeout: 30_000 }, () => {
+    const RESUMED = "Resumed: one.";
+    const line = (id: string) =>
+      "This conversation belongs to an unfinished loop with a kept copy, which this session does not use. " +
+      `To carry the loop on in its copy: tachi loop resume ${id}`;
+    const loopStart = (id: string, sandbox: Sandbox = "copy", repeat: StartRow["repeat"] = { until: "npm test" }): StartRow => ({
+      row: "start", id, name: "nightly", prompt: "one", repeat, limits: { rounds: 5, time: null, requests: null, cost: null },
+      options: {
+        lead: "fake:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "auto", sandbox, network: "off",
+        allowedSites: [], sandboxLimits: null, dangerousCommands: null, maxTasks: 4, memory: "off", search: false, timeCounts: "working",
+      },
+    });
+
+    // One project and one copy of it, made once, as each folder made private starts PowerShell on Windows.
+    let root: string, data: string, own: string, copies: string, made: string;
+    beforeAll(async () => {
+      const base = realpathSync.native(fileTempDir("tachi-clilib-keptcopy-"));
+      [root, data, made] = [path.join(base, "project"), path.join(base, "data"), path.join(base, "made")];
+      [own, copies] = [sessionsDir(root, data), path.join(data, "copies")];
+      mkdirSync(root);
+      writeFileSync(path.join(root, "a.txt"), "made-up a\n");
+      renameSync(path.dirname((await snapshot(root, "made", data)).work), made);
+      mkdirSync(own, { recursive: true });
+    }, 30_000);
+
+    const talked = (id: string) => saved(own, id, [{ ...start(id), project: root }, message(prompt("one")), message(said("Done."))]);
+    // The copy a launch of that session kept.
+    const keep = (id: string) => {
+      const folder = path.join(copies, id);
+      cpSync(made, folder, { recursive: true });
+      const manifest = JSON.parse(read(path.join(folder, "manifest.pending.json")));
+      writeFileSync(path.join(folder, "manifest.json"), JSON.stringify({ ...manifest, session: id }));
+      return folder;
+    };
+    // An unfinished until-done loop: its record, its conversation and its kept copy.
+    const world = () => {
+      const id = randomUUID();
+      const record = recordFile(recordFolder(loopsDir(root, data), id));
+      // The loop's record, made anew: it ran, unless `ran` says not.
+      const recorded = (first: StartRow, ran = true) => {
+        if (existsSync(record)) unlinkSync(record);
+        createRecord(loopsDir(root, data), id, first);
+        if (ran) addRow(path.dirname(record), { row: "running", time: 0 });
+      };
+      recorded(loopStart(id));
+      talked(id);
+      return { id, record, recorded, folder: keep(id) };
+    };
+    type World = ReturnType<typeof world>;
+    // What a resume of the session says, opened as the launch opens it, and let go.
+    const says = (id: string, o: { fork?: boolean; loop?: string } = {}) => {
+      const s = openSaved(own, id, { fork: false, ...o });
+      if ("problem" in s) throw new Error(s.problem);
+      try {
+        return resumed(s, { tools, lead: "fake:a", prompt: SAVED, interactive: true }).lines.map((l) => l.text);
+      } finally {
+        s.release();
+      }
+    };
+
+    it("says so, by the launch and by a window's /resume, with the loop's id, its record and its copy left as they were", () => {
+      const { id, record, folder } = world();
+      const all = () => [read(record), readdirSync(folder, { recursive: true }).sort(), read(path.join(folder, "manifest.json"))];
+      const before = all();
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+      const window = new WindowSessions(own, { project: root, version: "0.8.0", tools: () => tools }, SAVED);
+      const o = window.resume(id, (lead) => lead);
+      if ("problem" in o) throw new Error(o.problem);
+      o.release();
+      expect(o.lines.map((l) => l.text)).toEqual([RESUMED, line(id)]);
+      expect(all()).toEqual(before);
+    });
+
+    it.each<[string, (w: World) => void]>([
+      ["its copy is gone", (w) => renameSync(w.folder, path.join(data, w.id))],
+      ["the copy there names another loop", (w) => {
+        const file = path.join(w.folder, "manifest.json");
+        writeFileSync(file, JSON.stringify({ ...JSON.parse(read(file)), session: randomUUID() }));
+      }],
+      ["the copy's manifest cannot be read", (w) => writeFileSync(path.join(w.folder, "manifest.json"), "{")],
+      ["the loop is finished", (w) => {
+        const rows = [
+          { row: "round", n: 1, id: null, time: 0 }, { row: "check begun", time: 0 }, { row: "check ended", result: { code: 0 }, time: 0 },
+        ] as const;
+        for (const row of rows) addRow(path.dirname(w.record), row);
+      }],
+      ["the loop never ran", (w) => w.recorded(loopStart(w.id), false)],
+      ["the loop had its sandbox off", (w) => w.recorded(loopStart(w.id, "off"))],
+      ["the loop ran in a live link", (w) => w.recorded(loopStart(w.id, "live"))],
+      ["it is a timer loop", (w) => w.recorded(loopStart(w.id, "copy", { every: { shortest: 60_000, longest: null }, typed: [] }))],
+      ["the loop's record is damaged", (w) => writeFileSync(w.record, `${read(w.record)}not a row\n`)],
+      ["the loop's record names another loop", (w) => w.recorded(loopStart(randomUUID()))],
+    ])("does not say so when %s", (_, change) => {
+      const w = world();
+      expect(says(w.id)).toEqual([RESUMED, line(w.id)]);
+      change(w);
+      expect(says(w.id)).toEqual([RESUMED]);
+    });
+
+    it("does not say so of a fork, of a copy opened as the session is held, or to the loop's own resume", () => {
+      const { id } = world();
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+      expect(says(id, { fork: true })).toEqual([RESUMED]);
+      expect(says(id, { fork: false, loop: id })).toEqual([RESUMED]);
+      const lock = openSession(own, id);
+      onTestFinished(() => lock?.release());
+      expect(says(id)).toEqual(["Opened a copy: that session is open in another window.", RESUMED]);
+    });
+
+    // As when the folder was moved to another disk by a link, and that disk is not connected for now (answers.md item 224).
+    it("opens without the line while the folder of copies cannot be listed, and says so once it can", () => {
+      const { id } = world();
+      const [there, away] = [path.join(data, "there"), path.join(data, "away")];
+      renameSync(copies, away);
+      onTestFinished(() => {
+        unlinkSync(copies); // the link alone
+        renameSync(existsSync(there) ? there : away, copies);
+      });
+      symlinkSync(there, copies, "junction");
+      expect(() => copyOfLoop(data, loopsDir(root, data), id)).toThrow("ENOENT");
+      expect(says(id)).toEqual([RESUMED]);
+      renameSync(away, there);
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+    });
+
+    it("is said in a launch with a new copy too, and not of an ordinary session with a copy; the new copy has the launch's id", async () => {
+      const { id } = world();
+      const [plain, launch] = [randomUUID(), randomUUID()];
+      talked(plain);
+      keep(plain);
+      vi.stubEnv("TACHI_DATA_DIR", data);
+      onTestFinished(() => void vi.unstubAllEnvs());
+      const got = await sandboxReady(root, {
+        out: () => {}, err: () => {}, note: () => {}, signal: new AbortController().signal,
+        run: async ([verb]) => ({ code: 0, out: verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "", err: "" }),
+        gitSettings: async () => ({ files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} }),
+      }, { session: launch });
+      expect(got).toMatchObject({ copy: { folder: path.join(copies, launch), manifest: { session: launch } } });
+      expect(says(plain)).toEqual([RESUMED]);
+      expect(says(id)).toEqual([RESUMED, line(id)]);
     });
   });
 
