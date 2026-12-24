@@ -13,15 +13,15 @@ import { Checkpoints } from "./core/checkpoints.js";
 import { dataDir } from "./core/datadir.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
-import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
 import type {
   HandedRow, LoopHow, LoopLimits, LoopOptions, ReadAfresh, RoundHow, Row as LoopRow, SafetyOptions, StartRow,
 } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
-  copyDiscarded, costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT,
-  parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
+  containerStays, copyDiscarded, costAlone, endEvent, keptCopyOf, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished,
+  ONLY_WITH_PRINT, parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -1192,7 +1192,7 @@ export async function sandboxStart(
     waits?: { setup: number; check: number };
     // Whether memory is on at the launch, which names memory_search in the subagents' line (8d plan, steps 23, 27).
     memory?: boolean;
-    // The box's own name, for a loop's copy (executor.ts, BoxOptions).
+    // The box's own name, for a loop's copy (executor.ts, BoxOptions). Over a kept one no box starts without it.
     name?: string;
     // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
     data?: string;
@@ -1201,8 +1201,13 @@ export async function sandboxStart(
 ): Promise<Started | { exit: number }> {
   const run = io.run ?? docker;
   const { copy } = ready;
-  if (copy && "kept" in copy) throw new Error("No box is started over a loop's kept copy yet (release 13a, part 2b, piece 9).");
   const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
+  // Docker's words when a command does not succeed, undefined when it does.
+  const failing = async (args: string[]) => {
+    const got = await run(args).catch((err: Error) => err);
+    if (got !== "missing" && !(got instanceof Error) && got.code === 0) return undefined;
+    return got === "missing" ? NO_DOCKER : got instanceof Error ? errorText(got) : got.err.trim() || `exit code ${got.code}`;
+  };
   const waits = opts.waits ?? { setup: SETUP_LIMIT_MS, check: CHECK_LIMIT_MS };
   await sweepBoxes(run, waits.setup);
   let box: DockerExecutor;
@@ -1247,7 +1252,21 @@ export async function sandboxStart(
     // note, while another process holds it.
     const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(io.note && { say: io.note }) };
     const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels, ...(opts.name !== undefined && { name: opts.name }) };
-    box = await inMergeLock(folder, () => DockerExecutor.start(spec, run), lock);
+    const start = () => DockerExecutor.start(spec, run);
+    // Over a loop's kept copy, under the copy's own lock too, taken first (release 13a plan, R4): asked again whether it is
+    // still the loop's, then any container an earlier run left over it is removed by the name both have. Only Docker's
+    // success, which it also gives when there is none, lets the box start.
+    const again = async (id: string) => {
+      const data = opts.data ?? dataDir();
+      if (typeof copyOfLoop(data, loopsDir(root, data), id) === "string") throw new Error(copyDiscarded(id));
+      if (opts.name === undefined) throw new Error("A box over a loop's kept copy needs a name.");
+      const words = await failing(["rm", "-f", opts.name]);
+      if (words !== undefined) throw new Error(containerStays(id, words));
+      return start();
+    };
+    box = copy && "kept" in copy
+      ? await withLock(copyLock(copy.folder), () => inMergeLock(folder, () => again(copy.manifest.session), lock))
+      : await inMergeLock(folder, start, lock);
   } catch (err) {
     return net ? dropSites(errorText(err), net) : refuse(errorText(err));
   }
@@ -1283,11 +1302,11 @@ export async function sandboxStart(
     );
     if (ending) return dropSites(holdLine(ending), net, box.id);
   }
-  if (copy) {
+  // A kept copy has its repository already.
+  if (copy && !("kept" in copy)) {
     for (const args of commitArgs(copy.branch)) {
-      const made = await run(["exec", "-w", BOX_ROOT, box.id, "git", ...args]).catch((err: Error) => err);
-      if (made !== "missing" && !(made instanceof Error) && made.code === 0) continue;
-      const words = made === "missing" ? NO_DOCKER : made instanceof Error ? errorText(made) : made.err.trim() || `exit code ${made.code}`;
+      const words = await failing(["exec", "-w", BOX_ROOT, box.id, "git", ...args]);
+      if (words === undefined) continue;
       const line = `The sandbox could not make the copy a git repository in the box (${words}).`;
       if (net) return dropSites(line, net, box.id);
       await box.stop();
@@ -1299,10 +1318,12 @@ export async function sandboxStart(
   const shownNetwork = net ? `sites (${count})` : opts.network; // W12
   const tail =
     `network ${shownNetwork}, limits ${memoryText(limits.memory)}, ${limits.cpus} CPUs, ${limits.pids} processes.`;
-  const line = copy
-    ? `Sandbox: copy of ${root} (${files(Object.values(copy.manifest.entries).filter((e) => e.type === "file").length)}, ` +
-      `${(copy.ms / 1000).toFixed(1)} s), ${tail} Your folder is not touched until you review the changes.`
-    : `Sandbox: live link on ${root}, ${tail}`;
+  const what = !copy
+    ? `Sandbox: live link on ${root}`
+    : "kept" in copy
+      ? keptCopyOf(root)
+      : `Sandbox: copy of ${root} (${files(Object.values(copy.manifest.entries).filter((e) => e.type === "file").length)}, ${(copy.ms / 1000).toFixed(1)} s)`;
+  const line = `${what}, ${tail}${copy ? " Your folder is not touched until you review the changes." : ""}`;
   return {
     box,
     root: BOX_ROOT,

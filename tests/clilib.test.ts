@@ -5606,7 +5606,7 @@ describe("a named box: the launch's start", () => {
   });
 });
 
-// Release 13a, the plan of its part 2b, piece 8: a launch over the copy a loop left, in place of a new one.
+// Release 13a, the plan of its part 2b, pieces 8 and 9: a launch over the copy a loop left, in place of a new one.
 describe("a kept copy", () => {
   const ID = "4be0c1d2-6f3a-4b5c-8d7e-9fa0b1c2d3e4";
   const DISCARDED = `Loop ${ID} cannot be carried on: its copy was discarded.`;
@@ -5698,11 +5698,16 @@ describe("a kept copy", () => {
     expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [DISCARDED], []]);
   });
 
-  it("is not called discarded when it cannot be looked for: the launch ends with the system's own words", async () => {
+  // What can stand in the place of the folder of copies when it cannot be looked into.
+  const AWAY: [string, (copies: string) => void][] = [
+    ["a file", (copies) => writeFileSync(copies, "a file in the folder's place\n")],
+    ["a link whose place is away", (copies) => symlinkSync(`${copies}-nowhere`, copies, "junction")],
+  ];
+  it.each(AWAY)("is not called discarded when %s is where the copies were: the launch ends with the system's own words", async (_, put) => {
     const w = await world();
     const copies = path.dirname(w.folder);
     renameSync(copies, `${copies}-away`);
-    writeFileSync(copies, "a file in the folder's place\n");
+    put(copies);
     let words = "";
     try {
       readdirSync(copies, { withFileTypes: true });
@@ -5714,14 +5719,181 @@ describe("a kept copy", () => {
     expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [words], []]);
   });
 
-  it("starts no box yet", async () => {
+  // Piece 9: the box's start over that copy. `answer` speaks for Docker first; what it leaves is answered as by a Docker
+  // where all goes well, a sites launch's network and proxy included.
+  const NAME = `tachikoma-loop-${ID}`;
+  const SITES = [{ name: "github.com", port: 443 }];
+  type Answer = (args: string[]) => ReturnType<DockerRun> | undefined;
+  const failed = (err: string, code = 1) => Promise.resolve({ code, out: "", err });
+  const byName = (args: string[]) => args[0] === "rm" && args.includes(NAME);
+  const starting = async (w: Awaited<ReturnType<typeof world>>, network: "off" | "sites" = "off", answer: Answer = () => undefined, fresh = false) => {
+    const { got: ready } = await w.kept();
+    if ("exit" in ready) throw new Error("the launch stopped");
+    if (fresh) ready.copy = { folder: w.folder, manifest: w.manifest, ms: 0 };
+    const mergeLock = mergeLockFile(path.join(w.folder, "work"), w.data);
+    // Everything on disk, but for the folder the merge locks are kept in; a lock left behind would show.
+    const disk = () => w.all().filter(([file]) => file !== path.dirname(mergeLock));
+    const before = disk();
+    const calls: { args: string[]; locks: string }[] = [];
+    const run: DockerRun = async (args, opts) => {
+      const locks = [...(existsSync(`${w.folder}.lock`) ? ["copy"] : []), ...(existsSync(mergeLock) ? ["merge"] : [])].join(" and ");
+      calls.push({ args, locks });
+      const said = answer(args);
+      if (said) return said;
+      const [verb, sub] = args;
+      if (verb === "info") return ok(JSON.stringify({ NCPU: 24, MemTotal: 33518923776, SecurityOptions: [], MemoryLimit: true, CpuCfsQuota: true, PidsLimit: true }));
+      if (verb === "run") return ok("b0x\n");
+      if (verb === "inspect") return ok(args[2]!.startsWith("{{(index") ? "172.23.0.2\n" : "true\n"); // the proxy's address, or that the box runs
+      if (verb === "exec" && args.at(-1)!.startsWith("node -e")) return ok("v24.22.2 function");
+      if (verb === "logs" && sub === "--follow") opts?.line?.('{"port":40103}'); // which stops the follow at once
+      return ok();
+    };
+    const lines: string[] = [];
+    const notes: string[] = [];
+    const start = (named: { name?: string } = { name: NAME }) =>
+      sandboxStart(
+        w.root,
+        ready,
+        { network, sites: SITES, limits: undefined, session: ID, waits: { setup: 1000, check: 1000 }, data: w.data, ...named },
+        { err: (l) => lines.push(l), note: (l) => notes.push(l), run },
+      );
+    // Refused in the start's own way: one line, exit code 1, no box started, a sites launch's network taken down, and
+    // everything on disk as it was before (`now`, for a test that changes it on the way).
+    const refused = async (line: string | RegExp, now = () => before) => {
+      expect(await start()).toEqual({ exit: 1 });
+      expect(lines).toEqual([typeof line === "string" ? line : expect.stringMatching(line)]);
+      expect(calls.filter((c) => c.args[0] === "run" && !c.args.includes("/proxy/proxy.cjs"))).toEqual([]);
+      const net = calls.find((c) => c.args[1] === "create")?.args.at(-1);
+      expect(net === undefined).toBe(network === "off");
+      const removed = calls.map((c) => c.args.join(" ")).filter((c) => /^(rm|network rm)/.test(c) && !c.includes(NAME));
+      expect(removed).toEqual(net === undefined ? [] : [expect.stringMatching(/^rm -f tachikoma-proxy-/), `network rm ${net}`]);
+      expect(disk()).toEqual(now());
+    };
+    return { ready, start, refused, calls, lines, notes, disk, before, mergeLock };
+  };
+
+  it("gets its box as a new copy does, with no git step, once the loop's container is removed by name under both locks", async () => {
     const w = await world();
-    const { got } = await w.kept();
-    if ("exit" in got) throw new Error("the launch stopped");
-    const calls: string[][] = [];
-    const run: DockerRun = async (args) => (calls.push(args), ok());
-    await expect(sandboxStart(w.root, got, { network: "off", limits: undefined, session: ID, data: w.data }, { err: () => {}, run })).rejects.toThrow("piece 9");
-    expect(calls).toEqual([]);
+    const fresh = await starting(w, "off", undefined, true);
+    const s = await starting(w);
+    for (const it of [fresh, s]) {
+      const got = await it.start();
+      if ("exit" in got) throw new Error(it.lines.join("\n"));
+      onTestFinished(async () => void (await got.box.stop()));
+      expect(got.copy).toBe(it.ready.copy);
+      expect(got.lines[0]).toBe(
+        it === fresh
+          ? `Sandbox: copy of ${w.root} (1 file, 0.0 s), network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`
+          : `Sandbox: the loop's kept copy of ${w.root}, network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`,
+      );
+      expect([it.lines, it.notes]).toEqual([[], []]);
+      expect(it.disk()).toEqual(it.before);
+    }
+    const locked = s.calls.filter((c) => c.locks !== "");
+    expect(locked.map((c) => c.locks)).toEqual(locked.map(() => "copy and merge"));
+    expect(locked[0]!.args).toEqual(["rm", "-f", NAME]);
+    expect(locked[1]!.args.slice(0, 7)).toEqual(["run", "-d", "--pull", "never", "--init", "--name", NAME]);
+    // Each command in the box has an id of its own.
+    const others = (calls: { args: string[] }[]) =>
+      calls.map((c) => c.args).filter((args) => !byName(args) && !args.includes("git")).map((args) => args.join(" ").replace(/tachikoma-[\da-f]{8}-[-\da-f]{27}/g, "<id>"));
+    expect(others(s.calls)).toEqual(others(fresh.calls));
+    expect([fresh, s].map((it) => it.calls.filter((c) => c.args.includes("git")).length)).toEqual([3, 0]);
+  });
+
+  const CONTAINER = (docker: string) =>
+    `Loop ${ID} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
+  describe.each(["off", "sites"] as const)("with the network %s", (network) => {
+    it.each<[string, () => ReturnType<DockerRun>, string]>([
+      ["is answered with an error", () => failed("Error response from daemon: made up\n"), "Error response from daemon: made up"],
+      ["is answered with an exit code alone", () => failed("", 3), "exit code 3"],
+      ["finds no docker any more", async () => "missing", "no docker program is on PATH any more"],
+      ["cannot be run", () => Promise.reject(new Error("spawn made up")), "spawn made up"],
+    ])("starts nothing when the removal by name %s", async (_, answer, words) => {
+      const s = await starting(await world(), network, (args) => (byName(args) ? answer() : undefined));
+      await s.refused(CONTAINER(words));
+      expect(s.calls.filter((c) => byName(c.args))).toHaveLength(1);
+    });
+
+    it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void, RegExp | undefined]>([
+      ["another loop's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" })), undefined],
+      ["another project's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, root: w.data })), undefined],
+      ["gone", (w) => renameSync(w.folder, `${w.folder}-away`), undefined],
+      ...AWAY.map(([what, put]): [string, (w: Awaited<ReturnType<typeof world>>) => void, RegExp] => [
+        `not to be looked for, with ${what} where the copies were`,
+        (w) => (renameSync(path.dirname(w.folder), `${path.dirname(w.folder)}-away`), put(path.dirname(w.folder))),
+        /^E[A-Z]+: /,
+      ]),
+    ])("removes and starts nothing over a copy that has become %s since it was first looked at", async (_, change, words) => {
+      const w = await world();
+      let changed: ReturnType<typeof w.all> = [];
+      // As Docker's room is asked for, before the locks.
+      const s = await starting(w, network, (args) => void (args[0] === "info" && (change(w), (changed = s.disk()))));
+      await s.refused(words ?? DISCARDED, () => changed);
+      expect(s.calls.filter((c) => byName(c.args))).toEqual([]);
+    });
+
+    it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void, string | RegExp]>([
+      ["another loop's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" })), DISCARDED],
+      ["out of reach, its folder of copies a link whose place is away", (w) => {
+        const copies = path.dirname(w.folder);
+        renameSync(copies, `${copies}-away`);
+        AWAY[1]![1](copies);
+      }, /^ENOENT: .*scandir/],
+    ])("is looked at again only once both locks are held, and refused when it has become %s", async (_, change, words) => {
+      const w = await world();
+      const s = await starting(w, network);
+      mkdirSync(path.dirname(s.mergeLock));
+      writeFileSync(s.mergeLock, String(process.ppid)); // running, and not this process
+      // The copy's own lock goes with its folder when that is moved.
+      const bare = (all: ReturnType<typeof s.disk>) => all.filter(([file]) => !file!.endsWith(`${ID}.lock`));
+      let changed: ReturnType<typeof s.disk> = [];
+      const refused = s.refused(words, () => (expect(bare(s.disk())).toEqual(changed), s.disk()));
+      await vi.waitFor(() => expect(s.notes).toEqual([mergeUnderWay(path.join(w.folder, "work"))]));
+      expect(existsSync(`${w.folder}.lock`)).toBe(true);
+      change(w);
+      unlinkSync(s.mergeLock);
+      changed = bare(s.disk());
+      await refused;
+      expect(s.calls.filter((c) => byName(c.args))).toEqual([]);
+    });
+  });
+
+  it("gets no box without the container's name, which Docker keeps a second box off the copy by", async () => {
+    const s = await starting(await world());
+    expect(await s.start({})).toEqual({ exit: 1 });
+    expect(s.calls.filter((c) => c.args[0] === "rm" || c.args[0] === "run")).toEqual([]);
+  });
+
+  it("ends as any launch when the box has no node, the box removed and the copy as it was", async () => {
+    const s = await starting(await world(), "off", (args) => (args.at(-1)!.startsWith("node -e") ? failed("bash: line 1: node: command not found\n", 127) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual(["The sandbox's image has no node, which Tachikoma's file tools need in the box."]);
+    expect(s.calls.map((c) => c.args).filter((args) => args[0] === "rm")).toEqual([["rm", "-f", NAME], ["rm", "-f", "b0x"]]);
+    expect(s.disk()).toEqual(s.before);
+  });
+
+  it("ends as any launch when the sites check fails, with all that was made taken down and the copy as it was", async () => {
+    const s = await starting(await world(), "sites", (args) => (args[1] === "inspect" ? Promise.resolve(ok("[null]")) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual([expect.stringMatching(/^The sandbox's allowed sites cannot be held on this machine: the check could not run/)]);
+    const net = s.calls.find((c) => c.args[1] === "create")!.args.at(-1)!;
+    const removed = s.calls.map((c) => c.args.join(" ")).filter((c) => /^(rm|network rm)/.test(c));
+    expect(removed).toEqual([`rm -f ${NAME}`, "rm -f b0x", expect.stringMatching(/^rm -f tachikoma-proxy-/), `network rm ${net}`]);
+    expect(s.disk()).toEqual(s.before);
+  });
+
+  it("is refused with Docker's words while an earlier start still has the name, and a second call works", async () => {
+    let taken = true;
+    const conflict = `docker: Error response from daemon: Conflict. The container name "/${NAME}" is already in use (made up).`;
+    const s = await starting(await world(), "off", (args) => (args[0] === "run" && taken ? ((taken = false), failed(`${conflict}\n`, 125)) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual([`The sandbox could not start: ${conflict}`]);
+    expect(s.disk()).toEqual(s.before);
+    const got = await s.start();
+    if ("exit" in got) throw new Error(s.lines.join("\n"));
+    onTestFinished(async () => void (await got.box.stop()));
+    expect(s.calls.map((c) => c.args).filter((args) => args[0] === "rm" || args[0] === "run").map((args) => args[0])).toEqual(["rm", "run", "rm", "run"]);
+    expect(s.disk()).toEqual(s.before);
   });
 });
 
