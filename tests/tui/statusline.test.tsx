@@ -381,6 +381,31 @@ describe("StatusLine's fit", () => {
     expect(lineAt(59, busy, SEGMENTS)).toBe(`${first}\n${second} | ⏱ 14m | 1 running`);
   });
 
+  // The user's "Keep it visible" (release 13a, answers.md item 371): in a narrow window every other part but `lead` and
+  // `mode` gives way to the loop's.
+  it.each([
+    ["a running loop with a request limit", { errors: 0, budget: snap({ requests: { used: 3, max: 50 } }), loop: { round: 2, max: 5 } }, [
+      " lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left | 12.3k in / 678 out",
+      " $0.42 | 3 of 50 requests | perm ask | Agent Harness git:(main) | loop 2 of 5",
+    ]],
+    ["a waiting loop with an error", { errors: 1, loop: { nextIn: 12 * 60_000 } }, [
+      " lead anthropic:claude-opus-5-5 | █████░░░░░ 50% left | 12.3k in / 678 out",
+      " $0.42 | perm ask | 1 error | Agent Harness git:(main) | loop: next in 12m",
+    ]],
+  ])("keeps %s in 80 columns, on two rows", (_, o, shown) => {
+    expect(lineAt(80, { ...info, ...o }, SEGMENTS).split("\n")).toEqual(shown);
+  });
+
+  it("drops the loop before `lead` and `mode` wherever it is listed, and puts back what fits without it", () => {
+    const i: StatusInfo = { ...info, mode: "never" };
+    const waiting = { ...i, loop: { nextIn: 90 * 60_000 } }; // 34 columns with the mode
+    expect(lineAt(34, waiting, SEGMENTS)).toBe(" lead anthropic:claude-opus-5-5\n perm never | loop: next in 1h30m");
+    expect(lineAt(33, waiting, SEGMENTS)).toBe(" lead anthropic:claude-opus-5-5\n 12.3k in / 678 out | perm never");
+    expect(lineAt(33, waiting, SEGMENTS)).toBe(lineAt(33, i, SEGMENTS)); // as with no loop
+    for (const segments of [["loop", "lead", "cost", "mode"], ["lead", "loop", "cost", "mode"]] satisfies Segment[][])
+      expect(lineAt(33, waiting, segments)).toBe(" lead anthropic:claude-opus-5-5\n $0.42 | perm never");
+  });
+
   // The user's "Stay two rows" (release 12a, answers.md item 62): the App keeps a second row once it was needed, until
   // the width changes, and the line draws it blank when its parts fit on one.
   it("draws a blank second row when given two rows and its parts fit on one, and one row otherwise", () => {

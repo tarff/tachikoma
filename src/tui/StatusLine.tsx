@@ -201,7 +201,8 @@ function zero(s: LineSegment, i: StatusInfo): boolean {
 // One line, `columns` wide at most, or two when one is too short (the user's "Wrap to two lines", release 12a, answers.md
 // item 61): each line takes as many parts as fit, in the list's order, the rest going on to the second, broken only
 // between parts; a part too long even alone has a line of its own. Too long for two lines, parts drop from the end of
-// the list one at a time, `lead` and `mode` last (TUI design pass, Task 10), and then each dropped part that fits again is
+// the list one at a time, `loop` once only `lead` and `mode` are left beside it (the user's "Keep it visible", release
+// 13a, answers.md item 371), those two last (TUI design pass, Task 10), and then each dropped part that fits again is
 // put back, in the list's order (the user's "Put back what fits", 2026-11-14). The App counts the lines it is given
 // here as the status line's rows (layout.ts, frame); with no part to show, one line still, empty as before.
 export function statusLines(info: StatusInfo, segments: Segment[], columns: number, { look, palette }: Theme): LineSegment[][] {
@@ -230,7 +231,8 @@ export function statusLines(info: StatusInfo, segments: Segment[], columns: numb
   const fits = () => lines().length <= 2;
   const keptLongest = (s: LineSegment) => s === "lead" || s === "mode"; // dropped only once no other part is left
   while (on.filter(Boolean).length > 1 && !fits()) {
-    const n = on.findLastIndex((o, m) => o && !keptLongest(listed[m]!));
+    let n = on.findLastIndex((o, m) => o && !keptLongest(listed[m]!) && listed[m] !== "loop");
+    if (n === -1) n = on.findLastIndex((o, m) => o && !keptLongest(listed[m]!)); // the loop's, wherever it is listed
     on[n === -1 ? on.lastIndexOf(true) : n] = false;
   }
   // None put back while `lead` or `mode` is out, so they still go last.
