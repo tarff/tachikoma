@@ -278,7 +278,9 @@ export const removeWriter = removeCopy;
 // under the loop's id with no record at all counts for nothing when it has no log or its newest one ended, as a removal
 // cut short leaves it (the record is there before a merge begins); and one so filed whose log cannot be read is such an
 // error whatever its record names.
-// `cleanUp`, with `owns`: the clean-up of old loops asks (loopExpiry.ts; part 2b, piece 37), which never waits for a lock.
+// `cleanUp`, with `owns`: the clean-up of old loops asks (loopExpiry.ts; part 2b, piece 37), which never waits for a lock and
+// says nothing. So only merges into that loop's copy are repaired: another session's folders, and a merge of the loop's own
+// into any other folder, the project above all, are left for the launch's own repair, which says what it did.
 export async function recoverWriters(
   o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; owns?: string; cleanUp?: boolean } = {},
 ): Promise<Repaired> {
@@ -317,7 +319,7 @@ export async function recoverWriters(
       size = mine.size;
       for (const c of all) if ([...mine].some((m) => isParent(m, c) || isParent(c, m))) mine.add(c);
     }
-    copies = all.filter((c) => mine.has(c) || !alive(c.record.pid));
+    copies = all.filter((c) => mine.has(c) || (!o.cleanUp && !alive(c.record.pid)));
     if (!copies.length) return answer();
     await sweepBoxes(run);
   } catch (err) {
@@ -361,6 +363,10 @@ export async function recoverWriters(
     for (const name of await copiesOf(c, data)) {
       if (name === owns) mine.add(c), open.add(c.folder); // a log first readable, or first there, only now
       else if (!held.has(name) && (await loopLock(name, data)) !== undefined) return undefined;
+    }
+    if (o.cleanUp) {
+      const log = await newestLog(c.folder).catch(() => undefined);
+      if (log && !log.ended && copyAt(realPath(log.target), data) !== owns) return undefined;
     }
     const got = await (mine.has(c) ? recoverOnce(c) : recoverMerge(c.folder, { ...lock, run }));
     const { id } = c.record;
