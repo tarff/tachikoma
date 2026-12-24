@@ -1,6 +1,10 @@
 import { lstatSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
+import { copyOfLoop, retireCopy } from "../sandbox/copies.js";
+import type { DockerRun } from "../sandbox/docker.js";
+import { SETUP_LIMIT_MS } from "../sandbox/executor.js";
+import { recoverWriters } from "../sandbox/writerCopy.js";
 import { listed } from "./datadir.js";
 import { loopIds, readById } from "./loopCommand.js";
 import { lockFolder, makeAndTake, recordFolder, roundFolder } from "./loopLock.js";
@@ -27,6 +31,46 @@ export interface Removals {
 export function removeOld(folder: string, held: OsLock, removals: Removals = { record: unlinkSync, rest: removeRecord }): void {
   removals.record(recordFile(folder));
   removals.rest(folder, held);
+}
+
+// The step for an old loop that has a copy, made anew for each run of the clean-up, on the same data folder. A subagent's
+// merge into the copy that was cut short is undone first, by the loop's owner; then the copy goes when it has nothing to
+// review and stays when it has; and only then the loop's folder goes. A copy that is not this loop's, a repair that leaves
+// anything but a clear copy, and a copy that could not be retired each leave the loop whole, for a later launch. A command
+// Docker has not answered after `limitMs` is stopped, and Docker is asked nothing more in that run (the user's decision,
+// answers.md item 252): loops with a copy are then left, those whose copy is gone are not. `removals`: only tests give any.
+export function copyStep(
+  data: string, docker: DockerRun, limitMs = SETUP_LIMIT_MS, removals: { copy?: (folder: string) => Promise<void>; old?: Removals } = {},
+): CopyStep {
+  const run = until(docker, limitMs);
+  return async (loops, id, held) => {
+    const its = copyOfLoop(data, loops, id);
+    if (its === "notThisLoops") return;
+    if (its !== "none") {
+      const { loop } = await recoverWriters({ data, run, owns: id });
+      if (loop?.kind !== "clear") return;
+      if ((await retireCopy(data, loops, id, run, removals.copy)) === "failed") return;
+    }
+    removeOld(recordFolder(loops, id), held, removals.old);
+  };
+}
+
+// `docker`, each command stopped after `limitMs`, and none started once one was stopped, by this limit or its caller's. Both
+// reject, as "missing" would say that Docker is not installed, and so that no box runs.
+function until(docker: DockerRun, limitMs: number): DockerRun {
+  let over = false;
+  return async (args, opts = {}) => {
+    if (over) throw new Error("Docker did not answer in time");
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(), limitMs);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, limit.signal]) : limit.signal;
+    try {
+      return await docker(args, { ...opts, signal });
+    } finally {
+      clearTimeout(timer);
+      over ||= signal.aborted;
+    }
+  };
 }
 
 const DAY = 24 * 60 * 60 * 1000; // as the sweep's
