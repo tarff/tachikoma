@@ -1686,10 +1686,9 @@ export class Session {
     }
     // A typed turn, under its prompt's number (Q4), for the saver (8d plan, step 22).
     if (prompt && this.opts.memory) this.#turnNow = { n: prompt.n, typed: words, texts: [] };
-    // A typed skill's text goes before a note given with the typed line, a timer loop's round's alone, so the note does not
-    // run into it (release 13a plan, part 2a; the user's choice).
-    const noteAt = typed.findIndex((p) => p.type === "text" && p.from === "note");
-    const lineEnd = noteAt === -1 ? typed.length : noteAt;
+    // A typed skill's text goes right after the typed line, its last part that is no note, so a loop's notes before and
+    // after the line do not run into it (release 13a plan, parts 2a and 2b; the user's choice).
+    const lineEnd = typed.findLastIndex((p) => !(p.type === "text" && p.from === "note")) + 1;
     const own: Part[] = [...typed.slice(0, lineEnd), ...expanded, ...typed.slice(lineEnd), ...(supplied ?? []), ...prompted, ...expansion, ...this.#waiting()];
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's

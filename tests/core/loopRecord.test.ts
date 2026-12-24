@@ -151,7 +151,7 @@ describe("a loop's record: its rows", () => {
       start({ rounds: 5, time: 1000, requests: 9, cost: D }, { name: "tests", options: FULL }), RUNNING, begun(1), ...both,
       CHECK, { row: "check interrupted", how: "time", time: 7 }, CHECK, { row: "check ended", result: { signal: "SIGTERM" }, time: 8 },
       { row: "time", time: 9 }, { row: "ended", how: "rounds", time: 9 },
-      { row: "running again", limits: { ...NO_LIMITS, rounds: 8 }, time: 9 }, begun(2), CHECK, checked(1), { row: "expiring" },
+      { row: "running again", limits: { ...NO_LIMITS, rounds: 8 }, time: 9 }, begun(2), CHECK, checked(1),
     ];
     const every: Row[] = [
       start({}, { repeat: { every: { shortest: 600_000, longest: 7_200_000 }, typed: ["lead", "memory"] } }), RUNNING, begun(1, "r1"),
@@ -237,6 +237,15 @@ describe("a loop's record: its rows", () => {
       expect(() => addRow(folder, CHECK), damaged).toThrow("line 4: ");
       expect(text(folder)).toBe(damaged);
     }
+  });
+
+  it('refuses an "expiring" row, once planned and never written, as any row it does not know, and keeps it', () => {
+    const folder = record(start(), RUNNING);
+    const damaged = `${text(folder)}{"row":"expiring"}\n`;
+    put(folder, damaged);
+    expect(() => readLoop(folder)).toThrow("line 3: not a row of this record");
+    expect(() => addRow(folder, begun(1))).toThrow("line 3: not a row of this record");
+    expect(text(folder)).toBe(damaged);
   });
 
   it("takes a last line with zeros in it for a torn one, as a power cut can leave a row that crosses a block", () => {
@@ -497,7 +506,7 @@ describe("a loop's record: what it adds up to", () => {
   });
 
   it("takes the time of the last row that gives one", () => {
-    expect(folded(start(), RUNNING, { row: "time", time: 40 }, { row: "ended", how: "stopped", time: 50 }, { row: "expiring" }).used.time).toBe(50);
+    expect(folded(start(), RUNNING, { row: "time", time: 40 }, { row: "ended", how: "stopped", time: 50 }).used.time).toBe(50);
   });
 
   it("adds a round's totals once, though a second row names the round", () => {
@@ -556,7 +565,6 @@ describe("a loop's record: its state after each row", () => {
       [CHECK, ["unfinished", 1, 2, "cutOff"]],
       [checked(0), ["finished", 2, 3, "cutOff"]],
       [{ row: "time", time: 2 }, ["finished", 2, 3, "cutOff"]], // whatever follows
-      [{ row: "expiring" }, ["expiring", 2, 3, "cutOff"]],
     ] as [Later, unknown[]][]) {
       addRow(folder, row);
       expect([row.row, now()]).toEqual([row.row, want]);
