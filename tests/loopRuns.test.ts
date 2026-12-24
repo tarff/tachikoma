@@ -2938,3 +2938,109 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     });
   });
 });
+
+// A loop nobody has touched for the days a saved session is kept goes at a launch, just before the launch's sweep of old
+// sessions, which then takes its conversation (release 13a, part 2b, piece 32).
+describe("old loops at a launch", { timeout: 60_000 }, () => {
+  const HI = [...LEAD, "-p", "hi"];
+  const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
+  const recordOf = (h: Harness, id: string) => recordFile(recordFolder(loops(h), id));
+  const conversationOf = (h: Harness, id: string) => path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`);
+  const there = (h: Harness, id: string) => [recordOf(h, id), conversationOf(h, id)].map((file) => existsSync(file));
+  // The last change of these files, made 31 days before now: a day more than is kept when nothing is set.
+  const aged = (files: string[]) => {
+    const then = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000);
+    for (const file of files) utimesSync(file, then, then);
+  };
+  // An old until-done loop out of rounds, with the sandbox off unless the words given say otherwise.
+  const oldLoop = async (h: Harness, ...words: string[]) => {
+    const r = h.tachi([...LEAD, "-p", "fix it", "--max-rounds", "1", ...(words.length ? words : ["--sandbox", "off", "--until", hostCheck(h, 1, 1)])]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    aged([recordOf(h, id), conversationOf(h, id)]);
+    return id;
+  };
+  // Every file under this folder, with its bytes and its time.
+  const tree = (folder: string) =>
+    readdirSync(folder, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.join(e.parentPath, e.name))
+      .map((file) => [file, statSync(file).mtimeMs, readFileSync(file, "latin1")]);
+
+  // The days are the settings file's when it gives them, for both: a conversation of no loop, as old, goes with them. Swept first,
+  // the loop's own would stay, as it still had its loop.
+  it("expiry: an old loop and its conversation go at the next launch", async () => {
+    const h = await harness();
+    const id = await oldLoop(h);
+    const other = conversationOf(h, "no-loops");
+    writeFileSync(other, "");
+    aged([other]);
+    settings(h, { cleanupPeriodDays: 32 });
+    expect([await answer(h.tachi(HI)), there(h, id), existsSync(other)]).toEqual([[0, "done\n", ""], [true, true], true]);
+    writeFileSync(path.join(settingsDir(h.home), SETTINGS), "{}");
+    expect([await answer(h.tachi(HI)), there(h, id), existsSync(other), records(h)]).toEqual([[0, "done\n", ""], [false, false], false, []]);
+  });
+
+  it("expiry: an old loop being resumed is not removed by its own launch", async () => {
+    const h = await harness();
+    const id = await oldLoop(h);
+    const sessions = oldSessions(h, id);
+    const r = h.resume([id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
+    expect([there(h, id), left(h).state.roundsUsed, sessions.kept()]).toEqual([[true, true], 2, [`${id}.jsonl`]]); // so the sweep ran
+  });
+
+  // The copy goes too when it has nothing to review, which takes Docker: without it the loop is left whole for a later launch.
+  it("expiry: an old loop with a copy", async () => {
+    const h = await harness();
+    boxCheck(h, 1);
+    const id = await oldLoop(h, "--sandbox", "copy", "--until", "CHECK it");
+    const rm = ["rm", "-f", `tachikoma-loop-${id}`];
+    const asked = h.calls().length;
+    h.box("missing");
+    expect([await answer(h.tachi(HI)), there(h, id), copies(h)]).toEqual([[0, "done\n", ""], [true, true], [id]]);
+    rmSync(path.join(h.top, "box", "missing"));
+    expect([await answer(h.tachi(HI)), there(h, id), copies(h)]).toEqual([[0, "done\n", ""], [false, false], []]);
+    expect(h.calls().slice(asked).filter((c) => c[0] === "rm")).toEqual([rm, rm]);
+  });
+
+  it("expiry: a launch goes on when the clean-up cannot work", async () => {
+    const h = await harness();
+    blocked(path.join(h.data, "loops"));
+    expect(await answer(h.tachi(HI))).toEqual([0, "done\n", ""]);
+    expect(readFileSync(path.join(h.data, "loops"), "utf8")).toBe("in the way");
+  });
+
+  // Those that end before the sweep of old sessions, as they do before the clean-up: one whose words are not good among them.
+  it("expiry: a command that sweeps no sessions cleans up no loops", async () => {
+    const h = await harness();
+    const id = await oldLoop(h);
+    const before = [tree(recordFolder(loops(h), id)), tree(sessionsDir(h.proj, h.data))];
+    for (const [code, ...words] of [
+      [0, "--help"], [0, "loop"], [1, "loop", "resume", "none-such"], [0, "review"], [1, "--no-such-flag"], [1, ...HI, "--mode", "none-such"],
+      [1, ...HI, "--until", "CHECK it"], [1, "-p", "hi", "--no-memory"],
+    ] as [number, ...string[]][]) {
+      const r = h.tachi(words);
+      expect([await r.closed, tree(recordFolder(loops(h), id)), tree(sessionsDir(h.proj, h.data))], words.join(" ")).toEqual([code, ...before]);
+    }
+  });
+
+  // What a clean-up cut off between its two removals leaves: a round that spent the loop's one request, and no record that
+  // says so. The files are old, so it is not their age that keeps them.
+  it("expiry: a clean-up cut after the record went gives no fresh allowance", async () => {
+    const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
+    const first = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-requests", "1", "-p", "look"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id, state } = left(h);
+    const round = readRound(roundFolder(loops(h), id, state.uncounted[0]!));
+    await kill(first);
+    await h.until(() => expect(alive((round as { pid: number }).pid)).toBe(false));
+    rmSync(recordOf(h, id));
+    const folder = recordFolder(loops(h), id);
+    aged(tree(folder).map(([file]) => file as string));
+    const before = tree(folder);
+    expect(before.map(([file]) => path.basename(file as string))).toEqual(["record.jsonl"]); // the round's
+    expect(await answer(h.resume([id]))).toEqual([1, "", `${noSuchLoop(id)}\n`]);
+    expect([tree(folder), h.sent.length]).toEqual([before, 1]);
+    expect(await loopCommand(h)).toEqual([0, `${NO_LOOPS}\n`, ""]);
+    expect([await answer(h.tachi(HI)), tree(folder), h.sent.length]).toEqual([[0, "done\n", ""], before, 2]);
+  });
+});

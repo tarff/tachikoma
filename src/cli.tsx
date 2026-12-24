@@ -90,6 +90,7 @@ import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
 import { countRounds, listLoops, loopArgs, repairRefusal, type TakenOver, takeOver } from "./core/loopCommand.js";
+import { copyStep, expireLoops } from "./core/loopExpiry.js";
 import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
@@ -732,7 +733,12 @@ if (bashLine) console.error(gray(bashLine));
 // here: a lock this process holds would look like an earlier process's, left behind, to a sweep that names it by another
 // path. The sweep and the sessions folder take their paths from one data folder string.
 const data = dataDir();
-for (const line of sweep(data, loaded.settings.cleanupPeriodDays ?? KEEP_DAYS, new Date())) console.error(gray(line));
+const [keepDays, sweptAt] = [loaded.settings.cleanupPeriodDays ?? KEEP_DAYS, new Date()];
+// The loops left unchanged as long go first, so that the sweep finds each one's conversation an ordinary one, and before the
+// launch's own repair of merges (below), which says what it undoes. Nothing is said here, and what fails is left for a later
+// launch (release 13a, part 2b, piece 32; loopExpiry.ts).
+await expireLoops(data, keepDays, sweptAt, copyStep(data, docker)).catch(() => {});
+for (const line of sweep(data, keepDays, sweptAt)) console.error(gray(line));
 const sessions = sessionsDir(root, data);
 let chosen = carried?.loop.start.id;
 if (parsed.continue || parsed.resume !== undefined) {
