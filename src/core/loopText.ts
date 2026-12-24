@@ -96,11 +96,12 @@ export const STILL_FAILS = "The check still fails, so the loop stopped.";
 export const checkNotCompleted = (error: string) => `The check could not be completed: ${error}`;
 export const checkMayRun = (error: string) => `The check may still be running: ${error}`;
 
-// W20, with the limit that ran out when one ended the loop; the flag's value is printed as written, as in W29.
+// W20, with the limit that ran out when one ended the loop; the flag's value is printed as written, as in W29. The command
+// ends the line, here and in W35, so that it can be copied to the end of the line.
 export function notFinished(name: string, ranOut?: LoopLimit): string {
   const value = { rounds: "<n>", time: "<time>", requests: "<n>", cost: "<dollars>" };
-  const raise = ranOut ? ` (raise the limit that ran out, such as ${LIMIT_FLAGS[ranOut]} ${value[ranOut]})` : "";
-  return `This loop did not finish. Carry it on with: tachi loop resume ${name}${raise}`;
+  const how = ranOut ? `To carry it on, raise the limit that ran out by adding ${LIMIT_FLAGS[ranOut]} ${value[ranOut]}` : "Carry it on with";
+  return `This loop did not finish. ${how}: tachi loop resume ${name}`;
 }
 
 export const recordNotWritten = (error: string) =>
@@ -194,7 +195,7 @@ export const onHold = (name: string) =>
 // W35: the figures and the example come already written, as the flag's own value is written.
 export const nothingLeft = (name: string, limit: LoopLimit, used: string, max: string, example: string) =>
   `Loop ${name} has no ${limit === "cost" ? "money" : limit} left (${used} of ${max}); raise the limit to carry it on, ` +
-  `such as tachi loop resume ${name} ${LIMIT_FLAGS[limit]} ${example}.`;
+  `such as: tachi loop resume ${name} ${LIMIT_FLAGS[limit]} ${example}`;
 
 // Those figures for one limit, from amounts as its flag's parser gives them (counts, milliseconds, units of a dollar).
 // The example is the used figure as shown plus the limit again, rounded up to the unit that figure is shown in

@@ -931,7 +931,7 @@ describe("a loop's end", () => {
   ] as const)("is 3 when a limit ended it (%s), W20 naming its flag", (candidate, flag, word) => {
     const r = ending({ candidate });
     expect(r).toMatchObject({ code: 3, said: [notFinished(ID, candidate)], told: [candidate] });
-    expect(r.said[0]).toContain(`such as ${flag})`);
+    expect(r.said[0]).toContain(` by adding ${flag}: `);
     expect(r.events).toEqual([{ ended: word, resume: ID }]);
   });
 
@@ -1067,7 +1067,7 @@ describe("a loop's end", () => {
               const given = { candidate, pressed, end, limit, ...(blocked && { blocked }) };
               const r = ending(given);
               const [event, ...more] = r.events as { ended: string; resume?: string }[];
-              const last = r.said.at(-1)?.startsWith(W20) ?? false;
+              const last = r.said.at(-1)?.startsWith("This loop did not finish. ") ?? false;
               expect({ given, code: r.code, more, resume: event!.resume }).toEqual({
                 given, code: codes[event!.ended], more: [], resume: last ? ID : undefined,
               });
@@ -1144,7 +1144,7 @@ describe("a timer loop's end", () => {
   ] as const)("is 3 when a limit cut a round short (%s), W20 naming its flag, whether or not a round failed", (candidate, flag) => {
     for (const failed of [false, true]) {
       const line = notFinished(ID, candidate);
-      expect(line).toContain(`such as ${flag})`);
+      expect(line).toContain(` by adding ${flag}: `);
       expect(ending(candidate, { failed })).toEqual({ code: 3, did: [{ told: candidate }, line, { ended: "limit", resume: ID }] });
     }
   });

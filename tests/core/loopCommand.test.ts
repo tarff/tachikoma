@@ -15,6 +15,7 @@ import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLock
 import {
   addRow, type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
 } from "../../src/core/loopRecord.js";
+import { limitFigures, notFinished, nothingLeft } from "../../src/core/loopText.js";
 import { sessionsDir } from "../../src/core/sessions.js";
 import { beforeRound, type LoopClock } from "../../src/core/timerLoop.js";
 import { Transcript } from "../../src/core/transcript.js";
@@ -738,6 +739,32 @@ describe("the arguments of tachi loop", () => {
   });
 });
 
+// What `tachi loop` makes of the command a line ends in, copied from after its last ": " to the end of the line.
+function copied(line: string): ReturnType<typeof loopArgs> {
+  const [tachi, loop, ...args] = line.slice(line.lastIndexOf(": ") + 2).split(" ");
+  expect([tachi, loop]).toEqual(["tachi", "loop"]);
+  return loopArgs(args);
+}
+
+describe("the command a line ends in, copied to the end of the line,", () => {
+  const LIMITS = ["rounds", "time", "requests", "cost"] as const;
+
+  it("carries on the loop that did not finish, whatever limit ran out", () => {
+    const id = randomUUID();
+    for (const ranOut of [undefined, ...LIMITS]) expect(copied(notFinished(id, ranOut))).toEqual({ typed: id, limits: {} });
+  });
+
+  it("raises the limit that has nothing left above what was used", () => {
+    const id = randomUUID();
+    for (const limit of LIMITS) for (const [used, max] of [[3, 3], [90_000, 90_000], [2_030_000, 2_000_000]] as const) {
+      const { used: shown, max: most, example } = limitFigures(limit, used, max);
+      const got = copied(nothingLeft(id, limit, shown, most, example)) as { typed: string; limits: Partial<LoopLimits> };
+      expect(got).toEqual({ typed: id, limits: { [limit]: expect.any(Number) as number } });
+      expect(got.limits[limit]).toBeGreaterThan(used);
+    }
+  });
+});
+
 describe("the limits a loop is carried on with", () => {
   const MIN = 60_000;
   const CLOUD = ["openai:a", null, undefined];
@@ -763,7 +790,7 @@ describe("the limits a loop is carried on with", () => {
     return { id, state, resume };
   }
   const left = (id: string, what: string, flag: string) => ({
-    refused: `Loop ${id} has no ${what}; raise the limit to carry it on, such as tachi loop resume ${id} ${flag}.`, // W35
+    refused: `Loop ${id} has no ${what}; raise the limit to carry it on, such as: tachi loop resume ${id} ${flag}`, // W35
   });
   const on = (id: string, limits: Partial<LoopLimits>, round: number, words: string) => ({
     limits: { ...NO_LIMITS, ...limits }, round, line: `Carrying on loop ${id}: round ${words}.`, // W36
@@ -842,8 +869,8 @@ describe("the limits a loop is carried on with", () => {
     const said: string[] = [];
     for (let answer = resume(); "refused" in answer && said.length < 5; answer = resume(typed)) {
       said.push(/has no (\w+)/.exec(answer.refused)![1]!);
-      const flags = / (--max-\S+ \S+)\.$/.exec(answer.refused)![1]!.split(" ");
-      const args = loopArgs(["resume", id, ...flags]) as { limits: Partial<LoopLimits> };
+      const args = copied(answer.refused) as { typed: string; limits: Partial<LoopLimits> };
+      expect(args.typed).toBe(id);
       expect(Object.keys(args.limits)).toHaveLength(1);
       typed = { ...typed, ...args.limits };
     }
@@ -1220,7 +1247,7 @@ describe("a loop taken over to be carried on", () => {
   const [W31, W35, W36, W37, W79] = [
     (id: string, who: string) => `Loop ${id} is in use by ${who}.`,
     (id: string, what: string, flag: string) =>
-      `Loop ${id} has no ${what}; raise the limit to carry it on, such as tachi loop resume ${id} ${flag}.`,
+      `Loop ${id} has no ${what}; raise the limit to carry it on, such as: tachi loop resume ${id} ${flag}`,
     (id: string, words: string) => `Carrying on loop ${id}: round ${words}.`,
     (id: string) => `Loop ${id} cannot be carried on: its saved session is gone.`,
     (id: string, why: string) => `Loop ${id} cannot go on: its record could not be read (${why}). Its record was kept.`,

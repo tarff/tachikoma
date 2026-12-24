@@ -128,12 +128,14 @@ describe("loopText: a loop's lines with -p (W17 to W25, W72, W78, W79)", () => {
   });
 
   it("says how to carry an unfinished loop on, by the limit that ran out", () => {
-    const line = "This loop did not finish. Carry it on with: tachi loop resume ab12";
-    expect(T.notFinished("ab12")).toBe(line);
-    expect(T.notFinished("ab12", "rounds")).toBe(`${line} (raise the limit that ran out, such as --max-rounds <n>)`);
-    expect(T.notFinished("ab12", "time")).toBe(`${line} (raise the limit that ran out, such as --max-time <time>)`);
-    expect(T.notFinished("ab12", "requests")).toBe(`${line} (raise the limit that ran out, such as --max-requests <n>)`);
-    expect(T.notFinished("ab12", "cost")).toBe(`${line} (raise the limit that ran out, such as --max-cost <dollars>)`);
+    expect(T.notFinished("ab12")).toBe("This loop did not finish. Carry it on with: tachi loop resume ab12");
+    // Approved 2026-12-25 (answers.md item 317).
+    const line = (flag: string) =>
+      `This loop did not finish. To carry it on, raise the limit that ran out by adding ${flag}: tachi loop resume ab12`;
+    expect(T.notFinished("ab12", "rounds")).toBe(line("--max-rounds <n>"));
+    expect(T.notFinished("ab12", "time")).toBe(line("--max-time <time>"));
+    expect(T.notFinished("ab12", "requests")).toBe(line("--max-requests <n>"));
+    expect(T.notFinished("ab12", "cost")).toBe(line("--max-cost <dollars>"));
   });
 
   it("says why a loop stopped or ended", () => {
@@ -318,18 +320,19 @@ describe("loopText: tachi loop resume (W30 to W37, W68, W70, W73, W81)", () => {
     expect(T.sandboxStays(true)).toBe(`${line} Its copy is kept.`);
   });
 
+  // Its command's form approved 2026-12-25 (answers.md item 317).
   it("says which limit has nothing left, with its flag", () => {
     expect(T.nothingLeft("ab12", "rounds", "5", "5", "10")).toBe(
-      "Loop ab12 has no rounds left (5 of 5); raise the limit to carry it on, such as tachi loop resume ab12 --max-rounds 10.",
+      "Loop ab12 has no rounds left (5 of 5); raise the limit to carry it on, such as: tachi loop resume ab12 --max-rounds 10",
     );
     expect(T.nothingLeft("ab12", "time", "1h", "1h", "2h")).toBe(
-      "Loop ab12 has no time left (1h of 1h); raise the limit to carry it on, such as tachi loop resume ab12 --max-time 2h.",
+      "Loop ab12 has no time left (1h of 1h); raise the limit to carry it on, such as: tachi loop resume ab12 --max-time 2h",
     );
     expect(T.nothingLeft("ab12", "requests", "50", "50", "100")).toBe(
-      "Loop ab12 has no requests left (50 of 50); raise the limit to carry it on, such as tachi loop resume ab12 --max-requests 100.",
+      "Loop ab12 has no requests left (50 of 50); raise the limit to carry it on, such as: tachi loop resume ab12 --max-requests 100",
     );
     expect(T.nothingLeft("ab12", "cost", "$2.03", "$2.00", "4")).toBe(
-      "Loop ab12 has no money left ($2.03 of $2.00); raise the limit to carry it on, such as tachi loop resume ab12 --max-cost 4.",
+      "Loop ab12 has no money left ($2.03 of $2.00); raise the limit to carry it on, such as: tachi loop resume ab12 --max-cost 4",
     );
   });
 
