@@ -193,6 +193,11 @@ describe("a -p loop", { timeout: 60_000 }, () => {
   });
 
   // Whether a skill has the name is read from the real folders by the launch, whatever kind of run it is.
+  const loopSkill = (h: Harness, more = "") => {
+    const skill = path.join(settingsDir(h.home), "skills", "loop");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(path.join(skill, "SKILL.md"), `---\nname: loop\ndescription: Loop\n${more}---\nCount the red kites over $ARGUMENTS.\n`);
+  };
   it("-p: /loop is refused", async () => {
     const h = await harness();
     for (const args of [
@@ -204,13 +209,14 @@ describe("a -p loop", { timeout: 60_000 }, () => {
       expect([await r.closed, r.stdout(), r.stderr()], args.join(" ")).toEqual([1, "", `${LOOP_IN_PRINT}\n`]);
       expect([h.sent.length, inFolder(h.data)], args.join(" ")).toEqual([0, []]); // so no loop's record or lock, copy or session
     }
+    loopSkill(h, "user-invocable: false\n"); // one the user may not type
+    const r = h.tachi([...LEAD, "-p", "/loop the hill"]);
+    expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([1, "", `${LOOP_IN_PRINT}\n`, 0]);
   });
 
   it("-p: /loop with a skill of that name runs the skill", async () => {
     const h = await harness();
-    const skill = path.join(settingsDir(h.home), "skills", "loop");
-    mkdirSync(skill, { recursive: true });
-    writeFileSync(path.join(skill, "SKILL.md"), "---\nname: loop\ndescription: Loop\n---\nCount the red kites over $ARGUMENTS.\n");
+    loopSkill(h);
     const r = h.tachi([...LEAD, "-p", "/loop the hill"]);
     expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "done\n", "", 1]);
     expect(lastText(h.sent[0]!)).toContain("Count the red kites over the hill.");
