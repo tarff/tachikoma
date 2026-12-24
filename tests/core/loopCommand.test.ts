@@ -240,7 +240,7 @@ describe("a typed name matched to a loop", () => {
 
   it("finds nothing for a name that is none of this project's loops, whatever is at that place, and makes nothing", () => {
     const { data, loops } = project();
-    const id = loop(loops);
+    const id = loop(loops, { name: "nightly" });
     const elsewhere = loop(path.join(data, "loops", "project2"));
     const link = randomUUID();
     symlinkSync(recordFolder(loops, id), path.join(loops, link), "junction");
@@ -251,6 +251,7 @@ describe("a typed name matched to a loop", () => {
     const names = [
       "..", ".", "", "locks", "LOCKS", `locks/${id}`, `../project/${id}`, `./${id}`, `${id}/`, `${id}/rounds`, recordFolder(loops, id),
       `../project2/${elsewhere}`, elsewhere, "l1", "named", link, id.toUpperCase(), randomUUID(), "null", "new",
+      id.slice(0, 8), "night", "Nightly", " nightly", "nightly ",
     ];
     for (const typed of names) expect(found(data, loops, typed), typed).toEqual({ refused: NONE(typed) });
   });
