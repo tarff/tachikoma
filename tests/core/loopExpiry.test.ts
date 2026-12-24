@@ -1087,5 +1087,96 @@ describe("the clean-up of old loops", () => {
         await vi.waitFor(() => expect(alive(pid)).toBe(false));
       });
     });
+
+    // Piece 33. Other Tachikoma processes (loopExpiry-child.ts), each held at a known point until a file is there.
+    describe("and another process", () => {
+      const HELPER = path.resolve("tests/core/loopExpiry-child.ts");
+      // The number of a process that is gone, above any a system gives out, as in tests/sandbox/mergeRecover.test.ts.
+      const NO_PID = 2_147_000_000;
+      const workOf = (w: World, id: string) => path.join(copyOf(w, id), "work");
+      const lockOf = (w: World, id: string) => mergeLockFile(workOf(w, id), w.data);
+      const goOf = (w: World) => path.join(w.dir, "go");
+      const text = (folder: string) => readFileSync(path.join(folder, "a.txt"), "utf8");
+
+      // `first`: the helper's first line, or why there was none. `closed`: all it printed, once it has ended.
+      const helper = (what: "repair" | "expiry" | "lock", w: World, id: string) => {
+        const args = [what, w.data, workOf(w, id), goOf(w), String(DAYS), String(NOW.getTime())];
+        const child = spawn(process.execPath, ["--import", "tsx", HELPER, ...args], { stdio: "pipe" });
+        children.push(child);
+        let [out, err] = ["", ""];
+        const line = new Promise<string>((resolve) => child.stdout.on("data", (d) => (out += d).includes("\n") && resolve(out.split("\n")[0]!)));
+        child.stderr.on("data", (d) => (err += d));
+        const closed = new Promise<{ code: number | null; out: string[]; err: string }>((resolve) => {
+          child.on("close", (code) => resolve({ code, out: out.split("\n").slice(0, -1), err }));
+        });
+        return { pid: child.pid!, first: Promise.race([line, closed.then((got) => `ended: ${got.err}`)]), closed };
+      };
+      const report = (said: string[], asked: readonly string[]) => JSON.stringify({ said, asked });
+      // What the merge repair asks Docker before it takes any lock: the boxes and the networks left behind.
+      const SWEEP = ["ps -a", "network ls"];
+
+      // A merge into the loop's copy cut short, a.txt changed, by a subagent whose process is gone; the subagent's folder.
+      const cut = async (w: World, id: string) => {
+        const c = await writer(w, id);
+        writeFileSync(path.join(c.folder, "record.json"), JSON.stringify({ ...c.record, pid: NO_PID }));
+        return (await cutShort(w, id, workOf(w, id), c)).folder;
+      };
+
+      // Each once the holder of the loop's lock. It is held at the merge repair's question about the copy, every lock taken
+      // and nothing changed yet, while the other one runs from beginning to end.
+      it.each<["repair" | "expiry", "repair" | "expiry", string[]]>([
+        ["repair", "expiry", []],
+        ["expiry", "repair", SWEEP],
+      ])("expiry: a killed merge-lock holder, repair and expiry together, the %s first", async (one, other, asks) => {
+        const w = world();
+        const id = withCopy(w);
+        const its = await cut(w, id);
+        mkdirSync(path.dirname(lockOf(w, id)), { recursive: true });
+        writeFileSync(lockOf(w, id), String(NO_PID)); // left by the killed one
+
+        const winner = helper(one, w, id);
+        expect(await winner.first).toBe("held");
+        expect(lockIs(lockFolder(w.loops, id))).toBe("busy");
+        expect(readFileSync(lockOf(w, id), "utf8")).toBe(String(winner.pid));
+        const before = under(w.dir);
+        const loser = helper(other, w, id);
+        expect(await loser.first).toBe(report([], asks));
+        expect(await loser.closed).toEqual({ code: 0, out: [report([], asks)], err: "" });
+        expect(under(w.dir)).toEqual(before);
+        expect(text(workOf(w, id))).toBe("the subagent's\n");
+
+        writeFileSync(goOf(w), "");
+        // The last question is about the subagent's own copy, which is kept; the clean-up then removes the loop's container.
+        const all = [...SWEEP, "ps -q", "ps -q"];
+        const did = one === "repair" ? report([mergeUndone("t1", workOf(w, id))], all) : report([], [...all, "rm -f"]);
+        expect(await winner.closed).toEqual({ code: 0, out: ["held", did], err: "" });
+        // Undone either way: a copy that still held the subagent's change would have been kept for review.
+        expect(has(w, id)).toEqual(one === "repair" ? WHOLE : GONE);
+        if (one === "repair") expect(text(workOf(w, id))).toBe("a\n");
+        expect([existsSync(path.join(its, "manifest.json")), text(path.join(its, "work"))]).toEqual([true, "the subagent's\n"]);
+        expect([lockIs(lockFolder(w.loops, id)), existsSync(lockOf(w, id))]).toEqual(["free", false]);
+        await run(w); // the next launch
+        expect(has(w, id)).toEqual(GONE);
+      });
+
+      it.each<[string, boolean, string[]]>([
+        ["its own repair does not wait", true, SWEEP],
+        ["the clean-up does not wait for a merge lock", false, []],
+      ])("expiry: %s", async (_, outstanding, asks) => {
+        const w = world();
+        const id = withCopy(w);
+        if (outstanding) await cut(w, id);
+        const holder = helper("lock", w, id);
+        expect(await holder.first).toBe("held");
+        const asked = await untouched(w); // would never come back if it waited: only then is the holder let go
+        expect(asked.map((args) => args.slice(0, 2).join(" "))).toEqual(asks);
+        expect([readFileSync(lockOf(w, id), "utf8"), alive(holder.pid)]).toEqual([String(holder.pid), true]);
+        expect(lockIs(lockFolder(w.loops, id))).toBe("free");
+        writeFileSync(goOf(w), "");
+        expect(await holder.closed).toEqual({ code: 0, out: ["held", report([], [])], err: "" });
+        await run(w);
+        expect(has(w, id)).toEqual(GONE);
+      });
+    });
   });
 });
