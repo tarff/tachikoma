@@ -670,6 +670,7 @@ describe("the arguments of tachi loop", () => {
     [["--max-rounds", "0"], '--max-rounds must be a whole number from 1 (got "0")'], // W14
     [["--max-rounds="], '--max-rounds must be a whole number from 1 (got "")'],
     [["--max-rounds", "-3"], '--max-rounds must be a whole number from 1 (got "-3")'],
+    [["--max-rounds=3\n"], '--max-rounds must be a whole number from 1 (got "3\n")'],
     [["--max-rounds", "--max-time=1h"], '--max-rounds must be a whole number from 1 (got "--max-time=1h")'],
     [["--max-time", "30"], '--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "30")'],
     [["--max-time=1h=2"], '--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "1h=2")'],
