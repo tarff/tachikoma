@@ -7,7 +7,7 @@ import {
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
-import { diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, resumeLimits } from "../../src/core/loopCommand.js";
+import { diskRefusal, findLoop, listLoops, loopArgs, loopIds, readById, repairRefusal, resumeLimits } from "../../src/core/loopCommand.js";
 import { lockFolder, loopsDir, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
 import {
   type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
@@ -30,7 +30,7 @@ vi.mock("node:fs", async (original) => {
   return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync"), readFileSync: told("readFileSync") };
 });
 
-// Release 13a plan of part 2b, pieces 2, 4, 5 and 7. The records are written here by hand, each test's in a data folder of its own.
+// Release 13a plan of part 2b, pieces 2, 4, 5, 7 and 13. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -1086,5 +1086,36 @@ describe("what an until-done loop needs on disk", () => {
     expect(diskRefusal(m.loops, state)).toEqual({ refused: "EPERM: made-up refusal" });
     fs.before = undefined;
     expect(asked(m)).toBeUndefined();
+  });
+});
+
+describe("what the merge repair's answer means for a loop to be carried on", () => {
+  const LOCK = "C:/data/writers/lp1/t1.lock";
+  const SAID = ["A merge of t2's changes into C:/copy/work was cut short and has been undone.", "a second line of the repair's"];
+  const OUTSTANDING =
+    "Loop lp1 cannot be carried on yet: a subagent's merge into its copy was cut short and has not been undone. Try again.";
+  const UNCHECKED = (why: string) =>
+    `Loop lp1 cannot be carried on yet: it could not be checked whether a subagent's merge into its copy was cut short (${why}). Try again.`;
+
+  it("lets it go on when its copy is clear, whatever the repair did or said for that", () => {
+    for (const lines of [[], SAID]) expect(repairRefusal("lp1", { lines, loop: { kind: "clear" } })).toBeUndefined();
+  });
+
+  it("refuses it while a merge into its copy is not undone, after the repair's own lines", () => {
+    expect(repairRefusal("lp1", { lines: SAID, loop: { kind: "outstanding" } })).toEqual([...SAID, OUTSTANDING]);
+    expect(repairRefusal("lp1", { lines: [], loop: { kind: "outstanding" } })).toEqual([OUTSTANDING]);
+  });
+
+  it("refuses it when that could not be checked, with the error as it is, after the repair's own lines", () => {
+    const error = "EACCES: permission denied, scandir 'C:/data/writers/lp1'";
+    expect(repairRefusal("lp1", { lines: [], loop: { kind: "unknown", error } })).toEqual([UNCHECKED(error)]);
+    expect(repairRefusal("lp1", { lines: SAID, loop: { kind: "unknown", error } })).toEqual([...SAID, UNCHECKED(error)]);
+  });
+
+  it("says that a lock is in use only when the repair says so, never because the error is a lock file's path", () => {
+    expect(repairRefusal("lp1", { lines: [], loop: { kind: "unknown", error: LOCK } })).toEqual([UNCHECKED(LOCK)]);
+    const why = `its lock ${LOCK} is in use, by another Tachikoma or by a program that was given the same process number; it is free once that program ends`;
+    expect(repairRefusal("lp1", { lines: [], loop: { kind: "unknown", error: LOCK, held: true } })).toEqual([UNCHECKED(why)]);
+    expect(repairRefusal("lp1", { lines: SAID, loop: { kind: "unknown", error: LOCK, held: true } })).toEqual([...SAID, UNCHECKED(why)]);
   });
 });

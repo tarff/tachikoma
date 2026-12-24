@@ -2,14 +2,15 @@ import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
 import { copyOfLoop, listed, when } from "../sandbox/copies.js";
+import type { Repaired } from "../sandbox/writerCopy.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "./budgetText.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
 import { tidyLoop } from "./loopOwner.js";
 import { foldersIn, type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
 import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRules.js";
 import {
-  carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow,
-  NEEDS_LIMIT, NO_LOOPS, noSuchLoop, nothingLeft, onHold, parseRounds, sessionGone, sharedName, unreadRow,
+  carryingOn, copyApplied, copyDiscarded, costAlone, HOW, inUse, limitFigures, lockInUse, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow,
+  mergeOutstanding, mergeUnchecked, NEEDS_LIMIT, NO_LOOPS, noSuchLoop, nothingLeft, onHold, parseRounds, sessionGone, sharedName, unreadRow,
 } from "./loopText.js";
 import { visible } from "./permissions.js";
 import { lookInto } from "./timerLoop.js";
@@ -215,4 +216,12 @@ function hasConversation(data: string, loops: string, id: string): boolean {
   if (!start) readFileSync(file); // throws for one that cannot be read, which readOutline does not tell from a damaged one
   // A path that is not a full one leads to wherever Tachikoma runs, so it names no project.
   return start?.id === id && path.isAbsolute(start.project) && loopsDir(start.project, data) === loops;
+}
+
+// What the merge repair's answer to the holder of a loop's lock (src/sandbox/writerCopy.ts, recoverWriters with `owns`)
+// means for carrying the loop on: undefined when its copy is clear, the repair's lines then being the caller's to say as at
+// any launch; else the refusal, those lines first. Not escaped.
+export function repairRefusal(id: string, { lines, loop }: Required<Repaired>): string[] | undefined {
+  if (loop.kind === "clear") return undefined;
+  return [...lines, loop.kind === "unknown" ? mergeUnchecked(id, loop.held ? lockInUse(loop.error) : loop.error) : mergeOutstanding(id)];
 }

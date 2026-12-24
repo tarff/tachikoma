@@ -5,6 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSy
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { repairRefusal } from "../../src/core/loopCommand.js";
 import { lockFolder, loopsDir, makeAndTake, recordFolder } from "../../src/core/loopLock.js";
 import { recordFile } from "../../src/core/loopRecord.js";
 import { copyWhy, diskWhy, mergeUnderWay, mergeUndone, writerNotStarted } from "../../src/core/writerText.js";
@@ -1641,7 +1642,7 @@ describe("a loop's owner:", { timeout: 60_000 }, () => {
       const said: string[] = [];
       const undone = name === "the settling's";
       const got = await w.lines({ say: (line) => said.push(line) });
-      expect(got, name).toStrictEqual({ lines: undone ? [mergeUndone("t1", w.work)] : [], loop: { kind: "unknown", error: lock } });
+      expect(got, name).toStrictEqual({ lines: undone ? [mergeUndone("t1", w.work)] : [], loop: { kind: "unknown", error: lock, held: true } });
       expect([w.texts(), said, others()], name).toEqual([undone ? AS_WAS : HALF("t1"), [], [path.relative(w.data, lock)]]);
       expect(readFileSync(lock, "utf8")).toBe(String(process.ppid));
       writeFileSync(lock, String(w.gone));
@@ -1659,7 +1660,50 @@ describe("a loop's owner:", { timeout: 60_000 }, () => {
       if (name === "linkSync" && args[1] === lock && ++tries === 2) writeFileSync(lock, String(process.ppid));
     });
     const said: string[] = [];
-    expect(await w.lines({ say: (line) => said.push(line) })).toStrictEqual({ lines: [], loop: { kind: "unknown", error: lock } });
+    expect(await w.lines({ say: (line) => said.push(line) })).toStrictEqual({ lines: [], loop: { kind: "unknown", error: lock, held: true } });
     expect([w.texts(), said, readdirSync(path.dirname(lock))]).toEqual([HALF("t1"), [], [path.basename(lock)]]);
+  });
+
+  // Release 13a plan of part 2b, piece 13: a held lock is told apart from any other error, and only the first one counts.
+  it("a writer's lock that another Tachikoma holds is said to be in use when the loop is to be carried on; once it is free the loop goes on", async () => {
+    const w = await owned();
+    const t1 = await w.cutShort();
+    const lock = writerLock(t1.folder);
+    const go = path.join(w.dir, "go");
+    await holdingWriter(t1.folder, go);
+    const got = await w.lines();
+    expect(got).toStrictEqual({ lines: [], loop: { kind: "unknown", error: lock, held: true } });
+    expect(repairRefusal("lp1", got as Required<typeof got>)).toEqual([
+      "Loop lp1 cannot be carried on yet: it could not be checked whether a subagent's merge into its copy was cut short " +
+        `(its lock ${lock} is in use, by another Tachikoma or by a program that was given the same process number; it is free once that program ends). Try again.`,
+    ]);
+    writeFileSync(go, "");
+    await vi.waitFor(() => expect(existsSync(lock)).toBe(false), { timeout: RETRY_LIMIT_MS, interval: RETRY_PAUSE_MS });
+    const free = await w.lines();
+    expect(free).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop: CLEAR });
+    expect(repairRefusal("lp1", free as Required<typeof free>)).toBeUndefined();
+  });
+
+  it("an error whose text is the lock's own path is not taken for a held lock", async () => {
+    const w = await owned();
+    const lock = writerLock((await w.cutShort()).folder);
+    onCalls((name, args) => {
+      if (name === "linkSync" && args[1] === lock) throw new Error(lock);
+    });
+    expect(await w.lines()).toStrictEqual({ lines: [], loop: { kind: "unknown", error: lock } });
+  });
+
+  it("of an ordinary error and a held lock the first is what is said, and only a held lock that comes first is said to be held", async () => {
+    for (const heldFirst of [false, true]) {
+      const w = await owned();
+      const folders = [(await w.cutShort("t1")).folder, (await w.copyOf("t2")).folder];
+      const [held, refused] = (heldFirst ? folders : folders.reverse()).map(writerLock) as [string, string];
+      writeFileSync(held, String(process.ppid));
+      onCalls((name, args) => {
+        if (name === "linkSync" && args[1] === refused) throw new Error("made-up refusal");
+      });
+      const loop = heldFirst ? { kind: "unknown", error: held, held: true } : { kind: "unknown", error: "made-up refusal" };
+      expect(await w.lines(), `held first: ${heldFirst}`).toStrictEqual({ lines: [], loop });
+    }
   });
 });

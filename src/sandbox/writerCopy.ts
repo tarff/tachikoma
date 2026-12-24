@@ -285,8 +285,8 @@ export async function recoverWriters(
   const run = o.run ?? docker;
   const { owns } = o;
   const said: string[] = [];
-  let error: string | undefined;
-  const failed = (err: unknown) => void (error ??= errorText(err));
+  let first: { error: string; held?: true } | undefined;
+  const failed = (err: unknown) => void (first ??= { error: errorText(err), ...(err instanceof LockHeld && { held: true }) });
   // The folders that touch the owned copy and are not known to leave nothing to undo.
   const open = new Set<string>();
   // The folders of the trees that touch it: whose locks are tried once.
@@ -294,7 +294,7 @@ export async function recoverWriters(
   const filed = (folder: string) => path.basename(path.dirname(folder)) === owns;
   const answer = (): Repaired => ({
     lines: said,
-    ...(owns !== undefined && { loop: error !== undefined ? { kind: "unknown", error } : { kind: open.size ? "outstanding" : "clear" } }),
+    ...(owns !== undefined && { loop: first ? { kind: "unknown", ...first } : { kind: open.size ? "outstanding" : "clear" } }),
   });
   let copies: Recorded[];
   try {
@@ -385,7 +385,8 @@ export async function recoverWriters(
 }
 
 // What recoverWriters gives back: the lines to say, and, to the holder of a loop's lock, whether that loop's copy is clear.
-export interface Repaired { lines: string[]; loop?: { kind: "clear" | "outstanding" } | { kind: "unknown"; error: string } }
+// `held`: the error is a lock that was held, and its text the lock's file.
+export interface Repaired { lines: string[]; loop?: { kind: "clear" | "outstanding" } | { kind: "unknown"; error: string; held?: true } }
 
 // The names of the session copies a writer's folder touches (release 13a plan, R4): the one its record names, the one its
 // changes merge into, and the one a merge begun and not ended was writing to.
