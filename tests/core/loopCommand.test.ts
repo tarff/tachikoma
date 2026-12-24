@@ -20,11 +20,11 @@ import { tempDir } from "../helpers.js";
 
 // What a test does just before a folder is listed, a file is read or its date is asked, as another process could at that moment.
 type Told = "readdirSync" | "lstatSync" | "readFileSync";
-const fs = vi.hoisted(() => ({ before: undefined as ((call: Told, at: string) => void) | undefined }));
+const fs = vi.hoisted(() => ({ before: undefined as ((call: Told, at: string, how: unknown) => void) | undefined }));
 vi.mock("node:fs", async (original) => {
   const real = await original<typeof import("node:fs")>();
   const told = (call: Told) => (at: string, ...rest: unknown[]) => {
-    fs.before?.(call, at);
+    fs.before?.(call, at, rest[0]);
     return (real[call] as (...args: unknown[]) => unknown)(at, ...rest);
   };
   return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync"), readFileSync: told("readFileSync") };
@@ -1107,6 +1107,7 @@ describe("what an until-done loop needs on disk", () => {
     ["the folder of sessions cannot be listed", "readdirSync", (m) => m.sessions],
     ["the conversation cannot be read", "readFileSync", (m) => m.file],
     ["the copy's folder cannot be listed", "readdirSync", (m) => m.copy],
+    ["the copy's manifest cannot be read", "readFileSync", (m) => m.at("manifest.json")],
     ["the copy's folder can no longer be listed for a begun review", "readdirSync", (m) => m.copy, 2],
   ])("gives the system's line when %s", (_, call, where, nth) => {
     const m = made();
@@ -1119,6 +1120,15 @@ describe("what an until-done loop needs on disk", () => {
     expect(diskRefusal(m.loops, state)).toEqual({ refused: "EPERM: made-up refusal" });
     fs.before = undefined;
     expect(asked(m)).toBeUndefined();
+  });
+
+  it("gives the system's line for a conversation that can be read, but is too large to be read as text", () => {
+    const m = made();
+    const refused = "Cannot create a string longer than 0x1fffffe8 characters"; // Node's
+    fs.before = (call, at, how) => {
+      if (call === "readFileSync" && at === m.file && how === "utf8") throw Object.assign(new Error(refused), { code: "ERR_STRING_TOO_LONG" });
+    };
+    expect(diskRefusal(m.loops, readById(m.loops, m.id) as LoopState)).toEqual({ refused });
   });
 });
 

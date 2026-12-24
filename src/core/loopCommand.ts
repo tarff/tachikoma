@@ -217,7 +217,8 @@ function hasConversation(data: string, loops: string, id: string): boolean {
   if (!listed(sessions, data).find((e) => e.name === `${id}.jsonl`)?.isFile()) return false;
   const { file } = sessionPaths(sessions, id);
   const start = readOutline(file)?.start;
-  if (!start) readFileSync(file); // throws for one that cannot be read, which readOutline does not tell from a damaged one
+  // Throws for one that cannot be read, which readOutline does not tell from a damaged one; as text, as that reads it.
+  if (!start) readFileSync(file, "utf8");
   // A path that is not a full one leads to wherever Tachikoma runs, so it names no project.
   return start?.id === id && path.isAbsolute(start.project) && loopsDir(start.project, data) === loops;
 }

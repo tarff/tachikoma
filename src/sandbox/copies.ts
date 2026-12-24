@@ -302,7 +302,8 @@ function manifestOf(text: string): Manifest | undefined {
 // part 2b, D17). A resume mounts what this calls the loop's, and the clean-up may remove it. So its folder, manifest and
 // work/ must be the real things, not links, and its manifest must name this loop and a project whose folder of loops is
 // `loops`: whoever holds the loop's lock then holds the one `tachi review` takes for the copy (takeLoop). The folder of
-// copies itself may be a link. A folder that is there but cannot be listed throws, as that does not say the copy is gone.
+// copies itself may be a link. A folder that is there but cannot be listed, or a manifest that cannot be read, throws, as
+// that does not say the copy is gone or another's.
 export function copyOfLoop(data: string, loops: string, id: string): { folder: string; manifest: Manifest } | "none" | "notThisLoops" {
   const copies = path.join(data, "copies");
   const folder = path.join(copies, id);
@@ -314,9 +315,16 @@ export function copyOfLoop(data: string, loops: string, id: string): { folder: s
   const file = named(inside, MANIFEST);
   if (!file.length) return "none";
   if (!isOnly(file, MANIFEST, "isFile") || !isOnly(named(inside, "work"), "work", "isDirectory")) return "notThisLoops";
+  let text: string;
+  try {
+    text = readFileSync(path.join(folder, MANIFEST), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" || named(listed(folder, top), MANIFEST).length) throw err;
+    return "none"; // it went since
+  }
   let manifest: Manifest | undefined;
   try {
-    manifest = manifestOf(readFileSync(path.join(folder, MANIFEST), "utf8"));
+    manifest = manifestOf(text);
   } catch {
     return "notThisLoops";
   }
