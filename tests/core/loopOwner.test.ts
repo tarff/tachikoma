@@ -570,8 +570,15 @@ describe("tidying a loop found", () => {
     const lock = held(lockFolder(LOOPS, id));
     expect(tidyLoop(LOOPS, id, lock)).toEqual(readLoop(folder));
     expect(text(folder)).toBe(before);
-    addRow(folder, { row: "expiring" });
-    expect(tidyLoop(LOOPS, id, lock)).toMatchObject({ state: "expiring" });
     expect(tidyLoop(LOOPS, newId(), lock)).toBe("missing");
+  });
+
+  it('throws for a record with a row it does not know, such as "expiring", and leaves it as it was', () => {
+    const id = newId();
+    const folder = left(start(id), { row: "running", time: 3 });
+    const damaged = `${text(folder)}{"row":"expiring"}\n`;
+    writeFileSync(recordFile(folder), damaged);
+    expect(() => tidyLoop(LOOPS, id, held(lockFolder(LOOPS, id)))).toThrow("line 3: not a row of this record");
+    expect(text(folder)).toBe(damaged);
   });
 });

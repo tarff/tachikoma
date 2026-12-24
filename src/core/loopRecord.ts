@@ -123,7 +123,6 @@ export type Row =
   | { row: "time"; time: number }
   | { row: "ended"; how: LoopHow; time: number }
   | { row: "running again"; limits: LoopLimits; time: number }
-  | { row: "expiring" }
   // A round's own. `reason`: the model's, when it was stuck. "closed" is written by the loop's process (R3).
   | HandedRow
   | { row: "began"; pid: number; time: number }
@@ -241,7 +240,6 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
   time: { time: count },
   ended: { how: among(LOOP_HOW), time: count },
   "running again": { limits: LIMITS, time: count },
-  expiring: {},
   handed: {
     id: named,
     prompt: text,
@@ -453,8 +451,8 @@ const cannotFollow = (file: string, i: number) => new Error(`${file}, line ${i +
 export interface LoopState {
   start: StartRow;
   // "starting": never ran, and spent nothing. "finished" is judged against the limits in force here, before any limit
-  // typed for a resume is looked at. "expiring": it is being removed.
-  state: "starting" | "unfinished" | "finished" | "expiring";
+  // typed for a resume is looked at.
+  state: "starting" | "unfinished" | "finished";
   limits: LoopLimits; // in force: the last resume's, else the start's
   used: BudgetUsed; // as the budget counted it, and as a budget starts from
   left: LoopLimits; // of each limit, from 0; null where there is none
@@ -486,7 +484,6 @@ export function readLoop(folder: string): LoopState | "missing" {
   let checking = false;
   let passed = false;
   let checks = 0;
-  let expiring = false;
   let ended: LoopState["ended"] = "cutOff";
   // Takes one row in; false when it cannot follow the ones before it.
   const follow = (row: Row): boolean => {
@@ -529,8 +526,6 @@ export function readLoop(folder: string): LoopState | "missing" {
         limits = row.limits;
         ended = "cutOff";
         return true;
-      case "expiring":
-        return (expiring = true);
       default:
         return add(row);
     }
@@ -555,7 +550,7 @@ export function readLoop(folder: string): LoopState | "missing" {
     : uncounted.length === 0 && (rounds === 0 || (Object.values(budgets).includes(0) && itself(totals.at(-1))));
   return {
     start,
-    state: expiring ? "expiring" : finished ? "finished" : ran ? "unfinished" : "starting",
+    state: finished ? "finished" : ran ? "unfinished" : "starting",
     limits,
     used,
     left: { rounds, ...budgets },
