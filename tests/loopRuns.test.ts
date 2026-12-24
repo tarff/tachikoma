@@ -1681,8 +1681,7 @@ describe("tachi loop", { timeout: 60_000 }, () => {
 });
 
 // `tachi loop resume <name>` (release 13a, part 2b, pieces 18 to 21). An until-done loop with the sandbox off, or in copy mode, runs
-// again from its own round, its first prompt with the approved sentences around it. A timer loop ends with the usage line once it
-// has been taken over, which piece 25 changes.
+// again from its own round, its first prompt with the approved sentences around it.
 describe("tachi loop resume", { timeout: 60_000 }, () => {
   const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
   // An until-done loop with its one round used up, and all it left: its record and its conversation. `codes`: the check's, those
@@ -2282,7 +2281,8 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
   // The loop's process is ended while its round runs, by two quick Ctrl-Cs and by a signal that ends it, at its first launch and as it
   // is carried on. It exits only once its round has (answers.md item 178), whose record then has its ending, and counts nothing:
   // each round is counted by the next launch, once. The round only loses its channel, as the events reach the loop's process alone.
-  it("resume: timer, ended in a round", async () => {
+  // It took 17 s here, and GitHub's machines have been 3.4 times slower: 58 s.
+  it("resume: timer, ended in a round", { timeout: 90_000 }, async () => {
     let reply!: (reply: Reply) => void;
     const h = await harness((n) => new Promise<Reply>((resolve) => n === 4 && (reply = resolve)));
     const rounds: string[] = [];
@@ -2402,6 +2402,29 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     expect(shown).toHaveLength(1);
     expect(errorIn(shown[0], recordNotWritten)).toContain(record);
     expect([readFileSync(record, "utf8"), roundsLeft(h, id), h.sent.length]).toEqual([before, [], 0]);
+  });
+
+  // A minute between its rounds, which its record alone says. The loop's own process writes down each wait it sets a timer for: the
+  // one for its next round is what the round just run left of that minute. A longer wait is cut to a minute (LOOK_EVERY).
+  it("resume: timer, one Ctrl-C in the wait for the next round", async () => {
+    const h = await harness();
+    settings(h, { lead: "openai:lead", memory: false });
+    const { id } = madeRound(h, {}, loops(h), randomUUID());
+    const waits = path.join(h.top, "waits");
+    const spy = imported(`import { appendFileSync } from "node:fs";
+      const { setTimeout: real } = globalThis;
+      if (!process.env.TACHI_LOOP_ROUND) globalThis.setTimeout = (fn, ms, ...more) => {
+        appendFileSync(${JSON.stringify(waits)}, ms + "\\n");
+        return real(fn, ms, ...more);
+      };`);
+    const r = h.resume([id], { imports: [spy] });
+    await h.until(() => expect(left(h).state.totals).toHaveLength(2)); // the round left behind, and the first of this launch
+    const wait = () => Number(lines(readFileSync(waits, "utf8")).at(-1));
+    await h.until(() => expect(wait()).toBeGreaterThan(ONE_MINUTE / 2));
+    expect(wait()).toBeLessThan(ONE_MINUTE);
+    h.ctrlC();
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([CTRL_C, "done\n", [carryingOn(id, 1, 3), roundLine(1, 3, "finished"), notFinished(id)]]);
+    expect([left(h).state.ended, h.sent.length]).toEqual(["stopped", 1]);
   });
 
   // A round that outlives its loop's process (piece 26). Windows ends one with that process, unless it was started detached
