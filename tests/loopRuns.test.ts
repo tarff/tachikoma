@@ -1634,8 +1634,13 @@ describe("tachi loop", { timeout: 60_000 }, () => {
     const { id } = left(h);
     const file = recordFile(recordFolder(loops(h), id));
     const [before, calls] = [readFileSync(file, "utf8"), h.calls()];
+    // A launch would stop at these settings, or remove the old conversation that no loop has; the list does neither.
+    const sessions = oldSessions(h, id);
+    mkdirSync(settingsDir(h.home));
+    writeFileSync(path.join(settingsDir(h.home), SETTINGS), "{");
     expect(await loopCommand(h)).toEqual(one(h, id, ' (nightly)  until "CHECK it"  round 2 of 2  out of rounds'));
     expect([readFileSync(file, "utf8"), h.calls(), copies(h), h.sent.length]).toEqual([before, calls, [id], 2]);
+    expect(sessions.kept().sort()).toEqual([`${id}.jsonl`, "no-loops.jsonl"].sort());
   });
 
   it("list: a timer loop stopped by Ctrl-C in its wait", async () => {
@@ -1650,15 +1655,18 @@ describe("tachi loop", { timeout: 60_000 }, () => {
     expect(left(h).state).toMatchObject({ state: "unfinished", ended: "stopped", roundsUsed: 1 });
   });
 
-  // As when the folder was moved to a disk that is not there now.
+  // As when the folder was moved to a disk that is not there now. The data folder's name has control characters.
   it("list: the folder of loops out of reach", async () => {
     const h = await harness();
-    const [link, disk] = [path.join(h.data, "loops"), path.join(h.top, "disk")];
-    for (const folder of [h.data, disk]) mkdirSync(folder);
+    const data = path.join(h.top, "da\u202eta\u009b31m");
+    const [link, disk] = [path.join(data, "loops"), path.join(h.top, "disk")];
+    for (const folder of [data, disk]) mkdirSync(folder);
     symlinkSync(disk, link, "junction");
     rmdirSync(disk);
-    expect(await loopCommand(h)).toEqual([1, "", `ENOENT: no such file or directory, scandir '${link}'\n`]);
-    expect([inFolder(h.data), existsSync(disk)]).toEqual([["loops"], false]);
+    const r = h.tachi(["loop"], { env: { TACHI_DATA_DIR: data } });
+    const shown = path.join(h.top, String.raw`da\u202eta\u009b31m`, "loops");
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `ENOENT: no such file or directory, scandir '${shown}'\n`]);
+    expect([inFolder(data), existsSync(disk)]).toEqual([["loops"], false]);
   });
 
   it.each([[["resume", "nightly"]], [["--all"]]])("list: %j after it is not taken", async (args) => {
