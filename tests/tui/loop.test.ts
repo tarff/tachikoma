@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Budget, type LimitKind } from "../../src/core/budget.js";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
-import { outsideLoop } from "../../src/core/loopContext.js";
+import { loopNow, outsideLoop } from "../../src/core/loopContext.js";
 import { LedgerBlocked } from "../../src/core/loopLedger.js";
 import type { Ended } from "../../src/core/session.js";
 import type { Part } from "../../src/core/types.js";
@@ -43,7 +43,8 @@ function window(script: Script = {}) {
     setTimer: (fn, ms) => (timer = { fn, at: clock.now + ms }),
     clearTimer: () => (timer = undefined),
   });
-  const said: string[] = []; // each line said, `red: ` before one in the error colour, and the budget's own as `limit: <which>`
+  // Each line said, `red: ` before one in the error colour and nothing before a grey one, and the budget's own as `limit: <which>`.
+  const said: string[] = [];
   budget.onHit((reason) => said.push(`limit: ${reason}`));
   const bus = new Bus();
   const models = script.models ?? [PAID];
@@ -76,7 +77,7 @@ function window(script: Script = {}) {
     models: () => models,
     skill: (first) => ["/my-skill", "/clear"].includes(first), // a command wins over a skill of its name
     bus,
-    say: (l) => said.push(l.color === "error" ? `red: ${l.text}` : l.text),
+    say: (l) => said.push(l.color === "muted" ? l.text : `${l.color === "error" ? "red" : l.color}: ${l.text}`),
   };
   const loops = windowLoops(parts);
   // Types a line, as the prompt would hand it on, and gives what start() gives.
@@ -90,12 +91,13 @@ function window(script: Script = {}) {
     budget.takeRequest();
     const { ledger } = budget;
     const id = ledger?.sent(false);
-    return (units: number) => {
-      if (ledger) ledger.settled(id!, [{ units }]);
-      budget.settle({ units });
+    return (units: number | "unknown") => {
+      const charge = units === "unknown" ? units : { units };
+      if (ledger) ledger.settled(id!, [charge]);
+      budget.settle(charge);
     };
   };
-  const request = (units = 1) => send()(units);
+  const request = (units: number | "unknown" = 1) => send()(units);
   const error = (e: Partial<ErrorEvent>) =>
     bus.emit("error", { kind: "provider", attempted: `request to ${PAID}`, message: "it is down", lead: PAID, ...e });
   const tick = (ms: number) => {
@@ -168,6 +170,12 @@ describe("starting an until-done loop in the window", () => {
     const w = window({ limits: { cost: 1000 }, models: [PAID, LOCAL], checks: [0] });
     await w.type(FIVE);
     expect(w.said.at(-1)).toBe(DONE);
+  });
+
+  it("shows that model's control characters written out", () => {
+    const w = window({ limits: { cost: 1000 }, models: ["ollama:a\u001bb"] });
+    expect(w.type(UNTIL)).toBeUndefined();
+    expect(w.said).toEqual([expect.stringContaining(": ollama:a\\u001bb runs on this computer")]);
   });
 
   it("is refused when its prompt is a command of the window's, or a /word that is no skill", () => {
@@ -256,6 +264,13 @@ describe("the window's until-done loop: its rounds", () => {
     expect([sent, w.budget.snapshot().requests.used]).toEqual([2, 4]);
   });
 
+  it("runs its turns as an until-done loop's work", async () => {
+    let kind: string | undefined;
+    const w = window({ turns: [() => void (kind = loopNow()?.kind)], checks: [0] });
+    await w.type(FIVE);
+    expect(kind).toBe("until");
+  });
+
   it("ends when the rounds run out", async () => {
     const w = window({ checks: [1, 1] });
     await w.type('/loop --until "npm test" --max-rounds 2 fix it');
@@ -303,6 +318,12 @@ describe("the window's until-done loop: a limit", () => {
     await w.type(UNTIL);
     expect(w.said).toEqual(["limit: requests", STATE, N3]);
     expect(w.prompts).toEqual([]);
+  });
+
+  it("ends it when a charge was not reported under a cost limit", async () => {
+    const w = window({ limits: { cost: 1000 }, turns: [() => w.request("unknown")] });
+    await w.type(UNTIL);
+    expect(w.said).toEqual([STATE, "limit: unknown", N3]);
   });
 
   it("is never told as the user's stop: not in a turn, nor in a check", async () => {
@@ -375,6 +396,25 @@ describe("the window's until-done loop: a request that cost nothing under the co
     const rounds = window({ ...cost, turns: [() => rounds.request(0)], checks: [0] });
     await rounds.type(FIVE);
     expect(rounds.said.at(-1)).toBe(DONE);
+  });
+
+  it("ends it once a /budget change has left the cost limit alone", async () => {
+    const w = window({
+      limits: { cost: 1000, requests: 9 },
+      turns: [(stop) => {
+        w.budget.set("requests", undefined);
+        w.request(0);
+        return { ended: undefined, stopped: stop.aborted };
+      }],
+    });
+    await w.type(UNTIL);
+    expect(w.said).toEqual([STATE, FREE]);
+  });
+
+  it("does not end it once a /budget change has put another limit beside it", async () => {
+    const w = window({ ...cost, turns: [() => (w.budget.set("requests", 9), w.request(0))], checks: [0] });
+    await w.type(UNTIL);
+    expect(w.said.at(-1)).toBe(DONE);
   });
 
   it("ends nothing when it settles after its loop has ended: not the loop running then, nor its own later requests", async () => {
