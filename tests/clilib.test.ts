@@ -2767,7 +2767,7 @@ describe("a round's command line", () => {
   });
 
   it("keeps a prompt as one argument, also one that looks like flags, through resumeArgs", () => {
-    for (const print of ["-r", "--resume", "--every 1h --lead x:1 \"it's\"", "fix -r\nand -c", "-x"]) {
+    for (const print of ["-r", "--resume", "--every 1h --lead x:1 \"it's\"", "fix -r\nand -c", "-x", "  check it\n"]) {
       expect(args({ print })).toEqual([`--print=${print}`]);
       expect(resumeArgs(args({ print }))).toEqual([`--print=${print}`]);
     }
