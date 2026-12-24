@@ -9,15 +9,16 @@ import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { exitSignals, NEW_SKILL_IN_PRINT } from "../src/clilib.js";
 import type { BudgetSnapshot } from "../src/core/budget.js";
-import { limitLine } from "../src/core/budgetText.js";
+import { limitLine, noPriceAtLaunch } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
 import { LedgerBlocked } from "../src/core/loopLedger.js";
 import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockFolder, take } from "../src/core/loopLock.js";
 import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT,
-  noteBefore, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut, sessionInUse, STARTS_NEW, STILL_FAILS, stuckLine, waitSet,
+  checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, loopFinished, loopNotStarted, NEEDS_COMMAND,
+  NEEDS_LIMIT, noRequest, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
+  STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
@@ -1276,5 +1277,124 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     await r.closed;
     expect([r.stdout(), r.stderr(), h.sent.length]).toEqual(["", `${FREE_REQUEST}\n`, 1]);
     expect(state()).toMatchObject({ ended: { how: "free", reason: null }, used: { requests: 1, units: 0, unknown: 0 } });
+  });
+});
+
+// `tachi -p "<prompt>" --every <time>` as a user runs it (part 2a): the loop's own process, and its rounds as it starts them,
+// each a process of its own. The intervals are short, as no made-up clock reaches either. Every loop has a rounds limit.
+describe("a -p timer loop", { timeout: 60_000 }, () => {
+  const EVERY = ["--every", "1s", "--max-rounds", "2"];
+  const loopEvents = (r: Run) =>
+    lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: unknown }).flatMap((e) => (e.event === "loop" ? [e.data] : []));
+
+  // The settings file's fallback would end each round's launch, as it names a worker: only the empty one typed, read back by
+  // the round, lets it run.
+  it("every: two rounds and the loop finishes", async () => {
+    const h = await harness();
+    settings(h, { lead: "openai:other", fallback: "claude-code" });
+    const prompt = "-r look at it";
+    const r = h.tachi([...LEAD, `--print=${prompt}`, "--fallback", "", ...EVERY, "--json"]);
+    expect(await r.closed).toBe(0);
+    expect(h.sent.map((request) => [(request as Request & { model: string }).model, lastText(request).includes(prompt)])).toEqual([["lead", true], ["lead", true]]);
+    expect(r.stdout().split('"done"')).toHaveLength(3);
+    expect(loopEvents(r)).toEqual([{ round: 1, of: 2, ended: "finished" }, { round: 2, of: 2, ended: "finished" }, { ended: "finished" }]);
+    expect(lines(r.stderr()).filter((line) => /^(The loop|Round) /.test(line))).toEqual([roundLine(1, 2, "finished"), roundLine(2, 2, "finished"), loopFinished(2, 2)]);
+    expect(h.calls().filter((c) => c[0] === "run" && c.some((a) => a.endsWith(":/work")))).toHaveLength(2);
+    const [id] = locks(h);
+    expect([records(h), locks(h).length, inFolder(roundLockFolder(loops(h), id!, "")).length]).toEqual([[], 1, 2]);
+  });
+
+  it.each([
+    ["with --until", [...LEAD, ...EVERY, "--until", "CHECK it"], {}, UNTIL_AND_EVERY],
+    ["with no limit", [...LEAD, "--every", "1s"], {}, NEEDS_LIMIT],
+    [
+      "dollars alone and a local worker", ["--lead", "openrouter:lead", "--no-memory", "--every", "1s", "--max-cost", "1"],
+      { worker: "ollama:x" }, costAlone("--max-cost", "ollama:x"),
+    ],
+    ["dollars alone and a lead with no price", [...LEAD, "--every", "1s", "--max-cost", "1"], {}, noPriceAtLaunch("openai:lead")],
+  ])("every: refused %s", async (_why, args, given, line) => {
+    const h = await harness();
+    settings(h, given);
+    const r = h.tachi([...args, "-p", "look"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${line}\n`]);
+    expect([h.sent.length, inFolder(loops(h)), copies(h)]).toEqual([0, [], []]); // nor a loop's lock
+  });
+
+  it("every: its record cannot be made", async () => {
+    const h = await harness();
+    blocked(loops(h));
+    const r = h.tachi([...LEAD, ...EVERY, "-p", "look"]);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    errorIn(r.stderr().trimEnd(), recordNotWritten);
+    expect(h.sent).toHaveLength(0);
+  });
+
+  it("every: a round that sent no request", async () => {
+    const h = await harness();
+    h.box("hold-start");
+    h.box("start", "fail");
+    const r = h.tachi([...LEAD, ...EVERY, "-p", "look", "--json"]);
+    expect(await r.closed).toBe(1);
+    const { id, state } = left(h);
+    expect(r.stderr()).toContain("The sandbox could not start: docker: Error response from daemon: made-up failure.");
+    expect(lines(r.stderr()).slice(-1)).toEqual([noRequest(1, id)]);
+    expect(r.stderr().split("tachi loop resume")).toHaveLength(2); // the advice, once
+    expect(loopEvents(r)).toEqual([{ round: 1, of: 2, ended: "no request" }, { ended: "no request", resume: id }]);
+    expect([h.sent.length, state.state, state.ended, state.roundsUsed]).toEqual([0, "unfinished", "noRequest", 0]);
+  });
+
+  it("every: a finished loop fails when one of its rounds did", async () => {
+    const h = await harness(() => ({ status: 400 }));
+    const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1s", "--max-rounds", "1", "-p", "look"]);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    expect(lines(r.stderr())).toEqual([expect.stringContaining("the stand-in refused"), roundLine(1, 1, "failed"), loopFinished(1, 1)]);
+    expect([h.sent.length, records(h)]).toEqual([1, []]);
+  });
+
+  it("every: a round that cannot be started", async () => {
+    const h = await harness();
+    const missing = path.join(h.top, "no-such-node");
+    const r = h.tachi([...LEAD, ...EVERY, "-p", "look"], { imports: [imported(`process.execPath = ${JSON.stringify(missing)};`)] });
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([1, "", 0]);
+    expect(lines(r.stderr())).toEqual([expect.stringMatching(/^spawn .*ENOENT$/), noRequest(1, left(h).id)]);
+  });
+
+  // The loop's process learns it over the channel, as the round's record cannot say it.
+  it("every: a round whose record cannot be written", async () => {
+    let answer!: (reply: Reply) => void;
+    const h = await harness(() => new Promise<Reply>((resolve) => (answer = resolve)));
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look", "--json"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    const { id, state } = left(h);
+    const file = recordFile(roundFolder(loops(h), id, state.uncounted[0]!));
+    chmodSync(file, 0o444);
+    r.child.stderr!.once("data", () => existsSync(file) && chmodSync(file, 0o666)); // W21, so that the round can be closed
+    onTestFinished(() => void (existsSync(file) && chmodSync(file, 0o666)));
+    answer(READS);
+    expect([await r.closed, h.sent.length, said(r, recordNotWritten)]).toEqual([1, 1, 1]);
+    expect(loopEvents(r)).toEqual([{ ended: "record", resume: id }]);
+    expect(left(h).state).toMatchObject({ ended: "notWritten", totals: [{ how: "notWritten", used: { requests: 1, unknown: 1 } }] });
+  });
+
+  // Each reaches the loop's process alone, so its round only loses the channel. The run is closed once both have ended, as the
+  // round has its output. After Ctrl-C the round is counted. SIGTERM ends the loop's process at once, leaving that to the next one;
+  // on Windows its round may end with it, no ending written (answers.md item 40).
+  it.each([["SIGINT", "loopGone"], ["SIGTERM", undefined]] as const)("every: %s to the loop's process stops its round too", async (sig, counted) => {
+    const h = await harness(() => new Promise<Reply>(() => {}));
+    const go = path.join(h.top, "go");
+    const module = imported(`import { existsSync } from "node:fs";
+      const timer = !process.env.TACHI_LOOP_ROUND && setInterval(() => {
+        if (!existsSync(${JSON.stringify(go)})) return;
+        clearInterval(timer);
+        process.emit("${sig}", "${sig}");
+      }, 20).unref();`);
+    const r = h.tachi([...LEAD, "--sandbox", "off", ...EVERY, "-p", "look"], { imports: [module] });
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    writeFileSync(go, "");
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([128 + constants.signals[sig], "", 1]);
+    const { id, state } = left(h);
+    expect([state.ended, state.totals.map((row) => row.how), state.uncounted.length]).toEqual(["stopped", counted ? [counted] : [], counted ? 0 : 1]);
+    if (counted) expect(lines(r.stderr())).toEqual([LOOP_GONE, roundLine(1, 2, "stopped"), notFinished(id)]);
+    else expect(readRound(roundFolder(loops(h), id, state.uncounted[0]!))).toMatchObject({ used: { requests: 1 } });
   });
 });

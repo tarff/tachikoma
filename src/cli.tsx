@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import os, { constants } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs, styleText } from "node:util";
 import chalk from "chalk";
 import type { Instance } from "ink";
@@ -52,8 +54,10 @@ import {
   resolve,
   resumed,
   resumeArgs,
+  roundArgs,
   roundEnd,
   roundLimits,
+  roundModels,
   roundPrompt,
   roundSettings,
   type Saved,
@@ -70,20 +74,22 @@ import {
   tilde,
   turnAnswer,
   typedInPrint,
+  typedOptions,
   waitForBackground,
   WindowSessions,
 } from "./clilib.js";
-import { Budget, type Reason, UNITS_PER_DOLLAR } from "./core/budget.js";
+import { Budget, type Reason, UNITS_PER_DOLLAR, unpricedUnderCostAlone } from "./core/budget.js";
 import { budgetLines, HELP_FLAGS, limitLine, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
 import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
 import { loopsDir, roundFolder } from "./core/loopLock.js";
-import { type NewLoop, ownNewLoop, ownRound, tellLoop } from "./core/loopOwner.js";
-import { addRow } from "./core/loopRecord.js";
+import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
+import { addRow, type StartRow } from "./core/loopRecord.js";
 import {
-  HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, loopNotStarted, recordNotWritten,
+  HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, loopNotStarted,
+  recordNotWritten,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -91,6 +97,7 @@ import { sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
 import { Stats } from "./core/stats.js";
 import { Tasks } from "./core/tasks.js";
+import { loopClock, type RoundProcess, runTimer, timerSchedule } from "./core/timerLoop.js";
 import { type Kit, keptPlaces, leadKept, mergeCopy } from "./core/writer.js";
 import { keptCopies as keptLine, WHERE } from "./core/writerText.js";
 import { errorText, type Message, type Part, type Provider, type Setup } from "./core/types.js";
@@ -170,6 +177,7 @@ Usage:
   tachi [--lead <provider:model>] [options]          interactive session
   tachi [--lead <provider:model>] -p "<prompt>"      run one prompt, print the answer, exit
 ${HELP_UNTIL_USAGE}
+${HELP_EVERY_USAGE}
   tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
                       [--keychain]                   --keychain seals the tokens with a key in the keychain
   tachi logout chatgpt                               sign out of ChatGPT
@@ -209,6 +217,7 @@ sites allows only the settings' "allowedSites"
   --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)
 ${HELP_FLAGS}
 ${HELP_UNTIL}
+${HELP_EVERY}
 ${HELP_MAX_ROUNDS}
 ${HELP_LOOP_DEFAULTS}
   -p, --print <prompt>  run without the interface
@@ -399,8 +408,9 @@ try {
       "max-requests": { type: "string" },
       "max-cost": { type: "string" },
       "time-counts": { type: "string" },
-      // A loop's check command and its rounds limit (release 13a plan, step 17).
+      // A loop's check command or its interval, and its rounds limit (release 13a plan, step 17 and part 2a).
       until: { type: "string" },
+      every: { type: "string" },
       "max-rounds": { type: "string" },
       print: { type: "string", short: "p" },
       json: { type: "boolean" },
@@ -421,6 +431,7 @@ if (parsed.help) {
   process.exit(0);
 }
 
+const quit = () => process.exit(128 + constants.signals.SIGINT);
 // The signals that are the user's stop of a -p loop (release 13a plan, step 17) or of a timer loop's round (part 2a), `ended`
 // being its owner's; gives whether the user has stopped it.
 const userStops = (stop: LoopStop, ended: (how: "stopped") => void) => {
@@ -527,6 +538,96 @@ const bus = new Bus();
 const sessionId = randomUUID();
 const stats = new Stats(bus);
 const interactive = parsed.print === undefined;
+
+// What a -p loop of either kind starts with: its one stop, its own lines, and its owner (core/loopOwner.ts), which takes the
+// loop's lock and writes the first row of its record; without them the launch ends (release 13a plan, step 17).
+const startLoop = (repeat: StartRow["repeat"], time: () => number) => {
+  const lines = loopLines((line) => console.error(line));
+  const stop = loopStop({ stopped: () => owner.ended("stopped"), quit: () => quit() });
+  const { time: most, requests, cost } = options.limits;
+  const start: StartRow = {
+    row: "start",
+    id: sessionId,
+    name: parsed.name?.trim() || null,
+    prompt: parsed.print!,
+    repeat,
+    limits: { rounds: options.maxRounds ?? null, time: most ?? null, requests: requests ?? null, cost: cost ?? null },
+    options: savedOptions(options, leadSpec, loaded.settings),
+  };
+  let owner: NewLoop;
+  try {
+    owner = ownNewLoop(loopsDir(root), start, { time, stop: stop.stop, say: lines.say });
+  } catch (err) {
+    fail(visible(recordNotWritten(errorText(err))));
+  }
+  return { start, lines, stop, owner, stopped: userStops(stop, owner.ended) };
+};
+// The process of a timer loop's round: this program again, with the same Node options and environment, and a channel to it.
+// Its output is this one's, and so is its console, if any: a terminal's Ctrl-C reaches both.
+const startRoundProcess = (folder: string, args: string[]): RoundProcess => {
+  let child: ChildProcess | undefined;
+  const exited = new Promise<Awaited<RoundProcess["exited"]>>((resolve) => {
+    let message: RoundMessage | undefined;
+    try {
+      child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...args], {
+        env: { ...process.env, TACHI_LOOP_ROUND: folder }, stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true,
+      });
+    } catch (error) {
+      return resolve({ error }); // spawn throws some of the system's errors, and emits others
+    }
+    const { pid } = child;
+    child.on("message", (m) => (message = m as RoundMessage));
+    child.on("error", (error) => pid === undefined && resolve({ error })); // a started one still comes to its exit
+    child.on("exit", () => resolve({ message }));
+  });
+  return { exited, letGo: () => void (child?.connected && child.disconnect()) };
+};
+// A timer loop, `tachi -p "<prompt>" --every <time>` (release 13a plan, part 2a), all of it: this process keeps the schedule
+// and the record, and each round is a process of its own, so nothing below this runs here: no budget, model, session or
+// box. What only a round can find, such as a missing key, the first round says.
+if (options.every) {
+  const models = [leadSpec, options.fallback, options.worker, options.judge];
+  const unpriced = unpricedUnderCostAlone(options.limits, models);
+  if (unpriced !== undefined) fail(visible(noPriceAtLaunch(unpriced)));
+  const local = costAloneRefusal(options.limits, options.maxRounds, models);
+  if (local !== undefined) fail(visible(local));
+  const { shortest, longest = null } = options.every;
+  const counts = options.timeCounts;
+  const clock = loopClock({ counts, held: 0, limit: options.limits.time ?? null, launched });
+  const { start, lines, stop, owner, stopped } = startLoop({ every: { shortest, longest }, typed: typedOptions(parsed) }, clock.time);
+  try {
+    owner.running();
+  } catch (err) {
+    fail(visible(recordNotWritten(errorText(err))));
+  }
+  process.on("SIGINT", stop.press);
+  // After userStops' own, which tells the owner. The round, its channel gone, stops by itself, and is counted by the next
+  // process to have the loop's lock.
+  for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning));
+  const emit = (data: unknown) => void (parsed.json && console.log(jsonLine("loop", data)));
+  const { how, failed } = await runTimer({
+    loops: loopsDir(root),
+    id: sessionId,
+    counts,
+    clock,
+    schedule: timerSchedule({ shortest, longest }),
+    start: (folder) => startRoundProcess(folder, roundArgs(start, parsed)),
+    // A settings file that cannot be read now is the round's to say.
+    models() {
+      const now = loadSettings();
+      return roundModels(start, process.env, "problem" in now ? {} : now.settings);
+    },
+    ledger: owner.ledger,
+    signal: stop.signal,
+    say: lines.say,
+    emit,
+    ended: owner.ended,
+    keep: owner.keep,
+  });
+  process.exit(loopEnd({
+    candidate: how, pressed: stopped(), ledger: owner.ledger, limit: undefined, owner, id: sessionId, lines, timer: { failed }, emit,
+  }));
+}
 const gray = (line: string) => styleText("gray", visible(line), { stream: process.stderr });
 // Said once, when a hook run by a shell is in force and there is no Git Bash (release 8b plan, choice 2).
 const bashLine = gitBashLine(loaded.settings);
@@ -697,44 +798,19 @@ const stopServers = () => {
 };
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
 if (round) round.close = stopServers;
-// A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`: its one stop, its own lines, and its owner
-// (core/loopOwner.ts), which takes the loop's lock and writes the first row of its record before the copy is listed, before
-// any other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the
-// owner's ledger, which refuses them until the loop runs, and an exit before that removes the record. Undefined in every
-// other launch, and each line for a loop below asks that first.
-const startLoop = (until: string) => {
-  const lines = loopLines((line) => console.error(line));
-  const stop = loopStop({ stopped: () => owner.ended("stopped"), quit: () => quit() });
-  const { time, requests, cost } = options.limits;
-  let owner: NewLoop;
-  try {
-    owner = ownNewLoop(
-      loopsDir(root, data),
-      {
-        row: "start",
-        id: sessionId,
-        name: parsed.name?.trim() || null,
-        prompt: parsed.print!,
-        repeat: { until },
-        limits: { rounds: options.maxRounds ?? null, time: time ?? null, requests: requests ?? null, cost: cost ?? null },
-        options: savedOptions(options, leadSpec, loaded.settings),
-      },
-      { time: () => budget.snapshot().time.used, stop: stop.stop, say: lines.say },
-    );
-  } catch (err) {
-    fail(visible(recordNotWritten(errorText(err))));
-  }
-  budget.ledger = owner.ledger;
-  return { until, lines, stop, owner, stopped: userStops(stop, owner.ended) };
-};
-const loop = parsed.until === undefined ? undefined : startLoop(parsed.until);
+// A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`, made before the copy is listed, before any
+// other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the owner's
+// ledger, which refuses them until the loop runs, and an exit before that removes the record. Undefined in every other
+// launch, and each line for a loop below asks that first.
+const loop = parsed.until === undefined ? undefined
+  : { until: parsed.until, ...startLoop({ until: parsed.until }, () => budget.snapshot().time.used) };
+if (loop) budget.ledger = loop.owner.ledger;
 const looped = loop ?? round; // for what a loop and a timer loop's round do alike: their stop, and their own lines
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
 // the exit handlers remove the copy and any box already started (executor.ts); at the instruction files' question, it
 // is read as a key, and exits the same way (askAtStart).
 const keepCopy = sandbox === "copy" ? dropOnExit(path.join(dataDir(), "copies", sessionId)) : undefined;
-const quit = () => process.exit(128 + constants.signals.SIGINT);
 // Release 12b plan, step 31 (choice 10): before the sandbox is set up, whose set-up can already make the project's
 // .tachikoma, and before anything else writes to the project, the writer copies of sessions that have ended are settled,
 // a merge a crash cut short undone first (writerCopy.ts, recoverWriters), whether or not this launch has a sandbox. The

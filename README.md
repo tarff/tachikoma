@@ -221,6 +221,7 @@ Usage:
   tachi [--lead <provider:model>] [options]          interactive session
   tachi [--lead <provider:model>] -p "<prompt>"      run one prompt, print the answer, exit
   tachi -p "<prompt>" --until "<command>"           run the prompt again until the command passes
+  tachi -p "<prompt>" --every <time>                 run the prompt again on a timer
   tachi login chatgpt [--new | --account <number>]   sign in to use your ChatGPT plan;
                       [--keychain]                   --keychain seals the tokens with a key in the keychain
   tachi logout chatgpt                               sign out of ChatGPT
@@ -265,6 +266,8 @@ Options:
   --until <command>     with -p: run the prompt, then this command, and the prompt again with the command's
                         output until it exits with 0; the command runs without asking, where the model's
                         commands run. A loop needs a limit: --max-rounds, --max-time, --max-requests or --max-cost
+  --every <time>        with -p: run the prompt again each time this long has passed, such as 30m, each round
+                        a run of its own; 10m-2h lets the model pick each wait between the two. Needs a limit
   --max-rounds <n>      stop a loop after this many rounds (no limit unless set)
                         A -p loop that names no mode runs in never when its sandbox is copy, and one that names
                         no sandbox runs in copy; a timer loop's --max-time counts all the time since it started
