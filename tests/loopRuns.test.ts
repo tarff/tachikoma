@@ -16,7 +16,8 @@ import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockF
 import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, loopFinished, loopNotStarted, NEEDS_COMMAND,
+  checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
+  loopFinished, loopNotStarted, NEEDS_COMMAND,
   NEEDS_LIMIT, noRequest, noteBefore, notFinished, ONLY_WITH_PRINT, recordNotWritten, roundLine, roundsRanOut, sessionInUse, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
@@ -189,6 +190,36 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi([...LEAD, "-p", "/new-skill a skill for deploys", "--until", "CHECK it", "--max-rounds", "1"]);
     expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEW_SKILL_IN_PRINT}\n`]);
     expect([h.sent.length, inFolder(loops(h)), copies(h), inFolder(sessionsDir(h.proj, h.data))]).toEqual([0, [], [], []]);
+  });
+
+  // Whether a skill has the name is read from the real folders by the launch, whatever kind of run it is.
+  const loopSkill = (h: Harness, more = "") => {
+    const skill = path.join(settingsDir(h.home), "skills", "loop");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(path.join(skill, "SKILL.md"), `---\nname: loop\ndescription: Loop\n${more}---\nCount the red kites over $ARGUMENTS.\n`);
+  };
+  it("-p: /loop is refused", async () => {
+    const h = await harness();
+    for (const args of [
+      ["-p", "/loop --every 30m check it"],
+      ["-p", " /LOOP check it", "--until", "CHECK it", "--max-rounds", "1"],
+      ["-p", "/loop", "--every", "1s", "--max-rounds", "1"],
+    ]) {
+      const r = h.tachi([...LEAD, ...args]);
+      expect([await r.closed, r.stdout(), r.stderr()], args.join(" ")).toEqual([1, "", `${LOOP_IN_PRINT}\n`]);
+      expect([h.sent.length, inFolder(h.data)], args.join(" ")).toEqual([0, []]); // so no loop's record or lock, copy or session
+    }
+    loopSkill(h, "user-invocable: false\n"); // one the user may not type
+    const r = h.tachi([...LEAD, "-p", "/loop the hill"]);
+    expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([1, "", `${LOOP_IN_PRINT}\n`, 0]);
+  });
+
+  it("-p: /loop with a skill of that name runs the skill", async () => {
+    const h = await harness();
+    loopSkill(h);
+    const r = h.tachi([...LEAD, "-p", "/loop the hill"]);
+    expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "done\n", "", 1]);
+    expect(lastText(h.sent[0]!)).toContain("Count the red kites over the hill.");
   });
 
   // Ollama's address is a server of the test's own, so a launch that asked for it would be seen, and no real one is reached.

@@ -700,16 +700,20 @@ export function turnAnswer(before: Message | undefined, messages: Message[]): st
 // the user may type, found as the window finds it (`find`, the registry's), the rest of the text its arguments and the
 // trimmed text its typed line; or nothing, and the text is sent as it is, a `/word` that names no skill included.
 export const NEW_SKILL_IN_PRINT = "/new-skill does not run with -p: there is no one to ask before a skill is saved.";
+const firstWord = (text: string) => text.trim().split(/\s+/)[0]!;
 export function typedInPrint(
   text: string,
   find: (spelling: string) => Skill | undefined,
 ): "new-skill" | { skill: Skill; args: string; line: string } | undefined {
   const line = text.trim();
-  const [first = ""] = line.split(/\s+/);
+  const first = firstWord(line);
   if (first.toLowerCase() === "/new-skill") return "new-skill";
   const skill = first.startsWith("/") ? find(first.slice(1)) : undefined;
   return skill && { skill, args: line.slice(first.length).trim(), line };
 }
+// Whether -p's first word is /loop, in any letter case (release 13a plan, part 2a, piece 16): the launch refuses it unless
+// typedInPrint finds a skill of that name.
+export const typesLoop = (text: string) => firstWord(text).toLowerCase() === "/loop";
 
 // Claude Code's headless page, "Background tasks at exit": -p's waiting line after 5 s (background commands plan, "Numbers
 // in this plan").

@@ -52,6 +52,8 @@ export const STARTS_NEW =
 export const ROUNDS_WITHOUT_LOOP = "--max-rounds works only with --until or --every.";
 // A blank --until (approved 2026-12-22, answers.md item 59).
 export const NEEDS_COMMAND = "--until needs a command";
+// A -p prompt whose first word is /loop, with no skill of that name (approved 2026-12-24, answers.md item 107 c).
+export const LOOP_IN_PRINT = "/loop works only in a session. With -p, use --until or --every.";
 
 // W14: a rounds limit, by the rule and the wording of a request limit.
 export const parseRounds = (value: string) => parseRequests(value, LIMIT_FLAGS.rounds);
