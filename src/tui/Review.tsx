@@ -1,4 +1,5 @@
 import { constants } from "node:buffer";
+import { realpathSync } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { Box, Text, useInput, usePaste, useWindowSize } from "ink";
@@ -6,7 +7,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import type { Protection } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import { protectedPart } from "../safety/protected.js";
-import { type ApplyOptions, applyChange, CANNOT_MERGE, type Outcome, type ToReview, toReview } from "../sandbox/apply.js";
+import { type ApplyOptions, applyChange, CANNOT_MERGE, type Outcome, placeOf, stateOf, type ToReview, toReview } from "../sandbox/apply.js";
 import { type Change, changes } from "../sandbox/changes.js";
 import { fileDiff } from "../sandbox/diff.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
@@ -84,8 +85,10 @@ function cell(r: Extract<Item, { change: Change }>, readOnly = false): string {
 
 // The diff of one change, for the detail view (Task 18's fileDiff), read from the copy's base/ and work/. Each file's
 // size is checked against Node's longest string before it is read (`most`, a test's smaller), since a larger file cannot
-// be held as one string. Links and paths whose type changed are shown as what they were and are (choice 26).
-export async function diffOf(c: Change, folder: string, most: number = constants.MAX_STRING_LENGTH): Promise<Line[]> {
+// be held as one string. Links and paths whose type changed are shown as what they were and are (choice 26). A change
+// listed again after it was applied (apply.ts, toReview) is compared with the project's file as it is now, found and read
+// as apply does, as that is what applying it changes; where apply takes nothing there for a file, its words say so.
+export async function diffOf(c: Change, { folder, manifest }: Pick<ReviewCopy, "folder" | "manifest">, most: number = constants.MAX_STRING_LENGTH): Promise<Line[]> {
   if (!("binary" in c)) {
     // One line each, a line break in a link's target escaped as any other control character (describe.ts, screen).
     return [
@@ -94,26 +97,26 @@ export async function diffOf(c: Change, folder: string, most: number = constants
       { text: c.kind === "link" ? LINKS_BY_HAND : TYPES_BY_HAND },
     ];
   }
-  // Each side's file, or none for the side an added or deleted file does not have; read without following a link. A file
-  // the box added, applied before and deleted since is in neither copy (apply.ts, toReview).
-  const sizeOf = async (copy: string, has: boolean) => {
+  const at = c.applied === undefined ? undefined : await placeOf(realpathSync.native(manifest.root), c.path, false, manifest.ignoresCase ?? false);
+  if (at && "why" in at) return [{ text: at.why }];
+  const now = at && (await stateOf(at.file));
+  if (at?.blocked || now?.kind === "other") return [{ text: CANNOT_MERGE }];
+  // Each side's file, or none for the side an added or deleted file does not have; read without following a link.
+  const sizeOf = async (file: string, has: boolean) => {
     if (!has) return { file: undefined, size: 0 };
-    const file = path.join(folder, copy, ...c.path.split("/"));
-    const st = await lstat(file).catch((err: NodeJS.ErrnoException) => {
-      if (copy === "base" && c.applied !== undefined && (err.code === "ENOENT" || err.code === "ENOTDIR")) return undefined;
-      throw err;
-    });
-    if (!st) return { file: undefined, size: 0 };
+    const st = await lstat(file);
     return st.isFile() ? { file, size: st.size } : null;
   };
-  const sides = [await sizeOf("base", c.kind !== "added"), await sizeOf("work", c.kind !== "deleted")];
+  const inCopy = (copy: string) => path.join(folder, copy, ...c.path.split("/"));
+  const sides = [await sizeOf(at?.file ?? inCopy("base"), now ? now.kind === "file" : c.kind !== "added"), await sizeOf(inCopy("work"), c.kind !== "deleted")];
   if (sides.some((s) => s === null)) return [{ text: noLongerAFile(c.path) }];
   const [before, after] = sides as { file: string | undefined; size: number }[];
   if (before!.size > most || after!.size > most) return [{ text: tooLarge(before!.size, after!.size) }];
   const read = (s: { file: string | undefined }) => (s.file ? readFile(s.file) : Promise.resolve(Buffer.alloc(0)));
   const lines = fileDiff(await read(before!), await read(after!));
-  const flipped = c.execBefore !== undefined && c.execAfter !== undefined && c.execBefore !== c.execAfter;
-  return [...(flipped ? [{ text: executable(c.execBefore!, c.execAfter!) }] : []), ...(lines.length ? lines : flipped ? [] : [{ text: NO_LINES }])];
+  const execBefore = !now ? c.execBefore : now.kind === "file" ? now.exec : undefined;
+  const flipped = execBefore !== undefined && c.execAfter !== undefined && execBefore !== c.execAfter;
+  return [...(flipped ? [{ text: executable(execBefore, c.execAfter!) }] : []), ...(lines.length ? lines : flipped ? [] : [{ text: NO_LINES }])];
 }
 
 // What a read-only showing lists (step 20): the copy's changes less what git ignores, which are counted, and what work/
@@ -355,7 +358,7 @@ export function Review({
     const at = s.at;
     let lines: Line[];
     try {
-      lines = await diffOf(r.change, folder);
+      lines = await diffOf(r.change, copy);
     } catch (err) {
       lines = [{ text: diffUnread(errorText(err)) }];
     }

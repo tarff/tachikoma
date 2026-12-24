@@ -892,6 +892,154 @@ describe("a copy's file that changed after it was applied", () => {
     }
   });
 
+  // Release 13a, piece 2b-36: the same for a delete never applied before, the file's text unchanged by the rename.
+  it("is not deleted under its old name after a crash right after the delete half of a rename in letter case", async () => {
+    const w = world({ "Readme.md": "a\n", "z.txt": "z\n" });
+    rename(w, "Readme.md", "README.md");
+    w.box("z.txt", "Z\n");
+    w.user("z.txt", "the user's\n"); // a conflict, which keeps the copy open
+    await expect(applyChange(await w.change("Readme.md"), w.ctx, false, { step: crashAt("done") })).rejects.toThrow("crash");
+    expect(await paths(w)).toEqual(["added README.md", "changed z.txt"]);
+    expect((await applyAll(w)).map((o) => o.result)).toEqual(["applied", "conflict"]);
+    expect(await paths(w)).toEqual(["changed z.txt"]);
+    await applyAll(w);
+    expect(names(w)).toEqual(["README.md", "z.txt"]);
+    expect(w.read("README.md")).toBe("a\n");
+  });
+
+  it("is not deleted under its old name when that delete was skipped and the new name merged in", async (t) => {
+    const w = world({ "Readme.md": "a\n" });
+    needGit(t, w);
+    rename(w, "Readme.md", "README.md");
+    expect(await applyChange(await w.change("README.md"), w.ctx, true, { env: w.env })).toEqual({ path: "README.md", result: "applied" });
+    expect(await paths(w)).toEqual(oneName(w) ? [] : ["deleted Readme.md"]);
+    await applyAll(w);
+    expect(w.read("README.md")).toBe("a\n");
+    expect(names(w).length).toBe(1);
+  });
+
+  it("is not deleted under its old name when a second apply was cut, of the old name or the new, and the user put the file back since", async () => {
+    for (const cut of ["old", "new"]) {
+      const w = world({ "new.txt": "a\n" });
+      if (cut === "old") {
+        w.box("new.txt", "one\n");
+        await applyAll(w);
+      }
+      rename(w, "new.txt", "New.txt");
+      w.box("New.txt", "one\n");
+      const [added, deleted] = (await review(w)).changes;
+      await expect(applyChange(deleted!, w.ctx, false, { step: crashAt("done") })).rejects.toThrow("crash");
+      expect(await applyChange(added!, w.ctx)).toEqual({ path: "New.txt", result: "applied" });
+      if (cut === "new") {
+        w.box("New.txt", "two\n");
+        const again = (await review(w)).changes.find((c) => c.path === "New.txt");
+        await expect(applyChange(again!, w.ctx, false, { step: crashAt("rename") })).rejects.toThrow("crash");
+      }
+      w.user("New.txt", "a\n"); // as the snapshot had it, which a delete of the old name takes
+      expect(await paths(w)).toEqual(cut === "new" ? ["added New.txt"] : []);
+      await applyAll(w);
+      expect(w.read("New.txt")).toBe("a\n");
+    }
+  });
+
+  it("is still deleted under its old name when the copy has the new name no more and an earlier version's log says nothing of it", async (t) => {
+    const w = world({ "Readme.md": "a\n" });
+    needGit(t, w);
+    w.ctx.manifest.ignoresCase = oneName(w);
+    rename(w, "Readme.md", "README.md");
+    expect(await applyChange(await w.change("README.md"), w.ctx, true, { env: w.env })).toEqual({ path: "README.md", result: "applied" });
+    writeFileSync(path.join(w.copies, "applied.jsonl"), w.log().map(({ copy, ...row }) => `${JSON.stringify(row)}\n`).join(""));
+    gone(w, "README.md");
+    expect(await paths(w)).toEqual(["deleted Readme.md"]);
+    await applyAll(w);
+    expect(names(w)).toEqual(oneName(w) ? [] : ["README.md"]);
+  });
+
+  it("is kept when the copy takes back a rename in letter case whose delete was never made, skipped or the file deleted by the user", async (t) => {
+    for (const [by, from, to] of [["skip", "Readme.md", "README.md"], ["user", "Readme.md", "README.md"], ["skip", "src/a.md", "Src/a.md"]] as const) {
+      const w = world({ [from]: "a\n" });
+      needGit(t, w);
+      const [old, now] = [from.split("/")[0]!, to.split("/")[0]!];
+      rename(w, old, now);
+      if (by === "user") unlinkSync(w.at(from));
+      expect(await applyChange(await w.change(to), w.ctx, true, { env: w.env })).toEqual({ path: to, result: "applied" });
+      rename(w, now, old);
+      expect(await paths(w)).toEqual(oneName(w) ? [] : [`deleted ${to}`]);
+      // A change of the copy's after it is applied as any other.
+      w.box(from, "two\n");
+      expect(await paths(w)).toEqual(oneName(w) ? [`changed ${from}`] : [`deleted ${to}`, `changed ${from}`]);
+      await applyAll(w);
+      if (oneName(w) || by === "skip") expect(w.read(from)).toBe("two\n");
+      if (!oneName(w)) expect(existsSync(w.at(to))).toBe(false);
+    }
+  });
+
+  it("is not deleted when its name, or its folder's, in other letter case is a path to be applied by hand", async () => {
+    for (const rel of ["A.TXT", "A.TXT/in.txt"])
+      for (const ignoresCase of [true, false]) {
+        const w = world({ "a.txt": "a\n" });
+        w.ctx.manifest.ignoresCase = ignoresCase;
+        gone(w, "a.txt");
+        unlinkSync(w.at("a.txt")); // by the user, so its delete is a conflict and never begun
+        w.box(rel, "one\n");
+        expect(await applyChange(await w.change(rel), w.ctx)).toEqual({ path: rel, result: "applied" });
+        if (rel === "A.TXT") gone(w, rel);
+        else rmTree(path.join(w.ctx.work, "A.TXT"));
+        w.box("a.txt/in.txt", "one\n");
+        expect(await paths(w)).toEqual(ignoresCase ? ["type a.txt"] : [`deleted ${rel}`, "type a.txt"]);
+        if (!ignoresCase) continue; // the test's own disk may not tell the two apart
+        await applyAll(w);
+        expect(w.read(rel)).toBe("one\n");
+      }
+  });
+
+  it("is listed as deleted again when its second apply, a delete, was cut before the swap, and is a conflict once the user edits it", async () => {
+    for (const [step, mine, listed, outcome] of [
+      ["rename", undefined, ["deleted a.txt"], "applied"],
+      ["rename", "the user's\n", ["deleted a.txt"], "conflict"],
+      ["done", undefined, [], undefined],
+      ["done", "a\n", ["deleted a.txt"], "conflict"], // as the snapshot had it
+    ] as const) {
+      const w = world({ "a.txt": "a\n" });
+      w.box("a.txt", "one\n");
+      await applyAll(w);
+      gone(w, "a.txt");
+      const [c] = (await review(w)).changes;
+      await expect(applyChange(c!, w.ctx, false, { step: crashAt(step) })).rejects.toThrow("crash");
+      if (mine !== undefined) w.user("a.txt", mine);
+      expect(await paths(w)).toEqual(listed);
+      expect((await applyAll(w)).map((o) => o.result)).toEqual(outcome === undefined ? [] : [outcome]);
+      expect(text(w.at("a.txt"))).toBe(mine);
+      expect(text(w.backup("a.txt"))).toBe("a\n");
+    }
+  });
+
+  // The project and the copy can be on two kinds of disk, as with WSL and a project on /mnt/c: the project's is the one
+  // that counts, as the snapshot recorded it.
+  it("is listed as deleted under its old name only where the project's folder tells letter case apart, whatever the copy's does", async (t) => {
+    for (const [ignoresCase, listed] of [[true, []], [false, ["deleted Readme.md"]]] as const) {
+      const w = world({ "Readme.md": "a\n" });
+      needGit(t, w);
+      w.ctx.manifest.ignoresCase = ignoresCase;
+      rename(w, "Readme.md", "README.md");
+      expect(await applyChange(await w.change("README.md"), w.ctx, true, { env: w.env })).toEqual({ path: "README.md", result: "applied" });
+      expect(await paths(w)).toEqual(listed);
+      rename(w, "README.md", "Readme.md"); // taken back
+      expect(await paths(w)).toEqual(ignoresCase ? [] : ["deleted README.md"]);
+    }
+  });
+
+  it("is deleted beside a file whose name differs only in letter case, where both can be there", async (t) => {
+    if (oneName(world({}))) t.skip("this test's folder ignores letter case");
+    const w = world({ "a.txt": "a\n", "A.txt": "A\n" });
+    w.box("A.txt", "one\n");
+    expect(await applyAll(w)).toEqual([{ path: "A.txt", result: "applied" }]);
+    gone(w, "a.txt");
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+    expect(await applyAll(w)).toEqual([{ path: "a.txt", result: "applied" }]);
+    expect(names(w)).toEqual(["A.txt"]);
+  });
+
   it("is listed as deleted once, not for ever, when a folder is at its path", async () => {
     const w = world({});
     w.box("new", "one\n");
@@ -902,6 +1050,47 @@ describe("a copy's file that changed after it was applied", () => {
     expect((await applyAll(w)).map((o) => o.result)).toEqual(["applied", "applied"]);
     expect(w.read("new/in.txt")).toBe("in\n");
     expect(await paths(w)).toEqual([]);
+  });
+
+  it("is not listed for ever when a crash cut its delete and a folder was put at its path since", async () => {
+    const w = world({});
+    w.box("new", "one\n");
+    await applyAll(w);
+    gone(w, "new");
+    w.box("new/in.txt", "in\n");
+    const [deleted] = (await review(w)).changes;
+    await expect(applyChange(deleted!, w.ctx, false, { step: crashAt("done") })).rejects.toThrow("crash");
+    await applyAll(w);
+    expect(w.read("new/in.txt")).toBe("in\n");
+    expect(await paths(w)).toEqual([]);
+  });
+
+  it("is taken as deleted while the user's own folder is at its path, its first delete never made, and is listed once the file is back", async () => {
+    const w = world({ "a.txt": "a\n" });
+    gone(w, "a.txt");
+    await expect(applyChange(await w.change("a.txt"), w.ctx, false, { step: crashAt("rename") })).rejects.toThrow("crash");
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+    unlinkSync(w.at("a.txt"));
+    w.user("a.txt/mine.txt", "the user's\n");
+    expect(await paths(w)).toEqual([]);
+    expect(await applyAll(w)).toEqual([]);
+    expect(w.read("a.txt/mine.txt")).toBe("the user's\n");
+    rmTree(w.at("a.txt"));
+    w.user("a.txt", "a\n");
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+  });
+
+  it("is still listed, and nothing done through it, when a link to a folder is where a delete was begun", async () => {
+    const w = world({ "a.txt": "a\n" });
+    gone(w, "a.txt");
+    await expect(applyChange(await w.change("a.txt"), w.ctx, false, { step: crashAt("done") })).rejects.toThrow("crash");
+    writeFileSync(path.join(w.outside, "kept.txt"), "outside\n");
+    symlinkSync(w.outside, w.at("a.txt"), "junction");
+    expect(await appliedSoFar("s1", w.data)).toEqual([{ path: "a.txt", result: "conflict", why: "changed since" }]);
+    expect(await paths(w)).toEqual(["deleted a.txt"]);
+    expect((await applyAll(w)).map((o) => o.result)).toEqual(["refused"]);
+    expect(lstatSync(w.at("a.txt")).isSymbolicLink()).toBe(true);
+    expect(readdirSync(w.outside)).toEqual(["kept.txt"]);
   });
 
   it("is not looked for through a link whose name differs from its folder's only in letter case", async () => {

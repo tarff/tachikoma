@@ -276,7 +276,11 @@ const heldAs = (now: Now) => (now.kind === "file" ? marked(now.sha256, now.exec)
 // The same of the copy's file of a change, `file`. A deleted one is not looked for: where names differ only in letter
 // case, a disk that ignores it gives the file of the new name, which the box added, for the old.
 const heldIn = async (file: string, c: Change) => (c.kind === "deleted" ? "" : heldAs(await stateOf(file)));
-// In heldAs's place where a log cannot tell it: nothing is held as this, so the path is listed, and is a conflict.
+// In heldAs's place where the log cannot tell what the project was last given: an apply after the first was begun and not
+// logged done, as after a crash or when another program held the file open, and the user changed the file since. Nothing
+// is held as this, so the path stays listed, also with the copy's file as the snapshot had it, and is a conflict, which a
+// merge marks line by line. Taken as never applied, a merge from the snapshot would say "applied" and leave out a line
+// the copy put back.
 const UNTOLD = "?";
 
 // The permission bits of the file apply writes, set only as it is made (no file's permissions are ever changed after):
@@ -460,8 +464,9 @@ export async function appliedSoFar(session: string, data = dataDir()): Promise<O
 }
 
 // appliedSoFar's outcomes, each with what the copy held when the project was last given it (`copy`, heldAs): none when
-// nothing was applied or the row is an earlier version's, which does not say, and UNTOLD when a later apply was begun and
-// it cannot be told whether it was finished. A later apply that never happened leaves the earlier one's outcome.
+// nothing was applied or the row is an earlier version's, which does not say, and UNTOLD when a later apply was begun
+// and, after a crash or a failure, never logged done, and the file now holds neither what was there before it nor what it
+// was to put there. A later apply that never happened leaves the earlier one's outcome.
 async function begunSoFar(session: string, data: string): Promise<{ outcome: Outcome; copy?: string }[]> {
   const copies = path.join(data, "copies", session);
   const text = await readFile(path.join(copies, "applied.jsonl"), "utf8").catch(missing);
@@ -484,7 +489,8 @@ async function begunSoFar(session: string, data: string): Promise<{ outcome: Out
     }
     const file = path.join(root, ...rel.split("/"));
     const st = await lstat(file).catch(missing);
-    const now = !st ? "" : st.isFile() ? await hashFile(file) : undefined;
+    // A folder where a delete was begun: the file is gone, whoever took it away. A link there is not a folder.
+    const now = !st || (row.after === "" && st.isDirectory()) ? "" : st.isFile() ? await hashFile(file) : undefined;
     if (now === row.after) out.push({ outcome: { path: rel, result: "applied" }, copy: row.copy });
     else if (now === row.before && done) out.push({ outcome: { path: rel, result: "applied" }, copy: done.copy });
     else if (now === row.before) out.push({ outcome: { path: rel, result: "skipped", why: NOT_APPLIED } });
@@ -503,26 +509,38 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
   const [found, before] = await Promise.all([changes(manifest, work), begunSoFar(session, path.dirname(path.dirname(folder)))]);
   const at = (rel: string) => path.join(work, ...rel.split("/"));
   const begun = new Map(before.map((b) => [b.outcome.path, b]));
-  // Whether the copy's file of that path was renamed only in letter case, on a disk that ignores it, and applied under the
-  // new name: the project holds one file for both, which a delete of the old name listed again would take.
-  const renamed = async (rel: string) =>
-    before.some((b) => b.outcome.result === "applied" && b.copy !== "" && b.outcome.path !== rel && b.outcome.path.toLowerCase() === rel.toLowerCase()) &&
-    (await lstat(at(rel)).catch(missing))?.isFile() === true;
+  // The snapshot's files the copy still has under their own names, less those whose delete was applied: in lower case.
+  const away = new Set([...found.changes.filter((c) => c.kind !== "changed").map((c) => c.path), ...before.filter((b) => b.copy === "").map((b) => b.outcome.path)]);
+  const kept = new Set(Object.entries(manifest.entries).filter(([p, was]) => was.type === "file" && !away.has(p)).map(([p]) => p.toLowerCase()));
+  // Whether the copy's file of that path was renamed only in letter case and its new name applied, or begun on, or is the
+  // snapshot's own, never deleted, where the project ignores letter case: it holds one file for both, which a delete of
+  // the old name would take. An early manifest does not say whether it does; the copy's own disk is then asked.
+  const isFile = async (rel: string) => (await lstat(at(rel)).catch(missing))?.isFile() === true;
+  const renamed = async (rel: string) => {
+    if (!(manifest.ignoresCase ?? (await isFile(rel)))) return false;
+    if (kept.has(rel.toLowerCase())) return true;
+    for (const { outcome: o, copy } of before) {
+      if (copy !== "" && o.path !== rel && o.path.toLowerCase() === rel.toLowerCase() && (await isFile(o.path))) return true;
+    }
+    return false;
+  };
   const listed: Change[] = [];
   for (const c of found.changes) {
     const b = begun.get(c.path);
     begun.delete(c.path);
-    if (c.ignored) continue;
+    if (c.ignored || (c.kind === "deleted" && (await renamed(c.path)))) continue;
     if (b?.copy === undefined) {
       if (b?.outcome.result !== "applied") listed.push(c);
-    } else if ((await heldIn(at(c.path), c)) !== b.copy && !(c.kind === "deleted" && (await renamed(c.path)))) listed.push({ ...c, applied: b.copy });
+    } else if ((await heldIn(at(c.path), c)) !== b.copy) listed.push({ ...c, applied: b.copy });
   }
   // What was applied and is no change now: the copy's file is as the snapshot had it, or, for one the snapshot did not
   // have, gone. Told by the manifest, as changes() goes by the exact names in work/ (heldIn). Nothing under a path that
-  // became a link or changed its type is listed, as that is applied by hand, whole.
-  const byHand = found.changes.filter((c) => !("binary" in c)).map((c) => `${c.path}/`);
+  // became a link or changed its type is listed, as that is applied by hand, whole, in any letter case where the project
+  // ignores it.
+  const cased = (rel: string) => (manifest.ignoresCase ? `${rel}/`.toLowerCase() : `${rel}/`);
+  const byHand = found.changes.filter((c) => !("binary" in c)).map((c) => cased(c.path));
   for (const [rel, { copy }] of begun) {
-    if (copy === undefined || byHand.some((p) => rel.startsWith(p))) continue;
+    if (copy === undefined || byHand.some((p) => cased(rel).startsWith(p))) continue;
     const was = Object.hasOwn(manifest.entries, rel) ? manifest.entries[rel] : undefined;
     const file = was?.type === "file" ? was : undefined;
     if ((file ? marked(file.sha256, file.exec) : "") === copy) continue;
