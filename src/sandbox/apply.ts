@@ -503,19 +503,25 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
   const [found, before] = await Promise.all([changes(manifest, work), begunSoFar(session, path.dirname(path.dirname(folder)))]);
   const at = (rel: string) => path.join(work, ...rel.split("/"));
   const begun = new Map(before.map((b) => [b.outcome.path, b]));
-  // Whether the copy's file of that path was renamed only in letter case, on a disk that ignores it, and applied under the
-  // new name: the project holds one file for both, which a delete of the old name listed again would take.
-  const renamed = async (rel: string) =>
-    before.some((b) => b.outcome.result === "applied" && b.copy !== "" && b.outcome.path !== rel && b.outcome.path.toLowerCase() === rel.toLowerCase()) &&
-    (await lstat(at(rel)).catch(missing))?.isFile() === true;
+  // Whether the copy's file of that path was renamed only in letter case and its new name applied, or begun on, where the
+  // project ignores letter case: it holds one file for both, which a delete of the old name would take. An early manifest
+  // does not say whether it does; the copy's own disk is then asked.
+  const isFile = async (rel: string) => (await lstat(at(rel)).catch(missing))?.isFile() === true;
+  const renamed = async (rel: string) => {
+    if (!(manifest.ignoresCase ?? (await isFile(rel)))) return false;
+    for (const { outcome: o, copy } of before) {
+      if (copy !== "" && o.path !== rel && o.path.toLowerCase() === rel.toLowerCase() && (await isFile(o.path))) return true;
+    }
+    return false;
+  };
   const listed: Change[] = [];
   for (const c of found.changes) {
     const b = begun.get(c.path);
     begun.delete(c.path);
-    if (c.ignored) continue;
+    if (c.ignored || (c.kind === "deleted" && (await renamed(c.path)))) continue;
     if (b?.copy === undefined) {
       if (b?.outcome.result !== "applied") listed.push(c);
-    } else if ((await heldIn(at(c.path), c)) !== b.copy && !(c.kind === "deleted" && (await renamed(c.path)))) listed.push({ ...c, applied: b.copy });
+    } else if ((await heldIn(at(c.path), c)) !== b.copy) listed.push({ ...c, applied: b.copy });
   }
   // What was applied and is no change now: the copy's file is as the snapshot had it, or, for one the snapshot did not
   // have, gone. Told by the manifest, as changes() goes by the exact names in work/ (heldIn). Nothing under a path that
