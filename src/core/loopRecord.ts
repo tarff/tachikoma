@@ -521,9 +521,9 @@ export function readLoop(folder: string): LoopState | "missing" {
         else lastCheck = { check: row.result };
         return true;
       case "check output":
-        if (!lastCheck) return false;
-        lastCheck.output = row.output;
-        return true;
+        // Passed over with no failed check before it: a round's row can be there though its write said otherwise.
+        if (lastCheck) lastCheck.output = row.output;
+        return until;
       case "totals":
         if (!begun.has(row.id)) return false;
         if (totals.some((t) => t.id === row.id)) return true;

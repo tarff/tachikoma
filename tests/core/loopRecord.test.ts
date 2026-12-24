@@ -107,7 +107,7 @@ const RUNNING: Later = { row: "running", time: 0 };
 const begun = (n: number, id: string | null = null): Later => ({ row: "round", n, id, time: 0 });
 const CHECK: Later = { row: "check begun", time: 0 };
 const checked = (code: number, time = 0): Later => ({ row: "check ended", result: { code }, time });
-const printed = (output: string): Later => ({ row: "check output", output, time: 0 });
+const printed = (output: string, time = 0): Later => ({ row: "check output", output, time });
 const sent = (id: string, free = false): Later => ({ row: "sent", id, free, time: 0 });
 const settled = (id: string, ...charges: (number | "unknown")[]): Later => ({ row: "settled", id, charges, time: 0 });
 const NOTHING = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
@@ -305,9 +305,6 @@ describe("a loop's record: its rows", () => {
       [[RUNNING, begun(1), checked(0)], 4], // no check was begun
       [[RUNNING, CHECK], 3], // no round was begun, so none can be used up
       [[RUNNING, begun(1), CHECK, checked(1), CHECK], 6], // its round's check has ended
-      [[RUNNING, printed("")], 3], // no check failed
-      [[RUNNING, begun(1), CHECK, checked(0), printed("")], 6],
-      [[RUNNING, begun(1), CHECK, checked(1), begun(2), printed("")], 7], // it would be told as round 2's
       [[RUNNING, begun(1, "r1")], 3], // a round's id in an until-done loop
       [[begun(1)], 2], // spending is allowed only after "running"
       [[sent("a")], 2],
@@ -317,7 +314,25 @@ describe("a loop's record: its rows", () => {
     }
     expect(() => folded(timer(), RUNNING, begun(1))).toThrow("line 3: a row that cannot follow"); // it could never be counted
     expect(() => folded(timer(), RUNNING, begun(1, "r1"), CHECK)).toThrow("line 4: a row that cannot follow");
+    expect(() => folded(timer(), RUNNING, begun(1, "r1"), printed(""))).toThrow("line 4: a row that cannot follow");
     expect(() => round(record(handed(), RUNNING))).toThrow("line 2: a row that cannot follow");
+  });
+
+  // As when round 2's row reached the file though its write said otherwise. It says nothing of what was spent or used.
+  it("passes over a check's output with no failed check before it, and never gives it as a later check's", () => {
+    for (const rows of [
+      [RUNNING], [RUNNING, begun(1), CHECK, checked(0)],
+      [RUNNING, sent("a"), settled("a", 7), begun(1), CHECK, checked(1, 40), begun(2)],
+    ]) {
+      const folder = record(start({ rounds: 5 }), ...rows);
+      const before = loop(folder);
+      addRow(folder, printed("round 1's", before.used.time));
+      expect(loop(folder)).toEqual(before);
+      expect(before.lastCheck).toBeNull();
+    }
+    const folder = record(start({ rounds: 5 }), RUNNING, begun(1), CHECK, checked(1), begun(2), printed("round 1's"), begun(2), CHECK, checked(3));
+    expect(loop(folder)).toMatchObject({ roundsUsed: 2, nextRound: 3 });
+    expect(loop(folder).lastCheck).toStrictEqual({ check: { code: 3 } });
   });
 
   it("keeps the earlier rows readable when a write fails, wholly or partway, and says nothing was written", () => {

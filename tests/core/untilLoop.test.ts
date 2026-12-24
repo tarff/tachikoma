@@ -1004,6 +1004,19 @@ describe("the until-done loop: a blocked ledger", () => {
     expect(u.state().state).toBe("finished"); // so the owner's finish() decides on the line to carry it on
   });
 
+  it("leaves a record that reads as before when round 2's row reached the disk but its write said otherwise", async () => {
+    const flushFails = (l: Loop): UntilOptions["add"] => (row) => {
+      l.add(row);
+      if (row.row === "round" && row.n === 2) throw new Error("EIO: i/o error, fsync");
+    };
+    const u = until({ checks: [1], over: (l) => ({ add: flushFails(l) }) });
+    expect(await u.go()).toBe("notWritten");
+    expect(u.prompts).toHaveLength(1);
+    // Whether the row is there is not known here, so the output is kept all the same, and the reader passes over it.
+    expect(u.kinds()).toEqual(["round 1", "check begun", "check ended", "round 2", "check output"]);
+    expect(u.state()).toMatchObject({ state: "unfinished", roundsUsed: 1, nextRound: 2, lastCheck: null });
+  });
+
   it("is an error to start before the loop's record says it is running, and writes nothing", async () => {
     const u = until({ over: (l) => ({ ledger: new Ledger({ add: l.add, time: () => 0, stop: () => {}, limits: () => ({}) }) }) });
     await expect(u.go()).rejects.toThrow("The loop has not started yet");

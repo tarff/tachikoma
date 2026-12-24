@@ -1889,6 +1889,37 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([h.sent.length, checksRun(h), records(h)]).toEqual([4, 3, []]);
   });
 
+  // The row of round 2 reaches the file, but the disk reports an error once as it is flushed. What the check printed is then kept
+  // after that row, which keeps nobody from reading the record.
+  it("resume: a round's row was written though its flush failed", async () => {
+    const h = await harness();
+    const fails = imported(`import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+      const { writeSync, fsyncSync } = fs;
+      let next = 0; // 1: that row was just written; 2: its flush has failed
+      fs.writeSync = (fd, bytes, ...rest) => {
+        if (next === 0 && String(bytes).startsWith('{"row":"round","n":2,')) next = 1;
+        return writeSync(fd, bytes, ...rest);
+      };
+      fs.fsyncSync = (fd) => {
+        fsyncSync(fd);
+        if (next === 1) throw (next = 2, new Error("EIO: i/o error, fsync"));
+      };
+      syncBuiltinESMExports();`);
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1, 0), "--max-rounds", "3"], { imports: [fails] });
+    expect(await r.closed).toBe(1);
+    const { id, state } = left(h);
+    expect(lines(r.stderr())).toEqual([failed(1, 3, 1), recordNotWritten("EIO: i/o error, fsync"), notFinished(id)]);
+    expect(rowsOf(h, id).slice(-4).map((row) => row.row)).toEqual(["check ended", "round", "check output", "ended"]);
+    expect(state).toMatchObject({ roundsUsed: 1, nextRound: 2, ended: "notWritten", used: { requests: 1 } });
+    const list = h.tachi(["loop"]);
+    expect([await list.closed, list.stderr()]).toEqual([0, ""]);
+    expect(list.stdout()).toMatch(new RegExp(`  ${id}  .*  round 2 of 3  its record could not be written  `));
+    const again = h.resume([id]);
+    expect([await again.closed, lines(again.stderr())]).toEqual([0, [...goesOn(id, 3), checkLine(2, 3, "passed")]]);
+    carriedOn(h.sent[1]!, "fix it", undefined);
+    expect([h.sent.length, checksRun(h), records(h)]).toEqual([2, 2, []]);
+  });
+
   // The conversation alone is held here, as by an earlier Tachikoma, which knew of no loops.
   it("resume: the session is open elsewhere", async () => {
     const h = await harness();
