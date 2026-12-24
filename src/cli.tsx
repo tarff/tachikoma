@@ -76,7 +76,7 @@ import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
-import { loopsDir } from "./core/loopLock.js";
+import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, tellLoop } from "./core/loopOwner.js";
 import { addRow } from "./core/loopRecord.js";
 import {
@@ -420,19 +420,20 @@ if (parsed.help) {
 
 // A round of a timer loop (release 13a plan, part 2a; its C4 and C5): its loop's process starts it with a channel to it, and
 // with the folder of the round's record in TACHI_LOOP_ROUND, which nothing this launch starts is given. A round whose loop's
-// process has gone, or that must not run, ends here, having made and printed nothing. When the channel closes later nothing
-// more is spent, what the launch has started is stopped (`close`), and the exit handlers write the ending and do what they do
-// at any exit. Undefined in every other launch, and each line for a round below asks that first.
+// process has gone, or that must not run, ends here, having made and printed nothing; so does one whose record is not in this
+// project's own folder of loops (the user's choice). When the channel closes later nothing more is spent, what the launch has
+// started is stopped (`close`), and the exit handlers write the ending and do what they do at any exit. Undefined in every
+// other launch, and each line for a round below asks that first.
 const startRound = async (folder: string) => {
   await new Promise((resolve) => setImmediate(resolve)); // so a channel closed by now is known to be
-  if (!process.connected) process.exit(0);
-  const loopFolder = path.dirname(path.dirname(folder));
+  const loops = loopsDir(process.cwd());
+  const [id, roundId] = [path.basename(path.dirname(path.dirname(folder))), path.basename(folder)];
+  if (!process.connected || folder !== roundFolder(loops, id, roundId)) process.exit(0);
   // `time`: the budget's time used, once there is one; `leaving`: the round's own end has come, which closes the channel itself.
   const now = { time: () => 0, close: async () => {}, leaving: false };
   let owner;
   try {
-    const [loops, id] = [path.dirname(loopFolder), path.basename(loopFolder)];
-    owner = ownRound(loops, id, path.basename(folder), { time: () => now.time(), stop: () => {} });
+    owner = ownRound(loops, id, roundId, { time: () => now.time(), stop: () => {} });
   } catch (err) {
     const error = errorText(err);
     console.error(visible(recordNotWritten(error)));

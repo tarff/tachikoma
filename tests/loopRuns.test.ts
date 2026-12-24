@@ -933,28 +933,29 @@ describe("a -p loop cut off, or met by other commands", { timeout: 60_000 }, () 
 });
 
 // A round of a timer loop as its launch runs it (part 2a). The test stands in the place of the loop's process: it makes the
-// record of a loop with one round, starts the round and holds the other end of its channel. Every limit and time is made up.
+// record of a loop with one round, in this project's folder of loops unless `at` names another, starts the round and holds the
+// other end of its channel. Every limit and time is made up.
 const ROUND = [...LEAD, "--print=look"];
 const SAFE: SafetyOptions = {
   mode: "ask", sandbox: "off", network: "off", allowedSites: [], sandboxLimits: null, dangerousCommands: null, timeCounts: "wall",
 };
 const ONE_MINUTE = 60_000;
 interface Given { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
-function madeRound(h: Harness, given: Given) {
+function madeRound(h: Harness, given: Given, at = loops(h)) {
   const id = "loop";
   const options = { ...SAFE, ...given.options };
   const limits = { time: null, requests: null, cost: null, ...given.limits };
-  createRecord(loops(h), id, {
+  createRecord(at, id, {
     row: "start", id, name: null, prompt: "look", repeat: { every: { shortest: ONE_MINUTE, longest: null }, typed: [] },
     limits: { rounds: 3, ...limits },
     options: {
       ...options, lead: "openai:lead", fallback: null, worker: null, judge: null, workers: [], effort: null, maxTasks: 1, memory: "off", search: false,
     },
   });
-  addRow(recordFolder(loops(h), id), { row: "running", time: 0 });
+  addRow(recordFolder(at, id), { row: "running", time: 0 });
   const handed = { prompt: "look", range: null, rounds: false, deadline: null, note: null, ...given, limits, options };
-  const round = makeRound(loops(h), id, { n: 1, time: 0 }, handed);
-  const folder = roundFolder(loops(h), id, round);
+  const round = makeRound(at, id, { n: 1, time: 0 }, handed);
+  const folder = roundFolder(at, id, round);
   const state = () => {
     const read = readRound(folder);
     if (read === "missing") throw new Error("no record of the round");
@@ -966,9 +967,13 @@ function madeRound(h: Harness, given: Given) {
 describe("a timer loop's round", { timeout: 60_000 }, () => {
   it.each([
     "no channel", "a channel closed before it starts", "a closed record", "a record handed to another round",
+    "a folder outside the data folder", "another project's folder",
   ])("round: must not run: %s", async (why) => {
     const h = await harness();
-    const { id, round, folder } = madeRound(h, {});
+    const elsewhere = {
+      "a folder outside the data folder": path.join(h.top, "elsewhere"), "another project's folder": loopsDir(h.home, h.data),
+    }[why];
+    const { id, round, folder } = madeRound(h, {}, elsewhere);
     const record = readFileSync(recordFile(folder), "utf8");
     let [at, kept] = [folder, record];
     const hold = path.join(h.top, "hold");
@@ -982,6 +987,8 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
       renameSync(folder, at);
       mkdirSync(roundLockFolder(loops(h), id, "other"));
     }
+    const files = () => readdirSync(elsewhere ?? h.proj, { recursive: true }).sort();
+    const before = files();
     let r: Run;
     if (why === "no channel") r = h.tachi(ROUND, { env: { TACHI_LOOP_ROUND: folder } });
     else if (why === "a channel closed before it starts") {
@@ -992,7 +999,8 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
       r = held;
     } else r = h.round(at, ROUND);
     expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "", "", 0]);
-    expect([readFileSync(recordFile(at), "utf8"), readdirSync(h.data)]).toEqual([kept, ["loops"]]); // nor a session or a copy
+    expect([readFileSync(recordFile(at), "utf8"), files()]).toEqual([kept, before]); // elsewhere, nor a lock's file
+    expect(inFolder(h.data)).toEqual(why === "a folder outside the data folder" ? [] : ["loops"]); // nor a session or a copy
   });
 
   it("round: runs with what it was handed, and ends by itself", async () => {
