@@ -1,8 +1,18 @@
-import { readdirSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { recordFolder } from "./loopLock.js";
-import { foldersIn, type LoopState, readLoop, recordFile } from "./loopRecord.js";
-import { noSuchLoop, sharedName } from "./loopText.js";
+import type { OsLock } from "../memory/oslock.js";
+import { when } from "../sandbox/copies.js";
+import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "./budgetText.js";
+import { lockFolder, makeAndTake, readHolder, recordFolder } from "./loopLock.js";
+import { tidyLoop } from "./loopOwner.js";
+import { foldersIn, type LoopLimits, type LoopState, readLoop, recordFile } from "./loopRecord.js";
+import { chargeUncounted, hasLimit, localUnderCostAlone, usedUp } from "./loopRules.js";
+import {
+  carryingOn, costAlone, HOW, inUse, limitFigures, LOOP_USAGE, type LoopLimit, LOOPS_HEADING, loopRow, NEEDS_LIMIT, NO_LOOPS,
+  noSuchLoop, nothingLeft, onHold, parseRounds, sharedName, unreadRow,
+} from "./loopText.js";
+import { visible } from "./permissions.js";
+import { lookInto } from "./timerLoop.js";
 import { errorText } from "./types.js";
 
 // The parts of `tachi loop` and `tachi loop resume` (release 13a, the plan of its part 2b). `loops` is the project's folder
@@ -45,4 +55,131 @@ export function findLoop(loops: string, typed: string): { id: string } | { refus
   });
   if (named.length > 1) return { refused: sharedName(typed, named) };
   return named[0] ? { id: named[0] } : { refused: noSuchLoop(typed) };
+}
+
+// What `tachi loop` prints: a row for each unfinished loop of the project, the one changed longest ago first, or that there
+// are none. It writes to no record and counts no round; it only removes what finished loops, and those that never ran, left
+// behind. `ids` is for a test: one may be of a loop that went after the folders were listed. Throws only when those cannot be.
+export function listLoops(loops: string, ids = loopIds(loops)): string[] {
+  const rows = ids.map((id) => rowOf(loops, id)).filter((row) => row !== undefined);
+  if (!rows.length) return [NO_LOOPS];
+  return [LOOPS_HEADING, ...rows.sort((a, b) => a.at - b.at).map((row) => visible(row.text))];
+}
+
+// One loop's row and when its record last changed, 0 when no date can be read; undefined for a loop that is not listed. Its
+// lock is tried once, and held while the loop is looked at. When it cannot be taken, for a reason other than being held,
+// nobody can say whether the loop is in use: it is then left as it is, with the row of one that cannot be read.
+function rowOf(loops: string, id: string): { text: string; at: number } | undefined {
+  const folder = recordFolder(loops, id);
+  const locked = lockFolder(loops, id);
+  let lock: OsLock | "busy" | undefined;
+  try {
+    lock = makeAndTake(locked);
+  } catch {
+    // said by its row
+  }
+  try {
+    const loop = typeof lock === "object" ? readHeld(loops, id, lock) : readById(loops, id);
+    if (loop === "missing") return undefined;
+    let at: Date | undefined;
+    try {
+      at = lstatSync(recordFile(folder), { throwIfNoEntry: false })?.mtime; // a link's own
+      if (!at && !("unreadable" in loop)) return undefined; // it went since it was read, as a loop's does when it finishes
+    } catch {
+      // the row then has no date
+    }
+    if (!lock || !at || "unreadable" in loop) return { text: unreadRow(id, at && when(at.toISOString())), at: at?.getTime() ?? 0 };
+    const { name, repeat } = loop.start;
+    const max = loop.limits.rounds ?? undefined;
+    const text = loopRow({
+      id,
+      name: name ?? undefined,
+      ...("until" in repeat ? repeat : { every: { shortest: repeat.every.shortest, longest: repeat.every.longest ?? undefined } }),
+      round: Math.min(loop.nextRound, max ?? Infinity), // with all used, the last one
+      max,
+      how: lock === "busy" ? inUse(readHolder(locked)) : HOW[loop.ended],
+      when: when(at.toISOString()),
+    });
+    return { text, at: at.getTime() };
+  } finally {
+    if (typeof lock === "object") lock.release();
+  }
+}
+
+// A loop read by the holder of its lock, a timer loop's rounds looked into. One that finished or never ran, or a folder
+// with no record, is tidied and "missing"; what cannot be removed is left for the next list to try.
+function readHeld(loops: string, id: string, held: OsLock): LoopRead {
+  const loop = readById(loops, id); // before tidyLoop, which minds neither a link nor a first row naming another loop
+  if (loop !== "missing") {
+    if ("unreadable" in loop) return loop;
+    try {
+      const looked = "every" in loop.start.repeat ? lookInto(loops, id, loop) : undefined;
+      if (looked && "unreadable" in looked) return { unreadable: { error: looked.unreadable } };
+    } catch (err) {
+      return { unreadable: { error: errorText(err) } };
+    }
+    if (loop.state === "unfinished") return loop;
+  }
+  try {
+    tidyLoop(loops, id, held);
+  } catch {
+    // nothing is lost
+  }
+  return "missing";
+}
+
+// The flags `tachi loop resume` takes, each with its limit and its parser.
+const FLAGS = new Map<string, [LoopLimit, (value: string) => number]>([
+  ["--max-rounds", ["rounds", parseRounds]],
+  [FLAG_NAMES.time, ["time", (value) => parseTime(value, FLAG_NAMES.time)]],
+  [FLAG_NAMES.requests, ["requests", (value) => parseRequests(value, FLAG_NAMES.requests)]],
+  [FLAG_NAMES.cost, ["cost", (value) => parseCost(value, FLAG_NAMES.cost)]],
+]);
+
+// What follows `tachi loop`: nothing, for the list; or `resume`, the loop's name as typed and any of the four limits, each
+// once, its value joined to the flag or after it, in the budget's units. Else the refusal, not escaped: the usage line, or
+// the flag's own for a value it does not take.
+export function loopArgs(args: string[]): "list" | { typed: string; limits: Partial<LoopLimits> } | { refused: string } {
+  const [verb, typed, ...rest] = args;
+  if (verb === undefined) return "list";
+  const usage = { refused: LOOP_USAGE };
+  if (verb !== "resume" || typed === undefined || typed.startsWith("-")) return usage;
+  const values = new Map<string, string>();
+  for (let i = 0; i < rest.length; i++) {
+    const [, flag, joined] = /^([^=]*)(?:=(.*))?$/s.exec(rest[i]!)!;
+    const value = joined ?? rest[++i];
+    if (!FLAGS.has(flag!) || values.has(flag!) || value === undefined) return usage;
+    values.set(flag!, value);
+  }
+  const limits: Partial<LoopLimits> = {};
+  try {
+    for (const [flag, value] of values) {
+      const [limit, parse] = FLAGS.get(flag)!;
+      limits[limit] = parse(value);
+    }
+  } catch (err) {
+    return { refused: errorText(err) };
+  }
+  return { typed, limits };
+}
+
+// The limits an unfinished loop is carried on with, those typed laid over the ones in force, with the round to run and the
+// line that says so; or why they do not let it go on, the first that applies. `time`: what it has used by now; `models`:
+// those that take part, for the rule on the cost limit alone. The lines name the loop by its id and are not escaped.
+export function resumeLimits(
+  loop: LoopState, typed: Partial<LoopLimits>, time: number, models: readonly (string | null | undefined)[],
+): { limits: LoopLimits; round: number; line: string } | { refused: string } {
+  const { start: { id }, nextRound: round } = loop;
+  const limits = { ...loop.limits, ...typed };
+  if (!hasLimit(limits)) return { refused: NEEDS_LIMIT };
+  const used = { time, cost: loop.used.units, requests: loop.used.requests, rounds: loop.roundsUsed };
+  const out = usedUp(limits, { ...used, units: used.cost });
+  if (out) {
+    const { used: shown, max, example } = limitFigures(out, used[out], limits[out]!);
+    return { refused: nothingLeft(id, out, shown, max, example) };
+  }
+  if (chargeUncounted(limits, loop.used.unknown)) return { refused: onHold(id) };
+  const model = localUnderCostAlone(limits, models);
+  if (model !== undefined) return { refused: costAlone(FLAG_NAMES.cost, model) };
+  return { limits, round, line: carryingOn(id, round, limits.rounds ?? undefined) };
 }

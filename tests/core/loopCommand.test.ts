@@ -1,13 +1,32 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { findLoop, loopIds, readById } from "../../src/core/loopCommand.js";
-import { recordFolder, roundFolder } from "../../src/core/loopLock.js";
-import { type LoopLimits, type LoopOptions, readLoop, recordFile, type Row, type StartRow } from "../../src/core/loopRecord.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
+import { findLoop, listLoops, loopArgs, loopIds, readById, resumeLimits } from "../../src/core/loopCommand.js";
+import { lockFolder, makeAndTake, recordFolder, roundFolder, roundLockFolder, take } from "../../src/core/loopLock.js";
+import {
+  type HandedRow, type LoopLimits, type LoopOptions, type LoopState, readLoop, recordFile, type Row, type StartRow, type TotalsRow,
+} from "../../src/core/loopRecord.js";
+import type { OsLock } from "../../src/memory/oslock.js";
+import { when } from "../../src/sandbox/copies.js";
 import { tempDir } from "../helpers.js";
 
-// Release 13a plan of part 2b, piece 2. The records are written here by hand, each test's in a data folder of its own.
+// What a test does just before a folder is listed or a file's date is asked, as another process could at that moment.
+const fs = vi.hoisted(() => ({ before: undefined as ((call: "readdirSync" | "lstatSync", at: string) => void) | undefined }));
+vi.mock("node:fs", async (original) => {
+  const real = await original<typeof import("node:fs")>();
+  const told = (call: "readdirSync" | "lstatSync") => (at: string, ...rest: unknown[]) => {
+    fs.before?.(call, at);
+    return (real[call] as (...args: unknown[]) => unknown)(at, ...rest);
+  };
+  return { ...real, readdirSync: told("readdirSync"), lstatSync: told("lstatSync") };
+});
+
+// Release 13a plan of part 2b, pieces 2, 4 and 5. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -259,5 +278,551 @@ describe("a typed name matched to a loop", () => {
   it("finds nothing, and makes nothing, when the project has no folder of loops", () => {
     const { data } = project();
     expect(found(data, path.join(data, "loops", "other"), "nightly")).toEqual({ refused: NONE("nightly") });
+  });
+});
+
+describe("the list of the project's loops", () => {
+  const CHILD = path.resolve("tests/core/loopCommand-child.ts");
+  const NO_LOOPS = "No unfinished loops in this folder."; // W27
+  const HEADING = "Unfinished loops:"; // W28
+  const NOT_READ = "its record could not be read";
+  const NOTHING = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
+
+  // Everything a test started or took, stopped or let go after it, whether it passed or not.
+  const children: ChildProcess[] = [];
+  const locks: OsLock[] = [];
+  const stop = async (child: ChildProcess) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const closed = new Promise((resolve) => child.on("close", resolve));
+    child.kill("SIGKILL");
+    await closed;
+  };
+  afterEach(async () => {
+    fs.before = undefined;
+    for (const lock of locks.splice(0)) lock.release();
+    await Promise.all(children.splice(0).map(stop));
+  });
+  function hold(folder: string): void {
+    const lock = makeAndTake(folder);
+    if (lock === "busy") throw new Error("the lock is held");
+    locks.push(lock);
+  }
+  const free = (folder: string) => {
+    const got = take(folder);
+    if (typeof got === "object") got.release();
+    return typeof got === "object";
+  };
+  // The helper process that has this loop in use, once it has.
+  async function user(loops: string, id: string): Promise<ChildProcess> {
+    const child = spawn(process.execPath, ["--import", "tsx", CHILD, lockFolder(loops, id), "a running loop"], { stdio: "pipe" });
+    children.push(child);
+    let errors = "";
+    child.stderr.on("data", (d) => (errors += d));
+    const said = await new Promise<string>((resolve) => {
+      child.stdout.once("data", (d) => resolve(`${d}`.trim()));
+      child.on("close", () => resolve(`ended: ${errors}`));
+    });
+    expect(said).toBe("holds");
+    return child;
+  }
+
+  // Sets when a loop's record last changed, in local time, and gives that as a row shows it. Rows come oldest first.
+  function dated(loops: string, id: string, minute: number): string {
+    const at = new Date(2026, 1, 3, 4, minute);
+    utimesSync(recordFile(recordFolder(loops, id)), at, at);
+    return `2026-02-03 04:${String(minute).padStart(2, "0")}`;
+  }
+  // Every file and folder of the loops with its bytes and its date, all but the locks'.
+  const records = (loops: string) =>
+    under(loops)
+      .filter(([file]) => !path.relative(loops, file!).startsWith("locks"))
+      .map(([file, text]) => [file, text, lstatSync(file!).mtimeMs]);
+
+  const failed: Row = { row: "check ended", result: { code: 1 }, time: 0 };
+  // The rows of an until-done loop's rounds, each one's check failed.
+  const rounds = (count: number): Row[] =>
+    Array.from({ length: count }, (_, i) => i + 1)
+      .flatMap((n): Row[] => [{ row: "round", n, id: null, time: 0 }, { row: "check begun", time: 0 }, failed]);
+  const begun = (id: string, n = 1): Row => ({ row: "round", n, id, time: 0 });
+  const totals = (id: string, how: TotalsRow["how"]): Row => ({ row: "totals", id, used: NOTHING, how, wait: null, note: null, time: 0 });
+  const max = (count: number): LoopLimits => ({ ...NO_LIMITS, rounds: count });
+  const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = OPTIONS;
+  const handed = (id: string): HandedRow => ({
+    row: "handed", id, prompt: "look", range: null, rounds: true, limits: { time: null, requests: null, cost: null }, before: NOTHING,
+    deadline: null, note: null, options: { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts },
+  });
+
+  it("has a row for each, the one changed longest ago first, with nothing in any record changed", () => {
+    const { loops } = project();
+    const [r1, r2] = [randomUUID(), randomUUID()];
+    const stopped = loop(loops, { name: "nightly" }, [RUNNING, { row: "ended", how: "stopped", time: 0 }]);
+    const cutOff = loop(loops, { limits: max(5) }, [RUNNING, ...rounds(1), { row: "round", n: 2, id: null, time: 0 }]);
+    const out = loop(loops, { limits: max(5) }, [RUNNING, ...rounds(5), { row: "ended", how: "rounds", time: 0 }]);
+    const range: StartRow["repeat"] = { every: { shortest: 300_000, longest: 3_600_000 }, typed: [] };
+    const noResult = loop(loops, { name: "every hour", repeat: range, limits: max(3) }, [
+      RUNNING, begun(r1), totals(r1, "finished"), begun(r2, 2), totals(r2, "noResult"), { row: "ended", how: "noResult", time: 0 },
+    ]);
+    const timer = loop(loops, { repeat: TIMER });
+    const [a, b, c] = [dated(loops, timer, 1), dated(loops, noResult, 2), dated(loops, out, 3)];
+    const [d, e] = [dated(loops, cutOff, 4), dated(loops, stopped, 5)];
+    const before = records(loops);
+    expect(listLoops(loops)).toEqual([
+      HEADING,
+      `  ${timer}  every 1m  round 1  cut off  ${a}`,
+      `  ${noResult} (every hour)  every 5m-1h  round 2 of 3  a round gave no result  ${b}`,
+      `  ${out}  until "npm test"  round 5 of 5  out of rounds  ${c}`,
+      `  ${cutOff}  until "npm test"  round 2 of 5  cut off  ${d}`,
+      `  ${stopped} (nightly)  until "npm test"  round 1  stopped  ${e}`,
+    ]);
+    expect(records(loops)).toEqual(before);
+    for (const id of [stopped, cutOff, out, noResult, timer]) {
+      expect(free(lockFolder(loops, id))).toBe(true);
+      expect(readdirSync(lockFolder(loops, id))).toEqual(["use.lock"]); // and no note
+    }
+  });
+
+  it("goes by the limits and the ending of the last resume", () => {
+    const { loops } = project();
+    const id = loop(loops, { limits: max(5) }, [
+      RUNNING, ...rounds(5), { row: "ended", how: "rounds", time: 0 }, { row: "running again", limits: max(8), time: 0 },
+    ]);
+    const at = dated(loops, id, 1);
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  until "npm test"  round 6 of 8  cut off  ${at}`]);
+  });
+
+  it("says that there are none, and makes no folder", () => {
+    const { data, loops } = project();
+    const before = under(data);
+    expect(listLoops(loops)).toEqual([NO_LOOPS]);
+    expect(listLoops(path.join(data, "loops", "other"))).toEqual([NO_LOOPS]);
+    expect(under(data)).toEqual(before);
+  });
+
+  it("says which process has a loop in use while its note names one that lives, and leaves the note", async () => {
+    const { loops } = project();
+    const id = loop(loops, { limits: max(5) }, [RUNNING, ...rounds(1), { row: "ended", how: "stopped", time: 0 }]);
+    const other = loop(loops);
+    const at = dated(loops, id, 1);
+    const row = (how: string) => `  ${id}  until "npm test"  round 2 of 5  ${how}  ${at}`;
+    const rest = `  ${other}  until "npm test"  round 1  cut off  ${dated(loops, other, 2)}`;
+    const note = path.join(lockFolder(loops, id), "holder.json");
+
+    const child = await user(loops, id);
+    const live = readFileSync(note, "utf8");
+    expect(listLoops(loops)).toEqual([HEADING, row(`in use by process ${child.pid} (a running loop)`), rest]);
+    await stop(child);
+    expect(listLoops(loops)).toEqual([HEADING, row("stopped"), rest]);
+
+    hold(lockFolder(loops, id)); // with the note of the process that ended
+    expect(listLoops(loops)).toEqual([HEADING, row("in use by another Tachikoma process"), rest]);
+    expect(readFileSync(note, "utf8")).toBe(live);
+    writeFileSync(note, "{");
+    expect(listLoops(loops)).toEqual([HEADING, row("in use by another Tachikoma process"), rest]);
+  });
+
+  it("lists a loop in use that left no note, whatever its state, and tidies nothing of it", () => {
+    const { loops } = project();
+    const [starting, finished] = [loop(loops, {}, []), loop(loops, {}, PASSED)];
+    const damaged = loop(loops);
+    writeFileSync(recordFile(recordFolder(loops, damaged)), "not a row\n");
+    const making = randomUUID();
+    mkdirSync(recordFolder(loops, making));
+    writeFileSync(`${recordFile(recordFolder(loops, making))}.tmp`, "the prompt");
+    for (const id of [starting, finished, damaged, making]) hold(lockFolder(loops, id));
+    const [a, b, c] = [dated(loops, starting, 1), dated(loops, finished, 2), dated(loops, damaged, 3)];
+    const before = records(loops);
+    expect(listLoops(loops)).toEqual([
+      HEADING,
+      `  ${starting}  until "npm test"  round 1  in use by another Tachikoma process  ${a}`,
+      `  ${finished}  until "npm test"  round 2  in use by another Tachikoma process  ${b}`,
+      `  ${damaged}  ${NOT_READ}  ${c}`,
+    ]);
+    expect(records(loops)).toEqual(before);
+  });
+
+  const round = randomUUID();
+  it("looks into no round of a timer loop in use, and tries no round's lock", () => {
+    const { loops } = project();
+    const id = loop(loops, { repeat: TIMER }, [RUNNING, begun(round)]);
+    write(roundFolder(loops, id, round), [handed(randomUUID())]); // damaged: it names another round
+    mkdirSync(roundLockFolder(loops, id, round), { recursive: true });
+    hold(lockFolder(loops, id));
+    const at = dated(loops, id, 1);
+    const before = records(loops);
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  every 1m  round 1  in use by another Tachikoma process  ${at}`]);
+    expect(records(loops)).toEqual(before);
+    expect(readdirSync(roundLockFolder(loops, id, round))).toEqual([]); // a lock tried leaves its file
+  });
+
+  it("has the ordinary row for a loop in use whose record is put in place just before it is read", () => {
+    const { loops } = project();
+    const id = loop(loops, {}, []);
+    const at = dated(loops, id, 1);
+    const [folder, file] = [recordFolder(loops, id), recordFile(recordFolder(loops, id))];
+    renameSync(file, `${file}.tmp`);
+    hold(lockFolder(loops, id));
+    fs.before = (call, where) => {
+      if (call === "readdirSync" && where === folder && !existsSync(file)) renameSync(`${file}.tmp`, file);
+    };
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  until "npm test"  round 1  in use by another Tachikoma process  ${at}`]);
+  });
+
+  it("leaves out a loop in use whose record goes just after it was read", () => {
+    const { loops } = project();
+    const [id, other] = [loop(loops), loop(loops)];
+    const at = dated(loops, other, 1);
+    hold(lockFolder(loops, id));
+    const folder = recordFolder(loops, id);
+    fs.before = (call, where) => {
+      if (call === "lstatSync" && where === recordFile(folder)) rmSync(folder, { recursive: true });
+    };
+    expect(listLoops(loops)).toEqual([HEADING, `  ${other}  until "npm test"  round 1  cut off  ${at}`]);
+    expect(existsSync(folder)).toBe(false); // so its date was asked
+  });
+
+  it("lists first, without a date, a loop whose record's date cannot be read", () => {
+    const { loops } = project();
+    const [id, other] = [loop(loops), loop(loops)];
+    const at = dated(loops, other, 1);
+    fs.before = (call, where) => {
+      if (call === "lstatSync" && where === recordFile(recordFolder(loops, id))) throw new Error("EIO: i/o error, lstat");
+    };
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id}  ${NOT_READ}`, `  ${other}  until "npm test"  round 1  cut off  ${at}`]);
+    expect(free(lockFolder(loops, id))).toBe(true);
+  });
+
+  it.each<[string, (folder: string, id: string) => void]>([
+    ["never ran", (folder, id) => write(folder, [start(id)])],
+    ["never had its record put in place", (folder) => {
+      mkdirSync(folder);
+      writeFileSync(`${recordFile(folder)}.tmp`, "the prompt");
+    }],
+    ["has an empty folder left", (folder) => mkdirSync(folder)],
+    ["passed its check", (folder, id) => write(folder, [start(id), ...PASSED])],
+    ["finished its rounds, a round counted still there", (folder, id) => {
+      write(folder, [start(id, { repeat: TIMER, limits: max(1) }), RUNNING, begun(round), totals(round, "finished")]);
+      write(path.join(folder, "rounds", round), [handed(round)]);
+    }],
+  ])("leaves out a loop that %s, and removes what is left of it", (_, make) => {
+    const { loops } = project();
+    const id = randomUUID();
+    make(recordFolder(loops, id), id);
+    expect(listLoops(loops)).toEqual([NO_LOOPS]);
+    expect(readdirSync(loops)).toEqual(["locks"]);
+    expect(free(lockFolder(loops, id))).toBe(true);
+  });
+
+  it("leaves out a folder with rounds and no record, which stays as it is", () => {
+    const { loops } = project();
+    write(roundFolder(loops, randomUUID(), round), [handed(round)]);
+    const before = records(loops);
+    expect(listLoops(loops)).toEqual([NO_LOOPS]);
+    expect(records(loops)).toEqual(before);
+  });
+
+  it("leaves out a finished loop that cannot be removed, and lists the others", () => {
+    const { loops } = project();
+    const [finished, other] = [loop(loops, {}, PASSED), loop(loops)];
+    hold(path.join(recordFolder(loops, finished), "open")); // an open file, which Windows does not remove
+    const at = dated(loops, other, 1);
+    expect(listLoops(loops)).toEqual([HEADING, `  ${other}  until "npm test"  round 1  cut off  ${at}`]);
+  });
+
+  // Each is given the loop's id and its folder, and leaves a loop whose record, or a round's, is not as Tachikoma leaves it.
+  // But for that, those that say so would be removed as finished.
+  const done = (id: string): Row[] => [start(id, { repeat: TIMER, limits: max(1) }), RUNNING, begun(round), totals(round, "finished")];
+  it.each<[string, (folder: string, id: string) => void]>([
+    ["has a damaged row", (folder, id) => {
+      write(folder, [start(id)]);
+      writeFileSync(recordFile(folder), `${readFileSync(recordFile(folder), "utf8")}not a row\n${JSON.stringify(RUNNING)}\n`);
+    }],
+    ["is finished and names another loop", (folder) => write(folder, [start(randomUUID()), ...PASSED])],
+    ["is finished and is a link", (folder, id) => {
+      const away = path.join(path.dirname(folder), "away");
+      write(away, [start(id), ...PASSED]);
+      utimesSync(away, new Date(2026, 0, 1), new Date(2026, 0, 1)); // so that its date and the link's are told apart
+      mkdirSync(folder);
+      symlinkSync(away, recordFile(folder), "junction");
+    }],
+    ["is a folder", (folder) => mkdirSync(recordFile(folder), { recursive: true })],
+    ["is a finished timer loop's with a file among its rounds", (folder, id) => {
+      write(folder, done(id));
+      mkdirSync(path.join(folder, "rounds"));
+      writeFileSync(path.join(folder, "rounds", "notes.txt"), "mine");
+    }],
+    ["is a timer loop's that never ran, with a round's folder", (folder, id) => {
+      write(folder, [start(id, { repeat: TIMER })]);
+      write(path.join(folder, "rounds", round), [handed(round)]);
+    }],
+    ["has all its rounds counted but one, which is damaged", (folder, id) => {
+      const last = randomUUID();
+      write(folder, [...done(id), begun(last, 2)]);
+      write(path.join(folder, "rounds", last), [handed(randomUUID())]);
+    }],
+  ])("says that a record could not be read when it %s, and removes nothing", (_, make) => {
+    const { loops } = project();
+    const [id, other] = [randomUUID(), loop(loops)];
+    make(recordFolder(loops, id), id);
+    const file = recordFile(recordFolder(loops, id));
+    const row = `  ${other}  until "npm test"  round 1  cut off  ${dated(loops, other, 1)}`;
+    const before = records(loops);
+    const lines = listLoops(loops);
+    expect(lines).toHaveLength(3);
+    expect(lines).toContain(`  ${id}  ${NOT_READ}  ${when(lstatSync(file).mtime.toISOString())}`); // a link's own date
+    expect(lines).toContain(row);
+    expect(records(loops)).toEqual(before);
+    expect(free(lockFolder(loops, id))).toBe(true);
+  });
+
+  it("lists a stopped timer loop with a round not counted, running or not, and counts nothing", () => {
+    const { loops } = project();
+    const id = loop(loops, { repeat: TIMER, limits: max(3) }, [RUNNING, begun(round), { row: "ended", how: "stopped", time: 0 }]);
+    write(roundFolder(loops, id, round), [handed(round), { row: "began", pid: 1, time: 0 }]);
+    mkdirSync(roundLockFolder(loops, id, round), { recursive: true });
+    const line = `  ${id}  every 1m  round 1 of 3  stopped  ${dated(loops, id, 1)}`;
+    const before = records(loops);
+    expect(listLoops(loops)).toEqual([HEADING, line]);
+    expect(free(roundLockFolder(loops, id, round))).toBe(true);
+    hold(roundLockFolder(loops, id, round));
+    expect(listLoops(loops)).toEqual([HEADING, line]);
+    expect(records(loops)).toEqual(before);
+  });
+
+  // `make` leaves a folder where a lock's file belongs, so that lock cannot be taken, though nobody holds it.
+  it.each<[string, (loops: string, id: string) => string]>([
+    ["its own lock", (loops, id) => lockFolder(loops, id)],
+    ["a round's lock", (loops, id) => roundLockFolder(loops, id, round)],
+  ])("says that a record could not be read when %s cannot be taken, and lists the others", (_, at) => {
+    const { loops } = project();
+    const id = loop(loops, { repeat: TIMER }, [RUNNING, begun(round)]);
+    write(roundFolder(loops, id, round), [handed(round)]);
+    const [other, never] = [loop(loops), loop(loops, {}, [])];
+    mkdirSync(path.join(at(loops, id), "use.lock"), { recursive: true });
+    const rows = [`  ${id}  ${NOT_READ}  ${dated(loops, id, 1)}`, `  ${other}  until "npm test"  round 1  cut off  ${dated(loops, other, 2)}`];
+    const before = records(loops).filter(([file]) => !`${file}`.includes(never) && file !== loops);
+    expect(listLoops(loops)).toEqual([HEADING, ...rows]);
+    expect(records(loops)).toEqual(before); // but for the one that never ran, which goes
+  });
+
+  it("leaves out a folder with no record whose lock cannot be taken", () => {
+    const { loops } = project();
+    const id = randomUUID();
+    mkdirSync(recordFolder(loops, id));
+    mkdirSync(path.join(lockFolder(loops, id), "use.lock"), { recursive: true });
+    expect(listLoops(loops)).toEqual([NO_LOOPS]);
+    expect(loopIds(loops)).toEqual([id]);
+  });
+
+  it("leaves out a loop that went after the folders were listed", () => {
+    const { loops } = project();
+    const [gone, id] = [randomUUID(), loop(loops)];
+    const at = dated(loops, id, 1);
+    expect(listLoops(loops, [gone, id])).toEqual([HEADING, `  ${id}  until "npm test"  round 1  cut off  ${at}`]);
+    expect(listLoops(loops, [gone])).toEqual([NO_LOOPS]);
+    expect(existsSync(recordFolder(loops, gone))).toBe(false);
+  });
+
+  it("shows control codes in a name or a command escaped", () => {
+    const { loops } = project();
+    const id = loop(loops, { name: "a\u001b[2Jb", repeat: { until: "one\ntwo" } });
+    const at = dated(loops, id, 1);
+    expect(listLoops(loops)).toEqual([HEADING, `  ${id} (a\\u001b[2Jb)  until "one⏎two"  round 1  cut off  ${at}`]);
+  });
+});
+
+describe("the arguments of tachi loop", () => {
+  const USAGE =
+    "Usage: tachi loop, tachi loop resume <name> [--max-rounds <n>] [--max-time <time>] [--max-requests <n>] [--max-cost <dollars>]"; // W29
+
+  it("are the list's when there are none", () => {
+    expect(loopArgs([])).toBe("list");
+  });
+
+  it("are a loop to carry on, its name as typed, whatever it is but a flag", () => {
+    for (const typed of [randomUUID(), "nightly", "every hour", "resume", "constructor", "a=b", ""])
+      expect(loopArgs(["resume", typed])).toEqual({ typed, limits: {} });
+  });
+
+  it("take each of the four limits, its value joined or apart, in any order, as its flag's parser gives it", () => {
+    const limits = { rounds: 8, time: 5_400_000, requests: 40, cost: 2.5 * UNITS_PER_DOLLAR };
+    expect(loopArgs(["resume", "x", "--max-rounds", "8", "--max-time=1h30m", "--max-requests", "40", "--max-cost=2.50"]))
+      .toEqual({ typed: "x", limits });
+    expect(loopArgs(["resume", "x", "--max-cost", "2.50", "--max-requests=40", "--max-time", "1h30m", "--max-rounds=8"]))
+      .toEqual({ typed: "x", limits });
+    expect(loopArgs(["resume", "x", "--max-requests=40"])).toEqual({ typed: "x", limits: { requests: 40 } });
+  });
+
+  it.each([
+    [["list"]], [["nightly"]], [["Resume", "x"]], [["--help"]], [["--max-rounds=3"]], [[""]],
+    [["resume"]], [["resume", "--max-rounds", "3"]], [["resume", "--max-rounds=3"]], [["resume", "--max-rounds=3", "x"]], [["resume", "-x"]],
+    [["resume", "x", "y"]], [["resume", "x", ""]], [["resume", "x", "--max-rounds=3", "y"]], [["resume", "x", "constructor"]],
+    [["resume", "x", "--max-rounds"]], [["resume", "x", "--max-time=1h", "--max-cost"]], [["resume", "x", "--max-rounds", "--max-time", "1h"]],
+    [["resume", "x", "--max-rounds=3", "--max-rounds", "4"]], [["resume", "x", "--max-time=1h", "--max-time=1h"]],
+    [["resume", "x", "--max-requests", "3", "--max-requests=4"]], [["resume", "x", "--max-cost", "3", "--max-cost", "4"]],
+    [["resume", "x", "--json"]], [["resume", "x", "--every", "5m"]], [["resume", "x", "--MAX-ROUNDS=3"]], [["resume", "x", "-max-rounds=3"]],
+    [["resume", "x", "max-rounds=3"]], [["resume", "x", "--max-round=3"]], [["resume", "x", "--"]],
+    [["resume", "x", "--max-rounds=0", "y"]], [["resume", "x", "--max-rounds=0", "--max-rounds=3"]], // before the bad value
+  ])("are refused with the usage line: %j", (args) => {
+    expect(loopArgs(args)).toEqual({ refused: USAGE });
+  });
+
+  it.each([
+    [["--max-rounds", "0"], '--max-rounds must be a whole number from 1 (got "0")'], // W14
+    [["--max-rounds="], '--max-rounds must be a whole number from 1 (got "")'],
+    [["--max-rounds", "-3"], '--max-rounds must be a whole number from 1 (got "-3")'],
+    [["--max-rounds", "--max-time=1h"], '--max-rounds must be a whole number from 1 (got "--max-time=1h")'],
+    [["--max-time", "30"], '--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "30")'],
+    [["--max-time=1h=2"], '--max-time must be a time such as 90s, 30m, 1h or 1h30m (got "1h=2")'],
+    [["--max-requests=1.5"], '--max-requests must be a whole number from 1 (got "1.5")'],
+    [["--max-cost", "$5"], '--max-cost must be a number of US dollars above 0, such as 2 or 0.50 (got "$5")'],
+    [["--max-cost=0", "--max-rounds=0"], '--max-cost must be a number of US dollars above 0, such as 2 or 0.50 (got "0")'],
+  ])("are refused with the flag's own line for a bad value: %j", (flags, refused) => {
+    expect(loopArgs(["resume", "x", ...flags])).toEqual({ refused });
+  });
+});
+
+describe("the limits a loop is carried on with", () => {
+  const MIN = 60_000;
+  const CLOUD = ["openai:a", null, undefined];
+  const failed: Row[] = [{ row: "check begun", time: 0 }, { row: "check ended", result: { code: 1 }, time: 0 }];
+  const begin = (n: number): Row => ({ row: "round", n, id: null, time: 0 });
+  // An until-done loop's rows after this many rounds, each one's check failed.
+  const rounds = (count: number): Row[] => [RUNNING, ...Array.from({ length: count }, (_, i) => [begin(i + 1), ...failed]).flat()];
+  // One request, charged this much.
+  const request = (charge: number | "unknown"): Row[] => {
+    const id = randomUUID();
+    return [{ row: "sent", id, free: false, time: 0 }, { row: "settled", id, charges: [charge], time: 0 }];
+  };
+  const again = (limits: Partial<LoopLimits>): Row => ({ row: "running again", limits: { ...NO_LIMITS, ...limits }, time: 0 });
+
+  // A loop with these limits and rows as its record reads, and what is said when it is carried on.
+  function saved(limits: Partial<LoopLimits>, rows: Row[] = [RUNNING], more: Partial<StartRow> = {}) {
+    const { loops } = project();
+    const id = loop(loops, { limits: { ...NO_LIMITS, ...limits }, ...more }, rows);
+    const state = readById(loops, id) as LoopState;
+    expect(state.state).toBe("unfinished");
+    const resume = (typed: Partial<LoopLimits> = {}, time = state.used.time, models: (string | null | undefined)[] = CLOUD) =>
+      resumeLimits(state, typed, time, models);
+    return { id, state, resume };
+  }
+  const left = (id: string, what: string, flag: string) => ({
+    refused: `Loop ${id} has no ${what}; raise the limit to carry it on, such as tachi loop resume ${id} ${flag}.`, // W35
+  });
+  const on = (id: string, limits: Partial<LoopLimits>, round: number, words: string) => ({
+    limits: { ...NO_LIMITS, ...limits }, round, line: `Carrying on loop ${id}: round ${words}.`, // W36
+  });
+
+  it("are the saved ones, with the round to run, and nothing of what was read is changed", () => {
+    const some = { rounds: 5, time: 30 * MIN, requests: 10, cost: UNITS_PER_DOLLAR };
+    const { id, state, resume } = saved(some, [...rounds(2), ...request(7), { row: "ended", how: "stopped", time: 0 }], { name: "nightly" });
+    const before = structuredClone(state);
+    expect(resume()).toEqual(on(id, some, 3, "3 of 5"));
+    expect(resume({ rounds: 9 })).toEqual(on(id, { ...some, rounds: 9 }, 3, "3 of 9"));
+    expect(state).toEqual(before);
+    const timed = saved({ time: MIN }, [RUNNING], { repeat: TIMER });
+    expect(timed.resume()).toEqual(on(timed.id, { time: MIN }, 1, "1"));
+  });
+
+  it("are the last resume's, not those the loop was started with", () => {
+    const { id, resume } = saved({ rounds: 5, time: MIN }, [...rounds(5), again({ rounds: 8, requests: 9 }), begin(6), ...failed]);
+    expect(resume()).toEqual(on(id, { rounds: 8, requests: 9 }, 7, "7 of 8"));
+    expect(resume({ cost: 4 })).toEqual(on(id, { rounds: 8, requests: 9, cost: 4 }, 7, "7 of 8"));
+  });
+
+  it("let a loop cut short in its last round go on as they are", () => {
+    const cuts: Row[][] = [
+      [], [failed[0]!], [failed[0]!, { row: "check interrupted", how: "stopped", time: 0 }, { row: "ended", how: "stopped", time: 0 }],
+    ];
+    for (const cut of cuts) {
+      const { id, resume } = saved({ rounds: 5 }, [...rounds(4), begin(5), ...cut]);
+      expect(resume()).toEqual(on(id, { rounds: 5 }, 5, "5 of 5"));
+    }
+    const round = randomUUID();
+    const used = { requests: 1, units: 0, unknown: 0, time: 0, counted: [] };
+    const timer = saved({ rounds: 1 }, [
+      RUNNING, { row: "round", n: 1, id: round, time: 0 }, { row: "totals", id: round, used, how: "noResult", wait: null, note: null, time: 0 },
+    ], { repeat: TIMER });
+    expect(timer.resume()).toEqual(on(timer.id, { rounds: 1 }, 1, "1 of 1"));
+  });
+
+  it("are refused when one is used up, with what was used, the limit and one that would do", () => {
+    const r = saved({ rounds: 5 }, [...rounds(5), { row: "ended", how: "rounds", time: 0 }], { name: "nightly" });
+    expect(r.resume()).toEqual(left(r.id, "rounds left (5 of 5)", "--max-rounds 10"));
+    const q = saved({ requests: 2 }, [RUNNING, ...request(1), ...request(1)]);
+    expect(q.resume()).toEqual(left(q.id, "requests left (2 of 2)", "--max-requests 4"));
+    const c = saved({ cost: 5 * UNITS_PER_DOLLAR }, [RUNNING, ...request(5 * UNITS_PER_DOLLAR + 1)]);
+    expect(c.resume()).toEqual(left(c.id, "money left ($5.00 of $5.00)", "--max-cost 10"));
+    const t = saved({ time: 30 * MIN }, [RUNNING, { row: "time", time: 30 * MIN + 200 }]);
+    expect(t.resume()).toEqual(left(t.id, "time left (30m of 30m)", "--max-time 1h"));
+  });
+
+  it("go by the time given, not by the record's", () => {
+    const { id, resume } = saved({ time: 10 * MIN }, [RUNNING, { row: "time", time: MIN }]);
+    expect(resume({}, 10 * MIN - 1)).toEqual(on(id, { time: 10 * MIN }, 1, "1"));
+    expect(resume({}, 12 * MIN)).toEqual(left(id, "time left (12m of 10m)", "--max-time 22m"));
+  });
+
+  it("are refused when a typed one is at or below what is used, and not just above it", () => {
+    const all = saved({ rounds: 9 }, [...rounds(3), ...request(3), ...request(4)]);
+    const { id, resume } = all;
+    for (const [typed, what, flag] of [
+      [{ rounds: 3 }, "rounds left (3 of 3)", "--max-rounds 6"],
+      [{ rounds: 2 }, "rounds left (3 of 2)", "--max-rounds 5"],
+      [{ requests: 2 }, "requests left (2 of 2)", "--max-requests 4"],
+      [{ requests: 1 }, "requests left (2 of 1)", "--max-requests 3"],
+      [{ time: MIN }, "time left (1m of 1m)", "--max-time 2m"],
+      [{ time: 30_000 }, "time left (1m of 30s)", "--max-time 1m30s"],
+      [{ cost: 7 }, "money left ($0.00 of $0.00)", "--max-cost 0.01"],
+    ] as const) expect(resume(typed, MIN)).toEqual(left(id, what, flag));
+    expect(resume({ rounds: 4, requests: 3, time: MIN + 1, cost: 8 }, MIN)).toEqual(
+      on(id, { rounds: 4, requests: 3, time: MIN + 1, cost: 8 }, 4, "4 of 4"),
+    );
+  });
+
+  it("are accepted once the limit is raised as the refusal says, one after the other when more are used up", () => {
+    const { id, resume } = saved({ rounds: 1, time: 90_000, requests: 1, cost: 40 }, [...rounds(1), ...request(50), { row: "time", time: 91_000 }]);
+    let typed: Partial<LoopLimits> = {};
+    const said: string[] = [];
+    for (let answer = resume(); "refused" in answer && said.length < 5; answer = resume(typed)) {
+      said.push(/has no (\w+)/.exec(answer.refused)![1]!);
+      const flags = / (--max-\S+ \S+)\.$/.exec(answer.refused)![1]!.split(" ");
+      const args = loopArgs(["resume", id, ...flags]) as { limits: Partial<LoopLimits> };
+      expect(Object.keys(args.limits)).toHaveLength(1);
+      typed = { ...typed, ...args.limits };
+    }
+    expect(said).toEqual(["time", "money", "requests", "rounds"]);
+    expect(resume(typed)).toEqual(on(id, { rounds: 2, time: 181_000, requests: 2, cost: UNITS_PER_DOLLAR / 100 }, 2, "2 of 2"));
+  });
+
+  it("are refused when a charge was not reported and neither time nor requests are limited", () => {
+    const { id, resume } = saved({ cost: 100, rounds: 5 }, [...rounds(1), ...request("unknown")]);
+    // W34
+    const refused = `Loop ${id} has a request whose charge was not reported, so the cost limit cannot be counted on alone: add --max-time or --max-requests to carry it on.`;
+    expect(resume()).toEqual({ refused });
+    expect(resume({ rounds: 9, cost: 900 })).toEqual({ refused });
+    expect(resume({}, 0, ["ollama:a"])).toEqual({ refused });
+    expect(resume({ requests: 3 })).toEqual(on(id, { cost: 100, rounds: 5, requests: 3 }, 2, "2 of 5"));
+    expect(resume({ time: MIN })).toEqual(on(id, { cost: 100, rounds: 5, time: MIN }, 2, "2 of 5"));
+    expect(resume({ rounds: 1 })).toEqual(left(id, "rounds left (1 of 1)", "--max-rounds 2"));
+    const alone = saved({ cost: 100 }, [RUNNING, ...request("unknown")]);
+    expect(alone.resume({}, 0, ["ollama:a"])).toEqual({ refused: refused.replace(id, alone.id) });
+  });
+
+  it("are refused when there are none at all, and accepted with one typed", () => {
+    const { id, resume } = saved({}, rounds(2));
+    expect(resume()).toEqual({ refused: "A loop needs a limit: add --max-rounds, --max-time, --max-requests or --max-cost." }); // W9
+    expect(resume({ rounds: 3 })).toEqual(on(id, { rounds: 3 }, 3, "3 of 3"));
+  });
+
+  it("are refused when the cost limit is the only one and a model runs on this computer", () => {
+    const { id, resume } = saved({ cost: 100 });
+    // W16
+    const refused = "--max-cost alone is no limit for a loop: ollama:a runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit.";
+    for (const models of [["ollama:a"], ["openai:a", undefined, null, "ollama:a", "ollama:b"]]) {
+      expect(resume({}, 0, models)).toEqual({ refused });
+      for (const more of [{ rounds: 3 }, { time: MIN }, { requests: 4 }])
+        expect(resume(more, 0, models)).toMatchObject({ limits: { ...NO_LIMITS, cost: 100, ...more } });
+    }
+    expect(resume()).toEqual(on(id, { cost: 100 }, 1, "1"));
   });
 });
