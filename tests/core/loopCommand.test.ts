@@ -20,6 +20,7 @@ import { beforeRound, type LoopClock } from "../../src/core/timerLoop.js";
 import { Transcript } from "../../src/core/transcript.js";
 import type { OsLock } from "../../src/memory/oslock.js";
 import { when } from "../../src/sandbox/copies.js";
+import { recoverWriters, type Repaired } from "../../src/sandbox/writerCopy.js";
 import { tempDir } from "../helpers.js";
 
 // What a test does just before a folder is listed, a file is read or its date is asked, as another process could at that moment.
@@ -48,7 +49,7 @@ vi.mock("../../src/memory/oslock.js", async (original) => {
   return { ...real, tryLock };
 });
 
-// Release 13a plan of part 2b, pieces 2, 4, 5, 7 and 13 to 15. The records are written here by hand, each test's in a data folder of its own.
+// Release 13a plan of part 2b, pieces 2, 4, 5, 7, 13 to 15 and 23. The records are written here by hand, each test's in a data folder of its own.
 
 const OPTIONS: LoopOptions = {
   lead: "openai:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "never", sandbox: "copy",
@@ -1178,6 +1179,27 @@ describe("what the merge repair's answer means for a loop to be carried on", () 
     const why = `its lock ${LOCK} is in use, by another Tachikoma or by a program that was given the same process number; it is free once that program ends`;
     expect(repairRefusal("lp1", { lines: [], loop: { kind: "unknown", error: LOCK, held: true } })).toEqual([UNCHECKED(why)]);
     expect(repairRefusal("lp1", { lines: SAID, loop: { kind: "unknown", error: LOCK, held: true } })).toEqual([...SAID, UNCHECKED(why)]);
+  });
+
+  // Piece 23: with what the repair itself finds on disk, the parts above being written by hand.
+  it("refuses it when a merge log cannot be read, and when the writers' folders cannot be listed", async () => {
+    const data = tempDir("tachi-loopcommand-");
+    const refusal = async () =>
+      repairRefusal("lp1", (await recoverWriters({ data, run: async () => "missing", owns: "lp1" })) as Required<Repaired>);
+    expect(await refusal()).toBeUndefined(); // no writer was ever there
+    const [writers, mine] = [path.join(data, "writers"), path.join(data, "writers", "lp1")];
+    const log = path.join(mine, "t1", "merge-1.jsonl");
+    mkdirSync(path.dirname(log), { recursive: true });
+    const record = { id: "t1", description: "helps", pid: process.pid, to: path.join(data, "copies", "lp1", "work"), copy: "lp1" };
+    writeFileSync(path.join(mine, "t1", "record.json"), JSON.stringify(record));
+    writeFileSync(log, "not a row\n{}\n");
+    const unread = `${log} has a line that is not a merge log row`;
+    expect(await refusal()).toEqual([unread, UNCHECKED(unread)]);
+    for (const folder of [mine, writers]) {
+      rmSync(folder, { recursive: true });
+      writeFileSync(folder, "a file");
+      expect(await refusal()).toEqual([UNCHECKED(`ENOTDIR: not a directory, scandir '${folder}'`)]);
+    }
   });
 });
 

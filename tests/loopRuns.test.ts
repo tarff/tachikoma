@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { tryLock } from "../src/auth/lock.js";
 import { checkOffLine, exitSignals, NEW_SKILL_IN_PRINT } from "../src/clilib.js";
 import { type BudgetSnapshot, UNITS_PER_DOLLAR } from "../src/core/budget.js";
 import { limitLine, noPriceAtLaunch } from "../src/core/budgetText.js";
@@ -18,7 +19,7 @@ import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
   carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, LOOP_IN_PRINT,
-  containerStays, LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
+  containerStays, lockInUse, LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
@@ -32,9 +33,11 @@ import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
 import { NOT_RUNNING } from "../src/sandbox/image.js";
+import { backupsPlace, checkMerge, writeMerge } from "../src/sandbox/merge.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { startLog } from "../src/sandbox/mergeLog.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
+import { writerCopy, writerLock } from "../src/sandbox/writerCopy.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
@@ -2071,6 +2074,84 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const module = imported(`import { register } from "node:module"; register(${JSON.stringify(imported(hooks))});`);
     expect(await answer(h.resume([loop.id, "--max-rounds", "2"], { imports: [module] }))).toEqual([1, "", `${line(loop.id)}\n`]);
     expect([loop.left(), loop.calls(), h.sent.length]).toEqual([before, [], 1]);
+  });
+
+  // Part 2b's piece 23: a loop carried on is one process's at a time, and a merge that had changed files of its copy is put back whole.
+  describe("met by other commands, or over a merge cut short", () => {
+    // Every file and folder in this one, each file with its bytes.
+    const inside = (folder: string) =>
+      readdirSync(folder, { recursive: true }).map(String).sort().map((name) => {
+        const file = path.join(folder, name);
+        return statSync(file).isFile() ? [name, readFileSync(file, "latin1")] : [name];
+      });
+    // A subagent's merge into the loop's copy, cut for good once its last file was in place, as a crash cuts it: the user's edit
+    // changed, a file removed, and one added in a new folder. The subagent's folder.
+    const halfMerged = async (h: Harness, { id, copy }: { id: string; copy: string }) => {
+      const work = path.join(copy, "work");
+      const writer = await writerCopy(work, { session: id, id: "t1", description: "helps", copy: id }, h.data);
+      if ("refused" in writer) throw new Error(writer.refused);
+      writeFileSync(path.join(writer.work, "mine.txt"), "the subagent's\n");
+      rmSync(path.join(writer.work, "notes.txt"));
+      mkdirSync(path.join(writer.work, "new"));
+      writeFileSync(path.join(writer.work, "new", "file.txt"), "the subagent's\n");
+      const plan = await checkMerge(writer, { host: work }, { protectedOf: () => undefined });
+      const backups = backupsPlace({ kind: "session", data: h.data, copy: id }, id, "t1");
+      await new Promise<void>((resolve, reject) => {
+        const step = (at: string, rel: string) => (at === "moved" && rel === "new/file.txt" ? (resolve(), new Promise<void>(() => {})) : undefined);
+        writeMerge(writer, { host: work }, work, plan, { backups, step }).then((got) => reject(new Error(`the merge ended: ${got.kind}`)), reject);
+      });
+      return writer.folder;
+    };
+
+    it("resume: two terminals, and tachi review meanwhile", async () => {
+      let reply!: (reply: Reply) => void;
+      const held = new Promise<Reply>((resolve) => (reply = resolve));
+      const h = await harness((n) => (n === 2 ? held : { text: "done" }));
+      const loop = await copyOutOfRounds(h, 0);
+      const first = h.resume([loop.id, "--max-rounds", "2"]);
+      await h.until(() => expect(h.sent).toHaveLength(2));
+      const holder = { pid: first.child.pid!, what: "a running loop" } as const;
+      const before = [loop.left(), loop.calls()];
+      expect(await answer(h.resume([loop.id, "--max-rounds", "9"]))).toEqual([1, "", `${loopInUse(loop.id, holder)}\n`]);
+      expect(await answer(h.tachi(["review", loop.id]))).toEqual([1, "", `${copyInUse(loop.id, holder)}\n`]);
+      expect([first.child.exitCode, h.sent.length]).toEqual([null, 2]); // still held, so both were refused while it ran
+      expect([loop.left(), loop.calls()]).toEqual(before);
+      reply({ text: "done" });
+      expect([await first.closed, first.stdout(), records(h)]).toEqual([0, "done\n", []]);
+      expect(first.stderr()).toContain(checkLine(2, 2, "passed"));
+    });
+
+    // One merge, met three times: while the subagent's folder is in use, while a box runs over the copy, and with neither.
+    it("resume: a writer's lock is held, then the repair is put off, then the half-done merge is undone first", async () => {
+      const h = await harness();
+      const loop = await copyOutOfRounds(h, 0);
+      const work = path.join(loop.copy, "work");
+      const was = inside(work);
+      const writer = await halfMerged(h, loop);
+      expect(inside(work)).toEqual([["mine.txt", "the subagent's\n"], ["new"], [path.join("new", "file.txt"), "the subagent's\n"]]);
+      const half = [loop.left(), inside(writer)];
+      const refused = async (line: string, asked: string[], env: Record<string, string> = {}) => {
+        const calls = loop.calls().length;
+        expect(await answer(h.resume([loop.id, "--max-rounds", "2"], { env }))).toEqual([1, "", `${line}\n`]);
+        expect(loop.calls().slice(calls).map(([verb]) => verb)).toEqual(asked); // what runs, and no box started or removed
+        expect([[loop.left(), inside(writer)], h.sent.length]).toEqual([half, 1]);
+      };
+
+      const letGo = tryLock(writerLock(writer))!; // by this process, which is not the resume's
+      onTestFinished(letGo); // also when it fails
+      await refused(mergeUnchecked(loop.id, lockInUse(writerLock(writer))), ["ps", "network"]);
+      letGo();
+      await refused(mergeOutstanding(loop.id), ["ps", "network", "ps"], { TACHI_TEST_STANDIN_DOCKER: "stuck" });
+
+      h.box("hold-start");
+      const r = h.resume([loop.id, "--max-rounds", "2"]);
+      await h.until(() => expect(loop.calls()).toContainEqual(["start begun"]));
+      expect([inside(work), h.sent.length]).toEqual([was, 1]); // before a box is there, and before the model is asked anything
+      h.box("start");
+      expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+      expect(lines(r.stderr()).slice(0, 2)).toEqual([mergeUndone("t1", work), "Starting the sandbox..."]);
+      expect(inside(work)).toEqual(was);
+    });
   });
 
   // Another model led the conversation last, so the launch would say in it that the loop's own leads again.
