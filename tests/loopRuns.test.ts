@@ -20,7 +20,7 @@ import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, 
 import {
   carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, LOOP_IN_PRINT,
   containerStays, lockInUse, LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
-  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
+  NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noLeadNow, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
@@ -2756,7 +2756,7 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     expect([rowsOf(h, id), roundsLeft(h, id)]).toEqual([counted, []]);
     writeFileSync(path.join(settingsDir(h.home), SETTINGS), "{}");
     const none = h.resume([id]);
-    expect([await none.closed, none.stdout(), lines(none.stderr())[0]]).toEqual([1, "", expect.stringMatching(/^No lead model given\. /)]);
+    expect([await none.closed, none.stdout(), none.stderr()]).toEqual([1, "", `${noLeadNow(path.join("~", ".tachikoma", SETTINGS))}\n`]); // no help after it
     expect([rowsOf(h, id), roundsLeft(h, id), h.sent.length, underLock(h, id, () => "taken")]).toEqual([counted, [], 1, "taken"]);
   });
 

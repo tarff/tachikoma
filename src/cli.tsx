@@ -95,7 +95,7 @@ import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from 
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
   carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
-  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, recordNotWritten, sandboxStays, savedModelGone,
+  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, noLeadNow, recordNotWritten, sandboxStays, savedModelGone,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -579,6 +579,7 @@ if (safety) loaded.settings = roundSettings(loaded.settings, safety);
 const projectServers = readProjectFile(process.cwd(), process.env, loaded.warnings);
 for (const warning of loaded.warnings) console.error(visible(warning));
 const leadSpec = leadOf(parsed, process.env, loaded.settings);
+if (!leadSpec && carried) fail(noLeadNow(shownFile())); // a timer loop's, as an until-done one always has its saved lead
 if (!leadSpec) fail(`No lead model given. Pass --lead, set TACHI_LEAD, or put "lead": "<provider:model>" in ${shownFile()}.\n\n${HELP}`);
 if (parsed.print !== undefined && !parsed.print.trim()) fail("-p needs a prompt"); // a blank one would still be a paid request
 if (parsed.raw && (parsed.print === undefined || parsed.json)) fail("--raw works only with -p, and not with --json, which is already exact");

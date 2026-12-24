@@ -222,6 +222,10 @@ export const savedModelGone = (name: string, which: "lead" | "fallback" | "worke
   `Loop ${name} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason.replace(/\.$/, "")}).`;
 export const containerStays = (name: string, docker: string) =>
   `Loop ${name} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
+// A timer loop whose lead was not typed, with none set now; `file`: the settings file's place (approved 2026-12-25,
+// answers.md item 299).
+export const noLeadNow = (file: string) =>
+  `This loop was started without --lead, and no lead model is set now. Set TACHI_LEAD, or put "lead": "<provider:model>" in ${file}.`;
 // After a line that advises --sandbox or --network, which tachi loop resume does not take. `copyKept`: the launch ends there
 // and the loop has a copy (approved 2026-12-25, answers.md items 299 and 305).
 export const sandboxStays = (copyKept: boolean) =>
