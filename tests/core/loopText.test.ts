@@ -478,7 +478,7 @@ describe("loopText: lines the model reads (W41 to W45)", () => {
   });
 
   it("marks its own sentences around that task as a note, and leaves the user's words as typed and unmarked", () => {
-    const line = " /triage new\nones  ";
+    const line = " /triage new\r\nones  ";
     const opening = {
       type: "text",
       text: "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\n",
