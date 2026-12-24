@@ -14,7 +14,7 @@ import { readInstructions } from "../src/core/instructions.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, roundFolder, take, writeHolder } from "../src/core/loopLock.js";
 import { type BlockedFor, Ledger } from "../src/core/loopLedger.js";
 import type { LoopEnd } from "../src/core/loopOwner.js";
-import { addRow, createRecord, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
+import { addRow, createRecord, readRound, recordFile, type SafetyOptions, type StartRow } from "../src/core/loopRecord.js";
 import {
   conversationNotSaved, costAlone, FREE_REQUEST, type Holder, noRequest, noteBefore, notFinished, recordNotRead, recordNotWritten,
   STILL_FAILS, stuckLine,
@@ -73,9 +73,11 @@ import {
   resolve,
   resumed,
   resumeArgs,
+  roundArgs,
   roundEnd,
   roundEnding,
   roundLimits,
+  roundModels,
   roundPrompt,
   roundSettings,
   type Ready,
@@ -96,6 +98,7 @@ import {
   tidyOpened,
   tilde,
   typedInPrint,
+  typedOptions,
   unreadReason,
   waitForBackground,
   WindowSessions,
@@ -2566,7 +2569,8 @@ describe("a loop's saved options", () => {
   });
 });
 
-// Release 13a plan, step 17, point 2, with the blank command of answers.md items 59 and 67.
+// Release 13a plan, step 17, point 2, with the blank command of answers.md items 59 and 67; --every and /new-skill, part 2a,
+// piece 13.
 describe("a loop's refusals at the start", () => {
   const LIMIT = "A loop needs a limit: add --max-rounds, --max-time, --max-requests or --max-cost.";
   const PRINT = "--until, --every and --max-rounds work only with -p; in a session, use /loop.";
@@ -2574,13 +2578,17 @@ describe("a loop's refusals at the start", () => {
     "--until and --every start a new loop, so they do not work with -c, -r or --fork-session; tachi loop resume <name> carries a loop on.";
   const ROUNDS = "--max-rounds works only with --until or --every.";
   const BLANK = "--until needs a command";
+  const BOTH = "--until and --every cannot be used together.";
+  const NEW_SKILL = "/new-skill does not run with -p: there is no one to ask before a skill is saved.";
   const loop = { print: "fix it", until: "npm test", "max-rounds": "5" };
+  const timer = { print: "check it", every: "30m", "max-rounds": "5" };
   const refusal = (flags: Parameters<typeof loopRefusal>[0]) => loopRefusal(flags, resolve(flags, {}, {}));
 
   it("lets a loop with any one of the four limits start", () => {
     const bare = { print: "fix it", until: "npm test" };
     for (const limit of [{ "max-rounds": "5" }, { "max-time": "1h" }, { "max-requests": "9" }, { "max-cost": "2" }]) {
       expect(refusal({ ...bare, ...limit }), JSON.stringify(limit)).toBeUndefined();
+      expect(refusal({ print: "check it", every: "10m-2h", ...limit }), JSON.stringify(limit)).toBeUndefined();
     }
   });
 
@@ -2591,13 +2599,18 @@ describe("a loop's refusals at the start", () => {
     }
   });
 
-  it("refuses --until or --max-rounds without -p", () => {
+  it("refuses --until, --every or --max-rounds without -p", () => {
     expect(refusal({ until: "npm test", "max-time": "1h" })).toBe(PRINT);
+    expect(refusal({ every: "30m", "max-time": "1h" })).toBe(PRINT);
     expect(refusal({ "max-rounds": "5" })).toBe(PRINT); // before "--max-rounds works only with"
   });
 
-  it("refuses --max-rounds without --until", () => {
+  it("refuses --max-rounds without --until or --every", () => {
     expect(refusal({ print: "hi", "max-rounds": "5" })).toBe(ROUNDS);
+  });
+
+  it("refuses --until with --every", () => {
+    expect(refusal({ ...loop, every: "30m" })).toBe(BOTH);
   });
 
   it("refuses a loop that would go on with a saved session", () => {
@@ -2606,6 +2619,8 @@ describe("a loop's refusals at the start", () => {
     expect(refusal({ ...loop, resume: "" })).toBe(NEW_LOOP); // -r alone
     const forked = { ...loop, resume: "tests", "fork-session": true };
     expect(refusal(forked)).toBe(NEW_LOOP);
+    expect(refusal({ ...timer, continue: true })).toBe(NEW_LOOP);
+    expect(refusal({ ...timer, resume: "" })).toBe(NEW_LOOP);
   });
 
   it("refuses a command that is empty or only spaces", () => {
@@ -2615,14 +2630,34 @@ describe("a loop's refusals at the start", () => {
 
   it("refuses a loop with none of the four limits", () => {
     expect(refusal({ print: "fix it", until: "npm test" })).toBe(LIMIT);
+    expect(refusal({ print: "check it", every: "30m" })).toBe(LIMIT);
   });
 
-  it("says the earlier of two: without -p, --max-rounds alone, a saved session, no command, no limit", () => {
+  it("refuses a loop of either kind whose prompt's first word is /new-skill, in any letter case", () => {
+    for (const print of ["/new-skill", "/New-Skill a skill for deploys", "  \n/NEW-SKILL x"]) {
+      expect(refusal({ ...loop, print }), print).toBe(NEW_SKILL);
+      expect(refusal({ ...timer, print }), print).toBe(NEW_SKILL);
+      expect(refusal({ print }), print).toBeUndefined(); // an ordinary run's is refused later
+    }
+    for (const print of ["/new-skills", "do /new-skill", "/alpha"]) {
+      expect(refusal({ ...loop, print }), print).toBeUndefined();
+      expect(refusal({ ...timer, print }), print).toBeUndefined();
+    }
+  });
+
+  it("says the earlier of two: without -p, --max-rounds alone, both loops, a saved session, no command, no limit, /new-skill", () => {
     expect(refusal({ "max-rounds": "5", continue: true })).toBe(PRINT);
     expect(refusal({ until: "npm test", "max-rounds": "5", continue: true })).toBe(PRINT);
     expect(refusal({ print: "hi", "max-rounds": "5", continue: true })).toBe(ROUNDS);
     expect(refusal({ ...loop, until: "", resume: "tests" })).toBe(NEW_LOOP);
     expect(refusal({ print: "fix it", until: "" })).toBe(BLANK);
+    expect(refusal({ until: "npm test", every: "30m" })).toBe(PRINT);
+    expect(refusal({ ...loop, every: "30m", continue: true })).toBe(BOTH);
+    expect(refusal({ ...loop, until: "", every: "30m" })).toBe(BOTH);
+    expect(refusal({ print: "check it", every: "30m", resume: "tests" })).toBe(NEW_LOOP);
+    expect(refusal({ print: "/new-skill", until: "", "max-rounds": "5" })).toBe(BLANK);
+    expect(refusal({ print: "/new-skill", until: "npm test" })).toBe(LIMIT);
+    expect(refusal({ print: "/new-skill", every: "30m" })).toBe(LIMIT);
   });
 });
 
@@ -2659,6 +2694,118 @@ describe("a loop's cost limit alone", () => {
     expect(costAloneRefusal({ cost: 5 }, undefined, PAID)).toBeUndefined();
     expect(costAloneRefusal({}, undefined, ["ollama:x"])).toBeUndefined();
     expect(costAloneRefusal({}, 3, ["ollama:x"])).toBeUndefined();
+  });
+});
+
+// Release 13a plan, part 2a, piece 13 (its C1 and C7): what a timer loop's start row keeps of what was typed, and what each
+// round is started with. The start row is made as the loop's launch makes it.
+const timerStart = (flags: Parameters<typeof resolve>[0], settings: Settings = {}, env: NodeJS.ProcessEnv = {}): StartRow => {
+  const given = { print: "check it", every: "30m", "max-rounds": "5", ...flags };
+  const file = { lead: "openai:file", ...settings };
+  return {
+    row: "start", id: "a", name: null, prompt: given.print,
+    repeat: { every: { shortest: 1_800_000, longest: null }, typed: typedOptions(given) },
+    limits: { rounds: 5, time: null, requests: null, cost: null },
+    options: savedOptions(resolve(given, env, file), leadOf(given, env, file)!, file),
+  };
+};
+
+describe("a round's command line", () => {
+  const args = (...given: Parameters<typeof timerStart>) => roundArgs(timerStart(...given), {});
+
+  it("is the prompt alone when nothing was typed, though a variable or the file gave each option", () => {
+    const file: Settings = { fallback: "x:1", worker: "x:2", judge: "x:3", workers: ["claude-code"], effort: "low", maxTasks: 3, memory: false };
+    const start = timerStart({}, file, { TACHI_LEAD: "x:4", TACHI_WORKER: "x:5" });
+    expect(start.repeat).toMatchObject({ typed: [] });
+    expect(roundArgs(start, {})).toEqual(["--print=check it"]);
+  });
+
+  it.each([
+    ["lead", { lead: "openai:a" }, "--lead=openai:a"],
+    ["fallback", { fallback: "openai:a" }, "--fallback=openai:a"],
+    ["worker", { worker: "openai:a" }, "--worker=openai:a"],
+    ["judge", { judge: "openai:a" }, "--judge=openai:a"],
+    ["workers", { workers: "claude-code, claude-code-api:opus" }, "--workers=claude-code,claude-code-api:opus"],
+    ["effort", { effort: "high" }, "--effort=high"],
+    ["maxTasks", { "max-tasks": "3" }, "--max-tasks=3"],
+    ["memory", { "no-memory": true }, "--no-memory"],
+  ])("has the %s that was typed, and no other option", (name, flags, arg) => {
+    expect(typedOptions(flags)).toEqual([name]);
+    expect(args(flags)).toEqual(["--print=check it", arg]);
+  });
+
+  it("has all eight when all were typed", () => {
+    const flags = {
+      lead: "openai:a", fallback: "openai:b", worker: "openai:c", judge: "openai:d", workers: "claude-code", effort: "high",
+      "max-tasks": "3", "no-memory": true,
+    };
+    expect(args(flags)).toEqual([
+      "--print=check it", "--lead=openai:a", "--fallback=openai:b", "--worker=openai:c", "--judge=openai:d", "--workers=claude-code",
+      "--effort=high", "--max-tasks=3", "--no-memory",
+    ]);
+  });
+
+  it("keeps an empty --fallback, --worker or --judge, over a file that names one", () => {
+    const file = { fallback: "x:1", worker: "x:2", judge: "x:3" };
+    expect(args({ fallback: "" }, file)).toEqual(["--print=check it", "--fallback="]);
+    expect(args({ worker: "" }, file, { TACHI_WORKER: "x:4" })).toEqual(["--print=check it", "--worker="]);
+    expect(args({ judge: "" }, file)).toEqual(["--print=check it", "--judge="]);
+  });
+
+  it("never has a limit, a loop's own flag, a safety option or a screen's", () => {
+    const flags = {
+      every: "10m-2h", "max-time": "1h", "max-requests": "9", "max-cost": "2", "time-counts": "working", mode: "project",
+      sandbox: "live", network: "on", status: "lead", classic: true, "scroll-speed": "5",
+    };
+    expect(typedOptions(flags)).toEqual([]);
+    expect(args(flags)).toEqual(["--print=check it"]);
+  });
+
+  it("passes on this launch's --json and --raw", () => {
+    expect(roundArgs(timerStart({ effort: "high" }), { json: true })).toEqual(["--print=check it", "--effort=high", "--json"]);
+    expect(roundArgs(timerStart({}), { raw: true })).toEqual(["--print=check it", "--raw"]);
+  });
+
+  it("keeps a prompt as one argument, also one that looks like flags, through resumeArgs", () => {
+    for (const print of ["-r", "--resume", "--every 1h --lead x:1 \"it's\"", "fix -r\nand -c", "-x"]) {
+      expect(args({ print })).toEqual([`--print=${print}`]);
+      expect(resumeArgs(args({ print }))).toEqual([`--print=${print}`]);
+    }
+  });
+});
+
+describe("a round's models", () => {
+  const FILE: Settings = { lead: "file:lead", fallback: "file:fallback", worker: "file:worker", judge: "file:judge" };
+  const ENV = { TACHI_LEAD: "env:lead", TACHI_WORKER: "env:worker" };
+  const typed = { lead: "typed:lead", fallback: "typed:fallback", worker: "typed:worker", judge: "typed:judge" };
+
+  it("are the lead, fallback, worker and judge in that order: the typed one, else the variable's, else the file's", () => {
+    expect(roundModels(timerStart(typed), ENV, FILE)).toEqual(["typed:lead", "typed:fallback", "typed:worker", "typed:judge"]);
+    expect(roundModels(timerStart({}), ENV, FILE)).toEqual(["env:lead", "file:fallback", "env:worker", "file:judge"]);
+    expect(roundModels(timerStart({}), { TACHI_LEAD: "", TACHI_WORKER: "" }, FILE)).toEqual([
+      "file:lead", "file:fallback", "file:worker", "file:judge",
+    ]);
+  });
+
+  it("leave out one that was typed empty, whatever the variable and the file say, and one that nothing names", () => {
+    const none = timerStart({ fallback: "", worker: "", judge: "" });
+    expect(roundModels(none, ENV, FILE)).toEqual(["env:lead", undefined, undefined, undefined]);
+    expect(roundModels(timerStart({}), {}, { lead: "file:lead" })).toEqual(["file:lead", undefined, undefined, undefined]);
+    expect(roundModels(timerStart({}), {}, { lead: "file:lead", fallback: "" })).toEqual(["file:lead", undefined, undefined, undefined]);
+  });
+
+  it("follow a worker changed in the file only when it was not typed", () => {
+    const given = timerStart({ worker: "openai:same" });
+    const read = timerStart({}, { worker: "openai:same" });
+    expect(given.options).toEqual(read.options);
+    const now = (start: StartRow, worker: string) => roundModels(start, {}, { lead: "openai:file", worker });
+    expect(now(given, "openai:same")).toEqual(now(read, "openai:same"));
+    expect(now(given, "ollama:x")).toEqual(["openai:file", undefined, "openai:same", undefined]);
+    expect(now(read, "ollama:x")).toEqual(["openai:file", undefined, "ollama:x", undefined]);
+  });
+
+  it("go by nothing else of the launch: a variable that a launch refuses is not looked at", () => {
+    expect(roundModels(timerStart({}), { TACHI_SCROLL_SPEED: "fast" }, FILE)[0]).toBe("file:lead");
   });
 });
 

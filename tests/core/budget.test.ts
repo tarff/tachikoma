@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  Budget, BudgetRefusal, chargeUnits, keyEndUnits, rateUnits, UNITS_PER_DOLLAR, usageUnits,
+  Budget, BudgetRefusal, chargeUnits, keyEndUnits, rateUnits, UNITS_PER_DOLLAR, unpricedUnderCostAlone, usageUnits,
   type BudgetUsed, type Reason,
 } from "../../src/core/budget.js";
 import { PRICES, PRICES_BY_PROMPT, type Rates } from "../../src/providers/pricing.js";
@@ -641,6 +641,22 @@ describe("Budget: the dollar-limit check", () => {
 
     const alone = new Budget();
     expect(alone.unpriced([priced, unpriced], { kind: "cost", value: D })).toBe(unpriced);
+  });
+
+  // Asked without a controller, for a timer loop (release 13a plan, part 2a, piece 13; its C7).
+  it("names a model with no price under a cost limit with neither time nor requests beside it, a rounds limit or not", () => {
+    expect(unpricedUnderCostAlone({ cost: D }, [priced, unpriced])).toBe(unpriced);
+    expect(unpricedUnderCostAlone({ cost: D, rounds: 3 }, [priced, unpriced])).toBe(unpriced);
+    expect(unpricedUnderCostAlone({ cost: D, time: null, requests: null, rounds: null }, [unpriced])).toBe(unpriced);
+    expect(unpricedUnderCostAlone({ cost: D, time: 60_000 }, [unpriced])).toBeUndefined();
+    expect(unpricedUnderCostAlone({ cost: D, requests: 5 }, [unpriced])).toBeUndefined();
+    expect(unpricedUnderCostAlone({ cost: null, rounds: 3 }, [unpriced])).toBeUndefined();
+    expect(unpricedUnderCostAlone({}, [unpriced])).toBeUndefined();
+  });
+
+  it("names the first of several, and does not look at a model that is empty or not chosen", () => {
+    expect(unpricedUnderCostAlone({ cost: D }, [priced, "", undefined, null, "openai:x", unpriced])).toBe("openai:x");
+    expect(unpricedUnderCostAlone({ cost: D }, [priced, undefined, "", local])).toBeUndefined();
   });
 });
 
