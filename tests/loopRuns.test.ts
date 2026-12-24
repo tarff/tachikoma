@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
 import path from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
-import { exitSignals } from "../src/clilib.js";
+import { exitSignals, NEW_SKILL_IN_PRINT } from "../src/clilib.js";
 import type { BudgetSnapshot } from "../src/core/budget.js";
 import { limitLine } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
@@ -181,6 +181,13 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const r = h.tachi([...OFF, "--until", "  ", "--max-rounds", "1"]);
     expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEEDS_COMMAND}\n`]);
     expect([h.sent.length, inFolder(loops(h))]).toEqual([0, []]); // no loop's lock either, which a passed loop leaves
+  });
+
+  it("until: /new-skill as the prompt", async () => {
+    const h = await harness();
+    const r = h.tachi([...LEAD, "-p", "/new-skill a skill for deploys", "--until", "CHECK it", "--max-rounds", "1"]);
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${NEW_SKILL_IN_PRINT}\n`]);
+    expect([h.sent.length, inFolder(loops(h)), copies(h), inFolder(sessionsDir(h.proj, h.data))]).toEqual([0, [], [], []]);
   });
 
   // Ollama's address is a server of the test's own, so a launch that asked for it would be seen, and no real one is reached.

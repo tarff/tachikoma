@@ -14,11 +14,11 @@ import { type InstructionFile, type Instructions, type Reached, readInstructions
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
-import type { HandedRow, LoopHow, LoopOptions, RoundHow, Row as LoopRow, SafetyOptions } from "./core/loopRecord.js";
+import type { HandedRow, LoopHow, LoopOptions, ReadAfresh, RoundHow, Row as LoopRow, SafetyOptions, StartRow } from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
   costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT, parseEvery,
-  parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
+  parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW, UNTIL_AND_EVERY,
 } from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
@@ -557,19 +557,51 @@ export function savedOptions(options: ReturnType<typeof resolve>, lead: string, 
   };
 }
 
-// Why a launch with --until or --max-rounds does not start, the first that applies, or nothing (release 13a plan, step 17,
-// point 2; the order is answers.md item 67's). -r alone is given an empty value (resumeArgs), so it counts.
+// The options a timer loop's rounds read afresh, each with the flag that gives it (release 13a plan, part 2a; its C1).
+const AFRESH = {
+  lead: "lead", fallback: "fallback", worker: "worker", judge: "judge", workers: "workers", effort: "effort", maxTasks: "max-tasks",
+  memory: "no-memory",
+} as const satisfies Record<ReadAfresh, keyof Flags>;
+// Those of them that were typed, for the start row: a value from a variable or the settings file is not in the list.
+export const typedOptions = (flags: Flags): ReadAfresh[] =>
+  (Object.keys(AFRESH) as ReadAfresh[]).filter((name) => flags[AFRESH[name]] !== undefined);
+type Typed = Extract<StartRow["repeat"], { typed: unknown }>; // a timer loop's part of its start row
+
+// A round's command line, from its loop's start row and the --json and --raw of the launch that runs the loop. Each value is
+// joined to its flag, so a prompt that begins with a dash is never read as an option; one typed empty stays so.
+export function roundArgs({ prompt, repeat, options }: StartRow, launch: { json?: boolean; raw?: boolean }): string[] {
+  const typed = (repeat as Typed).typed.map((name) =>
+    name === "memory" ? "--no-memory" : `--${AFRESH[name]}=${options[name] ?? ""}`, // a list's names with a comma between
+  );
+  return [`--print=${prompt}`, ...typed, ...(launch.json ? ["--json"] : []), ...(launch.raw ? ["--raw"] : [])];
+}
+
+// The lead, fallback, worker and judge the next round will use, undefined for none, by the rules it reads its launch's with:
+// a typed one is the start row's, any other the variable's or the file's as they are now (its C7).
+export function roundModels({ prompt, repeat, options }: StartRow, env: NodeJS.ProcessEnv, settings: Settings): (string | undefined)[] {
+  const { typed } = repeat as Typed;
+  const given = (name: "lead" | "fallback" | "worker" | "judge") => (typed.includes(name) ? options[name] ?? "" : undefined);
+  const flags = { print: prompt, lead: given("lead"), fallback: given("fallback"), worker: given("worker"), judge: given("judge") };
+  const { fallback, worker, judge } = resolve(flags, env, settings);
+  return [leadOf(flags, env, settings), fallback, worker, judge].map((model) => model || undefined);
+}
+
+// Why a launch with --until, --every or --max-rounds does not start, the first that applies, or nothing (release 13a plan,
+// step 17, point 2, and part 2a, piece 13; the order is answers.md item 67's and that part's choice 5). -r alone is given an
+// empty value (resumeArgs), so it counts. A loop's /new-skill is refused here, before the loop's record is made.
 export function loopRefusal(
   flags: Flags & { continue?: boolean; resume?: string },
   options: Pick<ReturnType<typeof resolve>, "limits" | "maxRounds">,
 ): string | undefined {
-  const { until } = flags;
-  if (until === undefined && flags["max-rounds"] === undefined) return undefined;
+  const { until, every } = flags;
+  if (until === undefined && every === undefined && flags["max-rounds"] === undefined) return undefined;
   if (flags.print === undefined) return ONLY_WITH_PRINT;
-  if (until === undefined) return ROUNDS_WITHOUT_LOOP;
+  if (until === undefined && every === undefined) return ROUNDS_WITHOUT_LOOP;
+  if (until !== undefined && every !== undefined) return UNTIL_AND_EVERY;
   if (flags.continue || flags.resume !== undefined) return STARTS_NEW;
-  if (!until.trim()) return NEEDS_COMMAND;
-  return hasLimit({ ...options.limits, rounds: options.maxRounds }) ? undefined : NEEDS_LIMIT;
+  if (until !== undefined && !until.trim()) return NEEDS_COMMAND;
+  if (!hasLimit({ ...options.limits, rounds: options.maxRounds })) return NEEDS_LIMIT;
+  return typedInPrint(flags.print, () => undefined) === "new-skill" ? NEW_SKILL_IN_PRINT : undefined;
 }
 
 // W16 where the cost limit is a -p loop's only one and a model taking part runs on this computer, naming the first of

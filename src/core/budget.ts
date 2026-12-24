@@ -1,5 +1,6 @@
 import { hasPrice, PRICES, PRICES_BY_PROMPT, type Rates } from "../providers/pricing.js";
 import type { Ledger } from "./loopLedger.js";
+import type { LimitsSet } from "./loopRules.js";
 import type { Usage } from "./types.js";
 
 // The budget controller (release 12a plan, step 5; the plan's section 5): one per launch. It holds the limits on time,
@@ -23,6 +24,14 @@ export class BudgetRefusal extends Error {
   constructor(readonly reason: Reason, readonly refused: Refused, readonly optional = false) {
     super(`budget: ${refused} refused (${reason})`);
   }
+}
+
+// The first of `ids`, a model empty or left out passed over, that has no price where a dollar limit stands with neither a
+// time nor a request limit; undefined otherwise. A loop's rounds limit does not lift it (release 13a plan, part 2a; its C7).
+export function unpricedUnderCostAlone(limits: LimitsSet, ids: readonly (string | null | undefined)[]): string | undefined {
+  const set = (kind: LimitKind) => (limits[kind] ?? null) !== null;
+  if (!set("cost") || set("time") || set("requests")) return undefined;
+  return ids.find((id) => id && !hasPrice(id)) ?? undefined;
 }
 
 // x (finite, zero or more) as JavaScript writes it, the shortest decimal that reads back as x: digits * 10 ** exp.
@@ -423,9 +432,7 @@ export class Budget {
   // The dollar-limit check: the first of `ids` with no price when a dollar limit would stand with neither a time nor a
   // request limit, counting `after`, the change about to be made; undefined otherwise.
   unpriced(ids: readonly string[], after?: { kind: LimitKind; value: number | undefined }): string | undefined {
-    const set = (k: LimitKind) => (after?.kind === k ? after.value : this.#limits[k]) !== undefined;
-    if (!set("cost") || set("time") || set("requests")) return undefined;
-    return ids.find((id) => !hasPrice(id));
+    return unpricedUnderCostAlone(after ? { ...this.#limits, [after.kind]: after.value } : this.#limits, ids);
   }
 
   // A refusal of something the user just asked for, reported every time (A9); a refusal that already reported its
