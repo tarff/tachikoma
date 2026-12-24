@@ -1,5 +1,5 @@
-import type { LimitKind } from "./budget.js";
-import { FLAG_NAMES, parseRequests, parseTime, timeText } from "./budgetText.js";
+import { type LimitKind, UNITS_PER_DOLLAR } from "./budget.js";
+import { dollars, FLAG_NAMES, parseRequests, parseTime, timeText, timeUsed } from "./budgetText.js";
 
 // The words of the loops (release 13a plan, step 1): every line of the plan's section 4 that is not a README sentence,
 // W1 to W59, W68 to W73, W78, W79 and W81, copied as written; and the parsers of --max-rounds and --every. The lines
@@ -126,6 +126,8 @@ export const noResult = (n: number) =>
   `Round ${n} ended without a result, so the loop stopped: it may have been killed, or its record could not be written. What it spent is counted.`;
 export const recordNotRead = (name: string, error: string) =>
   `Loop ${name} cannot go on: its record could not be read (${error}). Its record was kept.`;
+// Its error when the record is another loop's (approved 2026-12-24, answers.md item 192).
+export const OTHER_LOOP = "its first row names another loop";
 
 // W26: the data of --json's "loop" events, for jsonLine (src/clilib.ts), which leaves out what is undefined.
 export type RoundEnded = "finished" | "failed" | "stuck" | "limit" | "stopped" | "no request" | "no result";
@@ -176,6 +178,10 @@ export function loopRow(
   return `  ${name}  ${kind}  round ${ofMax(l.round, l.max)}  ${l.how}  ${l.when}`;
 }
 
+// W28's row for a loop whose record cannot be read (approved 2026-12-24, answers.md item 108 b); without `when`, its
+// record's date could not be read either.
+export const unreadRow = (id: string, when?: string) => `  ${id}  ${HOW.notRead}${when === undefined ? "" : `  ${when}`}`;
+
 // W30 to W37, W68, W70, W73 and W81: tachi loop resume.
 export const noSuchLoop = (name: string) => `No unfinished loop named ${name} in this folder; tachi loop lists them.`;
 export const loopInUse = (name: string, holder?: Holder) => `Loop ${name} is ${inUse(holder)}.`;
@@ -188,6 +194,22 @@ export const onHold = (name: string) =>
 export const nothingLeft = (name: string, limit: LoopLimit, used: string, max: string, example: string) =>
   `Loop ${name} has no ${limit === "cost" ? "money" : limit} left (${used} of ${max}); raise the limit to carry it on, ` +
   `such as tachi loop resume ${name} ${LIMIT_FLAGS[limit]} ${example}.`;
+
+// Those figures for one limit, from amounts as its flag's parser gives them (counts, milliseconds, units of a dollar).
+// The example is what was used plus the limit again, rounded up to the unit the used figure is shown in (answers.md
+// items 108 a and 192), and never above the largest value the parser takes.
+export function limitFigures(limit: LoopLimit, used: number, max: number): { used: string; max: string; example: string } {
+  // Time by timeUsed's rule (src/core/budgetText.ts): to the minute when the limit is whole minutes, else to the second.
+  const unit = BigInt({ rounds: 1, requests: 1, time: max % 60_000 === 0 ? 60_000 : 1000, cost: UNITS_PER_DOLLAR / 100 }[limit]);
+  const sum = (BigInt(used) + BigInt(max) + unit - 1n) / unit;
+  const largest = BigInt(Number.MAX_SAFE_INTEGER) / unit;
+  const example = Number((sum < largest ? sum : largest) * unit);
+  if (limit === "time") return { used: timeUsed(used, max).text, max: timeText(max), example: timeText(example) };
+  // As --max-cost takes it: no dollar sign, and whole dollars without cents.
+  if (limit === "cost") return { used: dollars(used), max: dollars(max), example: dollars(example).slice(1).replace(".00", "") };
+  return { used: `${used}`, max: `${max}`, example: `${example}` };
+}
+
 export const carryingOn = (name: string, n: number, max?: number) => `Carrying on loop ${name}: round ${ofMax(n, max)}.`;
 export const sessionGone = (name: string) => `Loop ${name} cannot be carried on: its saved session is gone.`;
 export const sessionOpen = (name: string) =>
@@ -200,6 +222,13 @@ export const mergeOutstanding = (name: string) =>
   `Loop ${name} cannot be carried on yet: a subagent's merge into its copy was cut short and has not been undone. Try again.`;
 export const mergeUnchecked = (name: string, error: string) =>
   `Loop ${name} cannot be carried on yet: it could not be checked whether a subagent's merge into its copy was cut short (${error}). Try again.`;
+// Its error when a lock is held (approved 2026-12-24, answers.md item 108 b).
+export const lockInUse = (path: string) =>
+  `its lock ${path} is in use, by another Tachikoma or by a program that was given the same process number; it is free once that program ends`;
+
+// How the sandbox's start line begins over a loop's kept copy; the rest is as for a new copy (approved 2026-12-24,
+// answers.md item 108 b).
+export const keptCopyOf = (root: string) => `Sandbox: the loop's kept copy of ${root}`;
 
 // W38 to W40 and W69: other commands meeting a loop.
 export const copyInUse = (name: string, holder?: Holder) =>
@@ -208,6 +237,9 @@ export const COPY_IN_USE = "in use: a loop's copy";
 export const sessionInUse = (holder?: Holder) => `That session belongs to a loop that is ${inUse(holder)}.`;
 export const mergesIntoLoop = (name: string, holder?: Holder) =>
   `${name} merges into the copy of a loop that is ${inUse(holder)}; try again when it has ended.`;
+// -r, -c and /resume of an unfinished loop whose copy is still there (approved 2026-12-24, answers.md item 107 d).
+export const keptCopyNotUsed = (name: string) =>
+  `This conversation belongs to an unfinished loop with a kept copy, which this session does not use. To carry the loop on in its copy: tachi loop resume ${name}`;
 
 // W41: a later until-done round's prompt. The output comes already cut, as shell output is.
 export const checkFailedPrompt = (command: string, check: CheckFailed, output: string) =>
