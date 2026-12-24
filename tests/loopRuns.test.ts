@@ -18,7 +18,7 @@ import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
   carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyOf, LOOP_IN_PRINT,
-  LOOP_USAGE, loopFinished, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
+  LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
@@ -26,6 +26,7 @@ import { visible } from "../src/core/permissions.js";
 import { openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
 import { mergeUnderWay, mergeUndone } from "../src/core/writerText.js";
+import { FIGURES } from "../src/memory/hub.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
@@ -2401,5 +2402,141 @@ describe("tachi loop resume, a timer loop", { timeout: 60_000 }, () => {
     expect(shown).toHaveLength(1);
     expect(errorIn(shown[0], recordNotWritten)).toContain(record);
     expect([readFileSync(record, "utf8"), roundsLeft(h, id), h.sent.length]).toEqual([before, [], 0]);
+  });
+
+  // A round that outlives its loop's process (piece 26). Windows ends one with that process, unless it was started detached
+  // (answers.md item 40), as it is here. The harness ends each one still running at the test's end, by the id it wrote down.
+  // The slowest test took 17 s here, and GitHub's machines have been 3.4 times slower: 58 s.
+  describe("with a round still alive", { timeout: 90_000 }, () => {
+    const detached = imported(`import child from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      const { spawn } = child;
+      child.spawn = (file, args, o) => spawn(file, args, o?.env?.TACHI_LOOP_ROUND ? { ...o, detached: true } : o);
+      syncBuiltinESMExports();`);
+    // Starts a loop with these words, and kills its process alone while its first round's request is held. `lock`: whether that
+    // round's lock is held, tried from here.
+    const cutOff = async (h: Harness, ...words: string[]) => {
+      const r = h.tachi([...LEAD, ...words, "-p", "look"], { imports: [detached] });
+      await h.until(() => expect(h.sent).toHaveLength(1));
+      const { id, round, folder } = running(h);
+      const exited = new Promise((resolve) => r.child.on("exit", (_code, sig) => resolve(sig)));
+      r.child.kill("SIGKILL");
+      expect(await exited).toBe("SIGKILL");
+      const lock = () => {
+        const got = take(roundLockFolder(loops(h), id, round));
+        if (typeof got === "string") return got;
+        got.release();
+        return "taken";
+      };
+      return { id, round, folder, lock };
+    };
+    // The same with the round held as it stops its box, until the file "stop" is there, and seen to hold its lock then.
+    const stopping = async (h: Harness) => {
+      h.box("hold-stop");
+      const cut = await cutOff(h, "--every", "1h", "--max-rounds", "2");
+      await h.until(() => expect(h.calls()).toContainEqual(["stop begun"]));
+      expect(cut.lock()).toBe("busy");
+      return cut;
+    };
+    // Counts how often a resume found a round's lock held and waits to try again. `goesOn`: it has done so once more from now on;
+    // two more are waited for, as the first can belong to a try made before.
+    const waits = (h: Harness) => {
+      const file = path.join(h.top, "waits");
+      const module = imported(`import { appendFileSync } from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        import timers from "node:timers/promises";
+        const { setTimeout: sleep } = timers;
+        timers.setTimeout = (ms, ...more) => {
+          if (ms === ${FIGURES.lockRetry}) appendFileSync(${JSON.stringify(file)}, ".");
+          return sleep(ms, ...more);
+        };
+        syncBuiltinESMExports();`);
+      const count = () => (existsSync(file) ? readFileSync(file, "utf8").length : 0);
+      const goesOn = async () => {
+        const before = count();
+        await h.until(() => expect(count()).toBeGreaterThan(before + 1));
+      };
+      return { module, goesOn };
+    };
+    const totalsOf = (h: Harness, id: string) => rowsOf(h, id).filter((row) => row.row === "totals");
+
+    it("resume: timer, the round is still stopping", async () => {
+      const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
+      const { id, round, lock } = await stopping(h);
+      const before = rowsOf(h, id);
+      const { module, goesOn } = waits(h);
+      const r = h.resume([id], { imports: [module] });
+      await goesOn();
+      const holder = { pid: r.child.pid!, what: "a running loop" } as const;
+      expect(readHolder(lockFolder(loops(h), id))).toEqual(holder);
+      const other = h.resume([id]);
+      expect([await other.closed, other.stdout(), other.stderr()]).toEqual([1, "", `${loopInUse(id, holder)}\n`]);
+      await goesOn();
+      expect([r.stdout(), r.stderr(), rowsOf(h, id), roundsLeft(h, id), lock(), h.sent.length]).toEqual(["", "", before, [round], "busy", 1]);
+      h.box("stop");
+      // Then it waits an hour for its second round, with everything counted.
+      await h.until(() => expect([own(r), totalsOf(h, id).length]).toEqual([[carryingOn(id, 1, 2), roundLine(1, 2, "finished")], 2]));
+      const [first, second] = totalsOf(h, id);
+      expect(first).toMatchObject({ id: round, how: "loopGone", used: { requests: 1, unknown: 1 } });
+      expect(second).toMatchObject({ how: "finished", used: { requests: 1 } });
+      expect([left(h).state.used.requests, h.sent.length]).toEqual([2, 2]);
+      h.ctrlC();
+      expect([await r.closed, r.stdout()]).toEqual([CTRL_C, "done\n"]);
+    });
+
+    it("resume: timer, Ctrl-C while waiting for the round", async () => {
+      let reply!: (reply: Reply) => void;
+      const h = await harness((n) => new Promise<Reply>((resolve) => n === 2 && (reply = resolve)));
+      const { id, round, folder, lock } = await stopping(h);
+      const [before, record] = [rowsOf(h, id), readFileSync(recordFile(folder), "utf8")];
+      const [wait, press] = [waits(h), signal(h, "SIGINT")];
+      const r = h.resume([id], { imports: [wait.module, press.module] });
+      await wait.goesOn();
+      press.send();
+      expect([await r.closed, r.stdout(), r.stderr()]).toEqual([CTRL_C, "", ""]);
+      expect([rowsOf(h, id), readFileSync(recordFile(folder), "utf8")]).toEqual([before, record]);
+      expect([lock(), underLock(h, id, () => "taken")]).toEqual(["busy", "taken"]); // the round is still stopping
+      h.box("stop");
+      const again = h.resume([id, "--max-rounds", "1"]);
+      await h.until(() => expect(h.sent).toHaveLength(2));
+      const now = rowsOf(h, id).slice(before.length);
+      expect(now.map((row) => row.row)).toEqual(["totals", "running again", "round"]);
+      expect(now[0]).toMatchObject({ id: round, how: "loopGone", used: { requests: 1, unknown: 1 } });
+      expect(running(h).handed.before).toMatchObject({ requests: 1, unknown: 1 });
+      reply({ text: "done" });
+      expect([await again.closed, again.stdout(), own(again)]).toEqual([0, "done\n", [carryingOn(id, 1, 1), roundLine(1, 1, "finished"), loopFinished(1, 1)]]);
+      expect([records(h), h.sent.length]).toEqual([[], 2]);
+    });
+
+    // The resume can come before the round has seen that its loop has gone, and then waits for it.
+    it("resume: timer, the cut-off round used the last request", async () => {
+      const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
+      const { id, round } = await cutOff(h, "--sandbox", "off", "--every", "1h", "--max-rounds", "1", "--max-requests", "1");
+      const before = rowsOf(h, id);
+      const r = h.resume([id]);
+      expect([await r.closed, r.stdout(), r.stderr()]).toEqual([1, "", `${nothingLeft(id, "requests", "1", "1", "2")}\n`]);
+      const counted = [...before, expect.objectContaining({ row: "totals", id: round, how: "loopGone" })];
+      expect([rowsOf(h, id), roundsLeft(h, id), h.sent.length]).toEqual([counted, [], 1]);
+      const again = h.resume([id, "--max-requests", "2"]); // as that line advises
+      expect([await again.closed, again.stdout()]).toEqual([0, "done\n"]);
+      expect(lines(again.stderr())).toEqual([carryingOn(id, 1, 1), roundLine(1, 1, "finished"), loopFinished(1, 1)]);
+      expect([records(h), h.sent.length]).toEqual([[], 2]);
+    });
+
+    it("resume: timer, two terminals", async () => {
+      let reply!: (reply: Reply) => void;
+      const h = await harness(() => new Promise<Reply>((resolve) => (reply = resolve)));
+      settings(h, { lead: "openai:lead", memory: false });
+      const { id } = madeRound(h, {}, loops(h), randomUUID());
+      const r = h.resume([id, "--max-rounds", "1"]);
+      await h.until(() => expect(h.sent).toHaveLength(1));
+      const [before, { round }] = [rowsOf(h, id), running(h)];
+      const other = h.resume([id, "--max-rounds", "2"]);
+      expect([await other.closed, other.stdout(), other.stderr()]).toEqual([1, "", `${loopInUse(id, { pid: r.child.pid!, what: "a running loop" })}\n`]);
+      expect([rowsOf(h, id), roundsLeft(h, id), h.sent.length]).toEqual([before, [round], 1]);
+      reply({ text: "done" });
+      expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [carryingOn(id, 1, 1), roundLine(1, 1, "finished"), loopFinished(1, 1)]]);
+      expect([records(h), h.sent.length]).toEqual([[], 1]);
+    });
   });
 });
