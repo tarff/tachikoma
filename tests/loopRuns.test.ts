@@ -17,7 +17,7 @@ import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockF
 import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyOf, LOOP_IN_PRINT,
+  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, LOOP_IN_PRINT,
   containerStays, LOOP_USAGE, loopFinished, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
@@ -26,6 +26,7 @@ import { visible } from "../src/core/permissions.js";
 import { openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
 import { mergeUnderWay, mergeUndone } from "../src/core/writerText.js";
+import { onPath } from "../src/exec/env.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
@@ -2240,6 +2241,139 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     rmSync(skill, { recursive: true });
     expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", `${LOOP_IN_PRINT}\n`]);
     expect([rowsOf(h, id), h.sent.length]).toEqual([before, 1]);
+  });
+
+  // Release 13a, part 2b, piece 24: what a loop used before it was carried on still counts, and what it was started with comes back,
+  // whatever was changed or opened in between.
+  describe("what a resume counts and brings back", () => {
+    const modelsOf = (h: Harness) => h.sent.map((request) => (request as { model?: string }).model);
+    const [MINUTE, DAY] = [60_000, 86_400_000];
+    // The program's clock, `days` ahead of this computer's from the start, and `minutes` more once `move` is called.
+    const clock = (h: Harness, name: string, minutes: number, days = 0) => {
+      const file = path.join(h.top, name);
+      const module = imported(`import { existsSync } from "node:fs";
+        const real = Date.now;
+        let on = false;
+        Date.now = () => real() + ${days * DAY} + ((on ||= existsSync(${JSON.stringify(file)})) ? ${minutes * MINUTE} : 0);`);
+      return { module, move: () => writeFileSync(file, "") };
+    };
+
+    // The request the crash cut off may have been paid for, so it counts: one of the two is left, where two rounds would have fitted.
+    // It comes in round 1 again, in the copy in which nothing was changed yet.
+    it("resume: killed in a request, cut before its first edit", async () => {
+      const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
+      boxCheck(h, 1, 1);
+      const first = h.tachi([...COPY, "--max-requests", "2"]);
+      await h.until(() => expect(h.sent).toHaveLength(1));
+      await kill(first);
+      const { id } = left(h);
+      const r = h.resume([id]);
+      expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
+      expect(lines(r.stderr()).slice(2)).toEqual([
+        carryingOn(id, 1, 3), "Resumed: fix it.", failed(1, 3, 1), requestsRanOut(2), `Changes kept for review: tachi review ${id}`, ...TOTALS, notFinished(id, "requests"),
+      ]);
+      const parts = carriedOnPrompt("fix it", "copy").map((part) => (part as { text: string }).text.trim());
+      for (const words of parts) expect(lastText(h.sent[1]!)).toContain(words);
+      expect([h.sent.length, left(h).state.used.requests, copies(h), h.calls().filter((c) => c[0] === "run").length]).toEqual([2, 2, [id], 2]);
+    });
+
+    // 40 minutes of the hour were used in a request, then a day went by. The model is told what is left, and 30 minutes more are too many.
+    it("resume: the time goes on", async () => {
+      let reply!: (reply: Reply) => void;
+      const second = new Promise<Reply>((resolve) => (reply = resolve));
+      const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : second));
+      const [before, later] = [clock(h, "moved", 40), clock(h, "moved-again", 30, 1)];
+      const first = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-time", "1h"], { imports: [before.module] });
+      await h.until(() => expect(h.sent).toHaveLength(1));
+      before.move();
+      h.ctrlC();
+      expect(await first.closed).toBe(CTRL_C);
+      rmSync(path.join(h.top, "ctrl-c")); // or the resume would be pressed too
+      const { id } = left(h);
+      const r = h.resume([id], { imports: [later.module] });
+      await h.until(() => expect(h.sent).toHaveLength(2));
+      const asked = lastText(h.sent[1]!);
+      expect(asked.slice(asked.indexOf("carried on"))).toContain("time 40m used of 1h, 20m left (only time spent working counts)");
+      later.move();
+      reply({ text: "done" });
+      expect(await r.closed).toBe(3);
+      expect(lines(r.stderr())).toEqual([
+        carryingOn(id, 1), "Resumed: fix it.", expect.stringMatching(/^The time limit ran out: 1h10m of 1h \(working time\)/), ...TOTALS, notFinished(id, "time"),
+      ]);
+      const { time } = left(h).state.used;
+      expect([time >= 70 * MINUTE, time < 75 * MINUTE, checksRun(h)]).toEqual([true, true, 0]);
+    });
+
+    it("resume: the lead, and the conversation opened with -p -r says it does not use the copy", async () => {
+      const h = await harness();
+      const loop = await copyOutOfRounds(h, 0);
+      const [copy, record] = loop.left();
+      const other = h.tachi(["--lead", "openai:other", "--no-memory", "-p", "and you?", "-r", loop.id]);
+      expect([await other.closed, other.stdout()]).toEqual([0, "done\n"]);
+      expect(lines(other.stderr())).toEqual(["Resumed: fix it.", keptCopyNotUsed(loop.id), expect.stringMatching(/^The sandbox setting has changed /)]);
+      expect([loop.left().slice(0, 2), loop.calls()]).toEqual([[copy, record], []]);
+      const r = h.resume([loop.id, "--max-rounds", "2"]);
+      expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+      expect(r.stderr()).not.toContain(keptCopyNotUsed(loop.id));
+      expect(modelsOf(h)).toEqual(["lead", "other", "lead"]);
+      expect(h.sent[2]!.messages.slice(1, h.sent[1]!.messages.length)).toEqual(h.sent[1]!.messages.slice(1)); // one conversation, but for its first words
+    });
+
+    // What the file says at the resume would refuse the launch (its models), let the first command run and refuse the second, and allow
+    // another site.
+    it("resume: the settings changed since", async () => {
+      const h = await harness((n) =>
+        n === 2 ? { tools: ["made-up destroy it", "made-up paint it"].map((command) => ({ name: "shell", args: { command } })) } : { text: "done" });
+      boxCheck(h, 1, 0);
+      settings(h, { network: "sites", allowedSites: ["example.com"], dangerousCommands: { add: ["made-up destroy"] } });
+      expect(await h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]).closed).toBe(3);
+      const { id } = left(h);
+      rmSync(settingsDir(h.home), { recursive: true });
+      settings(h, {
+        network: "sites", allowedSites: ["example.net"], dangerousCommands: { add: ["made-up paint"] }, fallback: "gone:spare", worker: "gone:helper",
+      });
+      const r = h.resume([id, "--max-rounds", "2"]);
+      expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+      const [, second, third] = h.sent as [Request, Request, Request];
+      const reaches = "The sandbox's network reaches only these sites: ";
+      expect(String(second.messages[0]!.content)).toContain(`${reaches}example.com. `);
+      const results = third.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+      expect(results).toEqual([expect.stringContaining("Not allowed: this command matches the dangerous-command check"), expect.not.stringContaining("Not allowed")]);
+      expect(h.calls().filter((c) => c[0] === "exec" && c.at(-1)!.startsWith("made-up")).map((c) => c.at(-1))).toEqual(["made-up paint it"]);
+    });
+
+    // Raised at the first resume, which a crash ends after its first request; no limit is typed at the second.
+    it("resume: a raised limit is kept", async () => {
+      const h = await harness((n) => (n === 2 ? READS : n === 3 ? new Promise<Reply>(() => {}) : { text: "done" }));
+      const { id } = await outOfRounds(h, [1, 1, 0]);
+      const first = h.resume([id, "--max-rounds", "3"]);
+      await h.until(() => expect(h.sent).toHaveLength(3));
+      await kill(first);
+      const r = h.resume([id]);
+      expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]);
+      expect(lines(r.stderr())).toEqual([...goesOn(id, 3), failed(2, 3, 1), checkLine(3, 3, "passed")]);
+      expect([h.sent.length, records(h)]).toEqual([5, []]);
+    });
+
+    // Live link is refused where folders ignore letter case, as on Windows and macOS. It needs git, which reads its own settings first.
+    it.runIf(process.platform === "linux")("resume: live", async () => {
+      const h = await harness();
+      const env = { PATH: path.dirname(onPath("git")!) };
+      boxCheck(h, 1, 0);
+      expect(await h.tachi([...LEAD, "--sandbox", "live", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"], { env }).closed).toBe(3);
+      const { id } = left(h);
+      const asked = h.calls().length;
+      writeFileSync(path.join(h.proj, "notes.txt"), "edited meanwhile\n");
+      const r = h.resume([id, "--max-rounds", "2"], { env });
+      expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+      expect(lines(r.stderr())).toEqual([
+        "Starting the sandbox...", expect.stringContaining(`Sandbox: live link on ${h.proj}, `), ...goesOn(id, 2), checkLine(2, 2, "passed"),
+      ]);
+      carriedOn(h.sent[1]!, "fix it"); // with the last sentence, as others may have changed the folder
+      const start = h.calls().slice(asked).find((c) => c[0] === "run")!;
+      expect(start).toContain(`${h.proj}:/work`);
+      expect([h.sent.length, copies(h), records(h), readFileSync(path.join(h.proj, "notes.txt"), "utf8")]).toEqual([2, [], [], "edited meanwhile\n"]);
+    });
   });
 
   // A resume that is switched on would say that nothing is left, that it is not built yet, and what is wrong with the value.
