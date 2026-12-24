@@ -2,7 +2,8 @@ import { Text } from "ink";
 import { useContext } from "react";
 import stringWidth from "string-width";
 import type { BudgetSnapshot } from "../core/budget.js";
-import { costPart, requestsPart, timePart } from "../core/budgetText.js";
+import { costPart, requestsPart, timePart, timeText } from "../core/budgetText.js";
+import { loopPart, nextPart } from "../core/loopText.js";
 import { type Mode, visible } from "../core/permissions.js";
 import { SEARCH_WORDS } from "../search/words.js";
 import { ownRequests, planAllowance } from "../workers/claudeText.js";
@@ -11,10 +12,10 @@ import { type Colour, type Look, type Palette, type Theme, ThemeContext } from "
 // The status line's parts, and `tools`, the line under it (release 3 design, "On screen"); `tasks`,
 // how many subagents run (release 4 design, "On screen"); `memory`, long-term memory's marker (8d plan, Q14);
 // `index`, search's progress while it encodes pieces (release 11 plan, step 18); `requests`, the request limit's
-// (release 12a plan, step 22).
+// (release 12a plan, step 22); `loop`, the window's loop (release 13a, plan 2c, D14).
 export type Segment =
   | "lead" | "context" | "tokens" | "cost" | "requests" | "mode" | "errors" | "memory" | "index" | "project" | "time"
-  | "tasks" | "tools";
+  | "tasks" | "loop" | "tools";
 export type LineSegment = Exclude<Segment, "tools">;
 
 export interface StatusInfo {
@@ -45,6 +46,9 @@ export interface StatusInfo {
   // 1, when it has reported both (W103).
   claudeRunning?: boolean;
   allowance?: { fiveHour: number; sevenDay: number };
+  // The window's loop while one runs (release 13a, plan 2c, D14): the round under way, with the rounds limit when there
+  // is one; or, while a timer loop waits, the ms left until its next round starts. None with no loop.
+  loop?: { round: number; max?: number } | { nextIn: number };
 }
 
 // The unit is picked after rounding, so 999,999 shows as 1.0M, not 1000.0k.
@@ -58,6 +62,13 @@ export const k = (n: number) => {
 const used = (i: StatusInfo) => Math.round((100 * i.context) / i.contextWindow!);
 // An allowance's share as a whole percent, rounded to the nearest as the context's is (answers.md item 47).
 const percent = (share: number) => Math.round(100 * share);
+
+// The time to a loop's next round, rounded up: to a whole minute while a minute or more is left, else to a whole second
+// (release 13a, plan 2c, D14); `0s` once it is due, as timeText writes no zero.
+const untilNext = (ms: number) => {
+  const unit = ms >= 60_000 ? 60_000 : 1000;
+  return timeText(Math.max(0, Math.ceil(ms / unit) * unit)) || "0s";
+};
 
 // claude-hud's bar (`coloredBar` and `getContextColor` in its src/render/colors.ts, 0.0.4): ten cells,
 // filled in proportion to the share used, green, then yellow from 70% used and red from 85%.
@@ -164,19 +175,24 @@ export function pieces(s: LineSegment, i: StatusInfo, p: Palette, look: Look): P
       const a = i.allowance;
       return [{ text: a ? planAllowance(i.running, percent(a.fiveHour), percent(a.sevenDay)) : `${i.running} running`, color: p.warning }];
     }
+    case "loop": { // the approved words (core/loopText.ts, W58), shown only while a loop runs (zero, below)
+      const l = i.loop!;
+      return [{ text: "nextIn" in l ? nextPart(untilNext(l.nextIn)) : loopPart(l.round, l.max), color: p.warning }];
+    }
   }
 }
 
 // A part with nothing to say yet (TUI design pass, Task 10): no errors, no tokens either way, a cost of 0 that is known.
 // The ChatGPT plan's cost part still says the plan is in use (costText), and a dollar limit's says $0.00 of it (release
 // 12a plan, step 22). `tasks` shows only while a subagent runs, `memory` only with a marker, `index` only while
-// pieces are encoded, `requests` only with a request limit.
+// pieces are encoded, `requests` only with a request limit, `loop` only while a loop runs.
 function zero(s: LineSegment, i: StatusInfo): boolean {
   if (s === "requests") return i.budget?.requests.max === undefined;
   if (s === "cost" && i.budget?.cost.max !== undefined) return false;
   if (s === "tasks") return i.running === 0;
   if (s === "memory") return i.memory === undefined;
   if (s === "index") return i.index === undefined;
+  if (s === "loop") return i.loop === undefined;
   if (s === "errors") return i.errors === 0;
   if (s === "tokens") return i.input === 0 && i.output === 0;
   return s === "cost" && i.cost === 0 && !i.costUnknown && !i.lead.startsWith("chatgpt:");

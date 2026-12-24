@@ -124,7 +124,7 @@ describe("StatusLine's pieces", () => {
       for (const context of [100_000, 750_000, 900_000]) {
         const i = {
           ...info, mode, context, contextWindow: 1_000_000, errors: 1, running: 1, memory: "off" as const, index: { done: 1, total: 2 },
-          budget: snap({ requests: { used: 40, max: 50 } }),
+          budget: snap({ requests: { used: 40, max: 50 } }), loop: { round: 2, max: 5 },
         };
         for (const s of shown) for (const p of pieces(s, i, none, off)) expect(p.color).toBeUndefined();
         const line = coloured(i, shown, { look: off, palette: none });
@@ -183,10 +183,13 @@ describe("StatusLine's pieces", () => {
   it("are each drawn in their own colour, every piece of every part", () => {
     const shown = SEGMENTS.filter((s): s is LineSegment => s !== "tools");
     for (const i of [
-      { ...info, running: 1, memory: "setting up", index: { done: 3_120, total: 11_764, secondsLeft: 2_400 }, budget: snap({ requests: { used: 40, max: 50 } }) },
+      {
+        ...info, running: 1, memory: "setting up", index: { done: 3_120, total: 11_764, secondsLeft: 2_400 },
+        budget: snap({ requests: { used: 40, max: 50 } }), loop: { round: 2, max: 5 },
+      },
       {
         ...info, contextWindow: null, errors: 1, mode: "never", branch: null, running: 1, memory: "off", index: { done: 0, total: 9 },
-        budget: snap({ requests: { used: 1, max: 50 } }),
+        budget: snap({ requests: { used: 1, max: 50 } }), loop: { nextIn: 12 * 60_000 },
       },
     ] satisfies StatusInfo[]) {
       const line = coloured(i, shown);
@@ -205,6 +208,53 @@ describe("StatusLine's tasks part", () => {
     expect(frame({ ...info, running: 2 }, ["errors", "tasks"])).toBe(" 2 errors | 2 running");
     expect(frame(info, ["errors", "tasks"])).toBe(" 2 errors");
     expect(frame({ ...info, errors: 1 }, ["errors"])).toBe(" 1 error");
+  });
+});
+
+// Release 13a, plan 2c, piece 9a (its D14): the window's loop, in the approved words (core/loopText.ts, W58), last in
+// the list, only while one runs.
+describe("StatusLine's loop part", () => {
+  it("says a running round's number, of the rounds limit when there is one", () => {
+    expect(frame({ ...info, loop: { round: 2, max: 5 } }, ["errors", "loop"])).toBe(" 2 errors | loop 2 of 5");
+    expect(frame({ ...info, loop: { round: 2 } }, ["errors", "loop"])).toBe(" 2 errors | loop 2");
+  });
+
+  it("says when a waiting loop's next round starts", () => {
+    expect(frame({ ...info, loop: { nextIn: 12 * 60_000 } }, ["errors", "loop"])).toBe(" 2 errors | loop: next in 12m");
+  });
+
+  // To a whole minute while a minute or more is left, to a whole second below that, always up; a round that is due but
+  // held back has no time left, written `0s` as the budget's zero is.
+  it.each([
+    [90 * 60_000, "1h30m"],
+    [12 * 60_000, "12m"],
+    [12 * 60_000 - 1, "12m"],
+    [61_000, "2m"],
+    [60_000, "1m"],
+    [59_001, "1m"],
+    [59_000, "59s"],
+    [58_001, "59s"],
+    [500, "1s"],
+    [0, "0s"],
+    [-5_000, "0s"],
+  ])("rounds the time left up: %i ms is %s", (nextIn, text) => {
+    expect(formatSegment("loop", { ...info, loop: { nextIn } })).toBe(`loop: next in ${text}`);
+  });
+
+  it("comes after the tasks, in their colour", () => {
+    const line = lineAt(200, { ...info, running: 1, loop: { round: 2, max: 5 } }, SEGMENTS);
+    expect(line.endsWith(" | ⏱ 14m | 1 running | loop 2 of 5")).toBe(true);
+    expect(pieces("loop", { ...info, loop: { round: 2 } }, dark, on)).toEqual([{ text: "loop 2", color: dark.warning }]);
+    expect(pieces("loop", { ...info, loop: { nextIn: 1_000 } }, dark, on)).toEqual([{ text: "loop: next in 1s", color: dark.warning }]);
+  });
+
+  it("is absent with no loop, the default line as without the part", () => {
+    expect(frame(info, ["errors", "loop"])).toBe(" 2 errors");
+    const before = SEGMENTS.filter((s) => s !== "loop");
+    for (const i of [info, { ...info, running: 1 }]) {
+      expect(frame(i, SEGMENTS)).toBe(frame(i, before));
+      expect(coloured(i, SEGMENTS)).toBe(coloured(i, before));
+    }
   });
 });
 
@@ -364,7 +414,7 @@ describe("StatusLine", () => {
   it("shows every part by default", () => {
     expect(SEGMENTS).toEqual([
       "lead", "context", "tokens", "cost", "requests", "mode", "errors", "memory", "index", "project", "time", "tasks",
-      "tools",
+      "loop", "tools",
     ]);
     // In two parts: all of them are wider than the test terminal's 100 columns.
     const shown = frame(info, SEGMENTS.slice(0, 4));
