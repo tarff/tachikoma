@@ -294,6 +294,16 @@ describe("loopText: tachi loop resume (W30 to W37, W68, W70, W73, W81)", () => {
     );
   });
 
+  // Approved 2026-12-25 (answers.md item 299): the reason is an error's text, of which some end with a full stop.
+  it("says which of a loop's saved models cannot be used, with one full stop at its end", () => {
+    expect(T.savedModelGone("ab12", "fallback", "gone:x", "no such provider")).toBe(
+      "Loop ab12 cannot be carried on: its saved fallback, gone:x, cannot be used (no such provider).",
+    );
+    expect(T.savedModelGone("ab12", "judge", "gone:x", "It is gone. Add it.")).toBe(
+      "Loop ab12 cannot be carried on: its saved judge, gone:x, cannot be used (It is gone. Add it).",
+    );
+  });
+
   it("says which limit has nothing left, with its flag", () => {
     expect(T.nothingLeft("ab12", "rounds", "5", "5", "10")).toBe(
       "Loop ab12 has no rounds left (5 of 5); raise the limit to carry it on, such as tachi loop resume ab12 --max-rounds 10.",

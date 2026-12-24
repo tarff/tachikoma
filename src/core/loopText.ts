@@ -216,6 +216,10 @@ export const carryingOn = (name: string, n: number, max?: number) => `Carrying o
 export const sessionGone = (name: string) => `Loop ${name} cannot be carried on: its saved session is gone.`;
 export const sessionOpen = (name: string) =>
   `Loop ${name} cannot be carried on now: its saved session is open in another Tachikoma process.`;
+// A saved model that can no longer be used (approved 2026-12-25, answers.md item 299). The reason is an error's text, without
+// its own full stop, as the line ends with one. Not for a timer loop's model that is read afresh.
+export const savedModelGone = (name: string, which: "lead" | "fallback" | "worker" | "judge", model: string, reason: string) =>
+  `Loop ${name} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason.replace(/\.$/, "")}).`;
 export const containerStays = (name: string, docker: string) =>
   `Loop ${name} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
 export const sharedName = (name: string, ids: string[]) =>

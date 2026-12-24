@@ -38,6 +38,7 @@ import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { startLog } from "../src/sandbox/mergeLog.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { writerCopy, writerLock } from "../src/sandbox/writerCopy.js";
+import { workerAsModel } from "../src/workers/claudeText.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
@@ -1885,14 +1886,31 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([h.sent.map((request) => (request as { model?: string }).model), records(h)]).toEqual([["lead", "lead"], []]);
   });
 
-  // Its key is not set any more. Neither the settings file nor a flag named the model, so neither is blamed.
+  // Its key is not set any more. Neither the settings file nor a flag named the model, so neither is blamed: the line names the loop
+  // and which of its models it is. A loop whose record names a model that no launch would take stands for one whose provider is gone.
   it("resume: a saved model that is not set up now", async () => {
     const h = await harness();
-    const { id, files } = await outOfRounds(h, [1], "--fallback", "openrouter:spare");
-    const before = files();
+    const { id, record, files } = await outOfRounds(h, [1], "--fallback", "openrouter:spare");
+    const [before, saved] = [files(), readFileSync(record, "utf8")];
+    const gone = (which: string, model: string, reason: string) =>
+      `Loop ${id} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason}).\n`;
     const r = h.resume([id, "--max-rounds", "2"], { env: { OPENROUTER_API_KEY: "" } });
-    expect(await answer(r)).toEqual([1, "", "Set OPENROUTER_API_KEY to use openrouter\n"]);
+    expect(await answer(r)).toEqual([1, "", gone("fallback", "openrouter:spare", "Set OPENROUTER_API_KEY to use openrouter")]);
     expect([files(), h.sent.length]).toEqual([before, 1]);
+    const cases = [
+      ["lead", "gone:a\u001b[2Jb", expect.stringMatching(/^Loop \S+ cannot be carried on: its saved lead, gone:a\\u001b\[2Jb, cannot be used \(Unknown provider "gone"\. Known: anthropic, [^\u001b]*\)\.\n$/)],
+      // Signed out of ChatGPT: a resume takes no other lead, so that advice is left out.
+      ["fallback", "chatgpt:x", gone("fallback", "chatgpt:x", "Not signed in to ChatGPT. Sign in with `tachi login chatgpt` (or /login chatgpt in a session)")],
+      ["worker", "claude-code:opus", gone("worker", "claude-code:opus", workerAsModel("", "claude-code:opus"))],
+      ["judge", "judge", gone("judge", "judge", 'Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "judge")')],
+    ] as const;
+    for (const [which, model, line] of cases) {
+      const [start, ...rest] = saved.split("\n");
+      const row = JSON.parse(start!) as { options: object };
+      writeFileSync(record, [JSON.stringify({ ...row, options: { ...row.options, [which]: model } }), ...rest].join("\n"));
+      expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", line]);
+    }
+    expect(h.sent).toHaveLength(1);
   });
 
   // An until-done loop in copy mode with its one round used up, and an edit of the user's in the copy it left. `left`: everything

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, styleText } from "node:util";
 import chalk from "chalk";
 import type { Instance } from "ink";
+import { OTHER_LEAD } from "./auth/access.js";
 import { accountCommand } from "./auth/chatgpt.js";
 import {
   approvalQuestion,
@@ -94,7 +95,7 @@ import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from 
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
   carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
-  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, recordNotWritten,
+  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, recordNotWritten, savedModelGone,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -792,20 +793,24 @@ const makeProvider = (spec: string): Provider => createProvider(spec, { effort, 
 // A value came from the settings file when no flag gave it, nor a variable where it has one (an empty variable is unset).
 const fromFile = (flag: string | undefined, variable?: string) => flag === undefined && !variable;
 // A spec the settings file gave names its entry, as one from a flag or variable names the flag (the plan's choice 8). Each
-// caller escapes the whole message with visible(), as the spec may come from the file (choice 30). A loop carried on has its
-// specs from its record, so neither the file nor a flag is named.
-const named = (entry: string, file: boolean, flag = "") => (carried ? "" : file ? `${SETTINGS}: "${entry}": ` : flag);
+// caller escapes the whole message with visible(), as the spec may come from the file (choice 30).
+const named = (entry: string, file: boolean, flag = "") => (file ? `${SETTINGS}: "${entry}": ` : flag);
+// Ends the launch as this model cannot be made; `where` is what named gives. A loop carried on that comes here, an until-done
+// one, has all its models from its record, so its line names the loop and the saved model, and neither the file nor a flag
+// (release 13a, part 2b, piece 39).
+const notMade = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, where: string, error: string): never =>
+  fail(visible(carried ? savedModelGone(carried.start.id, entry, spec, error.replace(OTHER_LEAD, "")) : `${where}${error}`));
 // A Claude Code worker's name where a model is to be made ends the launch with W114 before the model is made, named as a
 // bad spec is, a variable by its flag (release 12c plan, step 2; Q5 answer 1).
-const notAWorker = (entry: string, spec: string, file: boolean) => {
-  if (isClaudeCode(spec)) fail(visible(workerAsModel(named(entry, file, `--${entry} `), spec)));
+const notAWorker = (entry: "lead" | "fallback" | "worker" | "judge", spec: string, file: boolean) => {
+  if (isClaudeCode(spec)) notMade(entry, spec, named(entry, file, `--${entry} `), workerAsModel("", spec));
 };
 const launchLead = (): Provider => {
   notAWorker("lead", leadSpec, fromFile(parsed.lead, process.env.TACHI_LEAD));
   try {
     return makeProvider(leadSpec);
   } catch (err) {
-    fail(visible(`${named("lead", fromFile(parsed.lead, process.env.TACHI_LEAD))}${errorText(err)}`));
+    return notMade("lead", leadSpec, named("lead", fromFile(parsed.lead, process.env.TACHI_LEAD)), errorText(err));
   }
 };
 // A resumed session's lead is the one it last used, unless --lead is given; one that is no longer set up gives way to
@@ -830,7 +835,7 @@ try {
   if (options.fallback) notAWorker("fallback", options.fallback, fromFile(parsed.fallback));
   if (options.fallback) fallback = makeProvider(options.fallback);
 } catch (err) {
-  fail(visible(`${named("fallback", fromFile(parsed.fallback), "--fallback: ")}${errorText(err)}`)); // otherwise it reads like a bad lead
+  notMade("fallback", options.fallback!, named("fallback", fromFile(parsed.fallback), "--fallback: "), errorText(err)); // otherwise it reads like a bad lead
 }
 // Without --worker, a subagent uses the model leading when it starts.
 let worker: Provider | undefined;
@@ -838,7 +843,7 @@ try {
   if (options.worker) notAWorker("worker", options.worker, fromFile(parsed.worker, process.env.TACHI_WORKER));
   if (options.worker) worker = makeProvider(options.worker);
 } catch (err) {
-  fail(visible(`${named("worker", fromFile(parsed.worker, process.env.TACHI_WORKER), "--worker: ")}${errorText(err)}`));
+  notMade("worker", options.worker!, named("worker", fromFile(parsed.worker, process.env.TACHI_WORKER), "--worker: "), errorText(err));
 }
 // The judge for auto mode is made now, so a bad one stops the launch as a bad --worker does (release 7 plan, Task 7), and
 // the gate gets it (Task 10). Unset (an empty --judge turns the file's off), the lead leading at each action judges
@@ -848,7 +853,7 @@ try {
   if (options.judge) notAWorker("judge", options.judge, fromFile(parsed.judge));
   if (options.judge) judgeProvider = makeProvider(options.judge);
 } catch (err) {
-  fail(visible(`${named("judge", fromFile(parsed.judge), "--judge: ")}${errorText(err)}`));
+  notMade("judge", options.judge!, named("judge", fromFile(parsed.judge), "--judge: "), errorText(err));
 }
 // A dollar limit that cannot hold ends the launch (release 12a plan, step 13; W20): a cost limit with neither a time nor
 // a request limit, and a model taking part that has no price: the lead in use (a resumed session's saved lead
