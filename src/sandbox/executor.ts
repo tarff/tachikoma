@@ -135,8 +135,9 @@ export async function dockerRoom(run: DockerRun = docker): Promise<Room> {
 // The limits in force: the user's values as given, the defaults for the rest. A value of the user's above what Docker has
 // stops the launch (choice 75), named as written, with Docker's figure in the user's own unit; it may take what a default
 // leaves free (choice 76). A default memory under Docker's minimum, with no more than that free to take from or too little
-// beyond it, stops it too (choices 76 and 86); a user's value under the minimum is left to Docker's own error.
-export function boxLimits(set: SandboxLimits | undefined, room: Room): { limits: Limits } | { problem: string } {
+// beyond it, stops it too (choices 76 and 86); a user's value under the minimum is left to Docker's own error. `advises`:
+// the problem's line advises --sandbox off (image.ts, sayLine).
+export function boxLimits(set: SandboxLimits | undefined, room: Room): { limits: Limits } | { problem: string; advises?: true } {
   const above = (name: string, value: unknown, has: string) => ({
     problem:
       `settings.json: "sandboxLimits": "${name}" is ${JSON.stringify(value)}, but Docker has ${has}. ` +
@@ -151,7 +152,10 @@ export function boxLimits(set: SandboxLimits | undefined, room: Room): { limits:
   const scaled = Math.floor(Math.min(room.memory - FREE.memory, share("memory")) / UNIT.m) * UNIT.m;
   if (memory === undefined && scaled < DOCKER_MIN_MEMORY) {
     const has = memoryText(room.memory);
-    return { problem: `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.` };
+    return {
+      problem: `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.`,
+      advises: true,
+    };
   }
   return {
     limits: {

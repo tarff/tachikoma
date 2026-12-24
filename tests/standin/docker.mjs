@@ -23,6 +23,7 @@
 // Driven by files (release 13a plan, step 16, R8): TACHI_TEST_STANDIN_BOX names a folder, whose files a test
 // (tests/loopHarness.ts) makes at any moment of the run, for every process of it. They go with any mode, and with each
 // other. While a file of these names is there:
+// - missing: there is no docker program.
 // - down: every command fails, as Docker's program does while its engine is not running.
 // - hold-start: a box's start logs ["start begun"] and waits for the file "start". Holding "fail", that one gives
 //   Docker's failure, as "start-fails" does; anything else, and the box starts.
@@ -129,6 +130,7 @@ const until = (name, signal) =>
   });
 async function fromFiles(args, opts, note) {
   const [verb] = args;
+  if (inFolder("missing")) return "missing";
   if (inFolder("down")) return { code: 1, out: "", err: "error during connect: made-up\n" };
   if (verb === "run") {
     if (args.includes("--name") && inFolder("name-taken")) {

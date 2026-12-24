@@ -222,6 +222,11 @@ export const savedModelGone = (name: string, which: "lead" | "fallback" | "worke
   `Loop ${name} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason.replace(/\.$/, "")}).`;
 export const containerStays = (name: string, docker: string) =>
   `Loop ${name} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
+// After a line that advises --sandbox or --network, which tachi loop resume does not take. `copyKept`: the launch ends there
+// and the loop has a copy (approved 2026-12-25, answers.md items 299 and 305).
+export const sandboxStays = (copyKept: boolean) =>
+  "A loop goes on with the sandbox and network it was started with, so --sandbox and --network cannot be changed here." +
+  (copyKept ? " Its copy is kept." : "");
 export const sharedName = (name: string, ids: string[]) =>
   `${ids.length} unfinished loops are named ${name}; give one's id instead: ${ids.join(", ")}.`;
 export const mergeOutstanding = (name: string) =>

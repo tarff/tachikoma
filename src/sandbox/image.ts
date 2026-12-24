@@ -58,6 +58,13 @@ export interface ImageIo {
   err: (line: string) => void;
   signal: AbortSignal;
   run?: DockerRun;
+  stays?: string; // a loop carried on's line, said after each that advises --sandbox or --network (sayLine)
+}
+
+// Says a launch's line, escaped already; `advises`: it advises --sandbox or --network.
+export function sayLine(io: Pick<ImageIo, "err" | "stays">, line: string, advises = false): void {
+  io.err(line);
+  if (advises && io.stays !== undefined) io.err(io.stays);
 }
 
 // The project's own Dockerfile when it has one (choice 16), or the shipped one (choice 15). Its tag is the first 12 hex
@@ -281,7 +288,7 @@ async function dockerReady(run: DockerRun, io: ImageIo, lines: DockerLines): Pro
   }
   if (io.signal.aborted) return STOP;
   if (state === "ready") return undefined;
-  io.err(lines[state]);
+  sayLine(io, lines[state], state === "missing" || state === "denied");
   return 1;
 }
 

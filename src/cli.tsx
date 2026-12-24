@@ -95,7 +95,7 @@ import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from 
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
   carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
-  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, recordNotWritten, savedModelGone,
+  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, recordNotWritten, sandboxStays, savedModelGone,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -935,6 +935,9 @@ const notClear = owns === undefined ? undefined : repairRefusal(owns, { loop: { 
 if (notClear) fail(notClear.map((line) => visible(line)).join("\n"));
 const recovered = repaired.lines;
 if (!interactive) for (const line of recovered) console.error(gray(line));
+// What a loop carried on says after a line of the sandbox's set-up that advises --sandbox or --network; the launch then ends,
+// and nothing removes the loop's copy (above). Nothing in every other launch (release 13a, part 2b, piece 39).
+const stays = carried && { stays: sandboxStays(sandbox === "copy") };
 if (sandbox !== "off") {
   const stop = new AbortController();
   // `on`, not `once`: a second Ctrl-C during a long step, the copy among them, must not get Node's default exit, which
@@ -947,6 +950,7 @@ if (sandbox !== "off") {
     err: (line: string) => console.error(line),
     note: (line: string) => console.error(styleText("gray", line, { stream: process.stderr })),
     signal: stop.signal,
+    ...stays,
   };
   const its = carried ? { loop: sessionId, loops: loopsDir(root, data) } : { session: sessionId };
   const got = await sandboxReady(root, io, sandbox === "copy" ? its : undefined);
@@ -1173,6 +1177,7 @@ if (ready) {
   const started = await sandboxStart(root, ready, startOpts, {
     err: (line) => console.error(line),
     note: (line) => console.error(gray(line)),
+    ...stays,
   });
   process.off("SIGINT", quit);
   if ("exit" in started) process.exit(started.exit);
@@ -1726,7 +1731,8 @@ if (parsed.print !== undefined) {
   memory.start();
   startSearch(); // and search, which never asks here (release 11 plan, step 16)
   for (const line of searchAtLaunch.say) console.error(gray(line));
-  for (const line of mcpLines(servers, { print: true })) bus.emit("mcp-note", line);
+  // A loop carried on goes on here, and at its end its copy may go, so nothing is said of the copy.
+  for (const line of mcpLines(servers, { print: true, ...(carried && { stays: sandboxStays(false) }) })) bus.emit("mcp-note", line);
   // The skills skipped or warned of at load, grey, as the window says them at its launch (release 10 plan, step 18).
   for (const line of registry.lines) console.error(gray(line));
   // Loaded once the error listeners are on, so a start line or mend that failed is said now, not at the first write.

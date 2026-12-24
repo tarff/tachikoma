@@ -255,6 +255,19 @@ describe("prepareImage (the launch)", () => {
     expect(docker.calls.map((c) => c.args[0])).toEqual(["version"]);
   });
 
+  // Release 13a, part 2b, piece 39: `stays` is a loop's carried on, which takes no --sandbox off.
+  it("says `stays` after the two lines that advise --sandbox off, and after no other", async () => {
+    const said = async (state: "missing" | "denied" | "stopped" | "windows") => {
+      const t = terminal();
+      await prepareImage(project(), { ...t, stays: "It stays.", signal: new AbortController().signal, run: fakeDocker({ state }).run });
+      return t.printed;
+    };
+    expect(await said("missing")).toEqual([`err: ${NOT_INSTALLED}`, "err: It stays."]);
+    expect(await said("denied")).toEqual([`err: ${NOT_ALLOWED}`, "err: It stays."]);
+    expect(await said("stopped")).toEqual([`err: ${NOT_RUNNING}`]);
+    expect(await said("windows")).toEqual([`err: ${WINDOWS_CONTAINERS}`]);
+  });
+
   it("stops when Docker is set to Windows containers, before looking for the image (choice 78)", async () => {
     const docker = fakeDocker({ state: "windows" });
     const t = terminal();

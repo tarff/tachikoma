@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
@@ -444,6 +444,11 @@ describe("MCP servers at the launch", { timeout: 15_000 }, () => {
     expect(mcpLines(servers(configs, "none", given), { print: false })).toEqual([]);
     expect(mcpLines(servers(configs.slice(2), "off", given), { print: false })).toEqual([]);
     expect(mcpLines(servers([], "off", none), { print: true })).toEqual([]);
+    // A loop carried on takes no --network on, and says so after that advice alone (release 13a, part 2b, piece 39).
+    const stays = "It stays.";
+    expect(mcpLines(servers(configs, "off", given), { print: true, stays })).toEqual([off, stays, skipped("no"), skipped("new")]);
+    expect(mcpLines(servers(configs, "none", given), { print: true, stays })).toEqual([skipped("no"), skipped("new")]);
+    expect(mcpLines(servers([mine], "sites", none), { print: true, stays })).toEqual([expect.stringMatching(/^MCP servers marked "host" are off: /)]);
   });
 
   // 8c-2b plan, Step 9 (the design's line 3): with the allowed sites, the line once for the host servers it keeps off;
@@ -5552,15 +5557,15 @@ describe("a sites launch", () => {
     return { run, calls };
   }
 
-  async function launch(sites: { name: string; port: number }[], s = stand()) {
+  async function launch(sites: { name: string; port: number }[], s = stand(), stays?: string, limits?: { cpus: number }) {
     const root = tempDir("tachi-sites-launch-");
     const tag = "tachikoma-sandbox:0123456789ab";
     const ready: Ready = { tag, git: undefined, mounts: [], env: {}, gitOutside: false };
     const lines: string[] = [];
-    const io = { err: (l: string) => lines.push(l), run: s.run };
+    const io = { err: (l: string) => lines.push(l), run: s.run, ...(stays !== undefined && { stays }) };
     const waits = { setup: 1000, check: 1000 }; // the test's own limits
     // The box is started inside its folder's merge lock (release 12b plan, step 31), kept in a data folder of the test's own.
-    const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits, data: tempDir("tachi-sites-data-") };
+    const opts = { network: "sites" as const, sites, limits, session: "s1", waits, data: tempDir("tachi-sites-data-") };
     const started = await sandboxStart(root, ready, opts, io);
     if (!("exit" in started)) onTestFinished(async () => void (await started.box.stop()));
     return { root, lines, started, calls: s.calls };
@@ -5634,6 +5639,34 @@ describe("a sites launch", () => {
     expect(r.started).toEqual({ exit: 1 });
     const net = r.calls.find((c) => c[1] === "create")!.at(-1)!;
     expect(r.lines[1]).toBe(`Left in Docker: ${net}. The next launch removes them.`);
+  });
+
+  // Release 13a, part 2b, piece 39: `stays` is a loop's carried on, which takes neither --sandbox nor --network. It is said right
+  // after each line that advises one of them, and after no other.
+  it("says `stays` after the lines that advise --sandbox or --network, and after no other", async () => {
+    const stays = "It stays.";
+    const answering = (at: (args: string[]) => Answer | undefined, o?: Parameters<typeof stand>[0]) => {
+      const s = stand(o);
+      const run: Run = (args, opts) => {
+        const answer = at(args);
+        return answer === undefined ? s.run(args, opts) : (s.calls.push(args), Promise.resolve(answer));
+      };
+      return { run, calls: s.calls };
+    };
+    const said = async (s: ReturnType<typeof stand>, limits?: { cpus: number }) => {
+      const r = await launch(SITES, s, stays, limits);
+      expect(r.started).toEqual({ exit: 1 });
+      return r.lines;
+    };
+    const held = expect.stringMatching(/^The sandbox's allowed sites cannot be held on this machine: .* Use --network off or --network on\.$/);
+    expect(await said(stand({ check: { direct: { connected: true } }, rmFails: true }))).toEqual([held, stays, expect.stringMatching(/^Left in Docker: /)]);
+    expect(await said(answering((args) => (args[1] === "create" ? { code: 1, out: "", err: "no such option\n" } : undefined)))).toEqual([held, stays]);
+    const small = JSON.stringify({ ...JSON.parse(INFO), MemTotal: 900 * 1024 ** 2 });
+    expect(await said(answering(([verb]) => (verb === "info" ? ok(small) : undefined)))).toEqual([expect.stringMatching(/ or launch with --sandbox off\.$/), stays]);
+    // A limit of the user's above Docker's, a proxy that cannot start, and a box without node advise neither.
+    expect(await said(stand(), { cpus: 32 })).toEqual([expect.stringMatching(/^settings\.json: "sandboxLimits": "cpus" is 32/)]);
+    expect(await said(answering((args) => (args.includes("/proxy/proxy.cjs") ? { code: 1, out: "", err: "boom\n" } : undefined)))).toEqual(["The sandbox's proxy could not start (boom)."]);
+    expect(await said(stand({ node: { code: 127, out: "", err: "bash: line 1: node: command not found\n" } }))).toEqual([expect.stringMatching(/has no node/)]);
   });
 
   it("the node check still comes first and keeps its own lines, with everything removed", async () => {
@@ -5784,6 +5817,42 @@ describe("Claude Code box: what the launch hands on", () => {
 });
 
 // Release 13a plan, step 16: the launch hands a loop's box its name (executor.test.ts has what Docker is given).
+// Release 13a, part 2b, piece 39: a loop carried on in live link takes no --sandbox copy, which each refusal of live link advises.
+// The words of the refusals themselves are in tests/cli.test.ts and tests/sandbox/mounts.test.ts.
+describe("live link's refusals to a loop carried on", () => {
+  const GIT = { files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} };
+  const ADVICE = expect.stringMatching(/^Live link .*--sandbox copy/);
+  type Io = Partial<Parameters<typeof sandboxReady>[1]>;
+  const cases: [string, (root: string) => Io][] = [
+    ["a folder that ignores letter case", () => ({ ignoresCase: () => true })],
+    ["git's settings that cannot be read", () => ({ gitSettings: () => Promise.reject(new Error("git was ended by SIGKILL")) })],
+    ["no git", () => ({ gitSettings: async () => undefined })],
+    ["a settings file with a problem", (root) => ({ gitSettings: async () => ({ ...GIT, problems: [{ file: path.join(root, "x.cfg"), why: "it is a link" }] }) })],
+    ["submodules", () => ({ submodules: async () => true })],
+    ["a hooks folder that does not exist", (root) => ({ gitSettings: async () => ({ ...GIT, hooksPaths: [path.join(root, "hooks")] }) })],
+    ["a hard link", (root) => (linkSync(path.join(root, ".git", "config"), path.join(root, "other")), {})],
+  ];
+  const refused = async (root: string, more: Io) => {
+    const lines: string[] = [];
+    const say = (line: string) => lines.push(line);
+    const got = await sandboxReady(root, {
+      out: say, err: say, signal: new AbortController().signal, ignoresCase: () => false, submodules: async () => false, gitSettings: async () => GIT,
+      run: async ([verb]) => ({ code: 0, out: verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "", err: "" }), ...more,
+    });
+    expect(got).toEqual({ exit: 1 });
+    return lines;
+  };
+
+  it.each(cases)("%s: says `stays` after it", async (_what, more) => {
+    const root = path.join(realpathSync.native(tempDir("tachi-live-refused-")), "project");
+    mkdirSync(path.join(root, ".git"), { recursive: true });
+    writeFileSync(path.join(root, ".git", "config"), "");
+    const io = more(root);
+    expect(await refused(root, io)).toEqual([ADVICE]);
+    expect(await refused(root, { ...io, stays: "It stays." })).toEqual([ADVICE, "It stays."]);
+  });
+});
+
 describe("a named box: the launch's start", () => {
   const start = async (more: { name?: string }) => {
     const root = tempDir("tachi-named-box-");

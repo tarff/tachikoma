@@ -32,10 +32,12 @@ import { FIGURES } from "../src/memory/hub.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
-import { NOT_RUNNING } from "../src/sandbox/image.js";
+import { NOT_INSTALLED, NOT_RUNNING } from "../src/sandbox/image.js";
 import { backupsPlace, checkMerge, writeMerge } from "../src/sandbox/merge.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { startLog } from "../src/sandbox/mergeLog.js";
+import { CASE_REFUSED } from "../src/sandbox/mounts.js";
+import { holdLine } from "../src/sandbox/sitesNet.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { writerCopy, writerLock } from "../src/sandbox/writerCopy.js";
 import { workerAsModel } from "../src/workers/claudeText.js";
@@ -1711,6 +1713,12 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const [record, conversation] = [recordFile(recordFolder(loops(h), id)), path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`)];
     return { id, record, conversation, files: () => [record, conversation].map((file) => readFileSync(file, "utf8")) };
   };
+  // The loop's record with these of its saved options changed.
+  const savedAs = (record: string, options: object) => {
+    const [start, ...rest] = readFileSync(record, "utf8").split("\n");
+    const row = JSON.parse(start!) as { options: object };
+    writeFileSync(record, [JSON.stringify({ ...row, options: { ...row.options, ...options } }), ...rest].join("\n"));
+  };
   // What a resume that goes on says first, on stderr: the approved line, then the opened conversation's own.
   const goesOn = (id: string, max: number) => [carryingOn(id, 2, max), "Resumed: fix it."];
   // The first prompt of a loop carried on, in what the model was sent: the approved sentences around the task, each once and in their
@@ -1891,7 +1899,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
   it("resume: a saved model that is not set up now", async () => {
     const h = await harness();
     const { id, record, files } = await outOfRounds(h, [1], "--fallback", "openrouter:spare");
-    const [before, saved] = [files(), readFileSync(record, "utf8")];
+    const before = files();
     const gone = (which: string, model: string, reason: string) =>
       `Loop ${id} cannot be carried on: its saved ${which}, ${model}, cannot be used (${reason}).\n`;
     const r = h.resume([id, "--max-rounds", "2"], { env: { OPENROUTER_API_KEY: "" } });
@@ -1905,9 +1913,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       ["judge", "judge", gone("judge", "judge", 'Expected <provider>:<model>, e.g. anthropic:claude-opus-5-5 (got "judge")')],
     ] as const;
     for (const [which, model, line] of cases) {
-      const [start, ...rest] = saved.split("\n");
-      const row = JSON.parse(start!) as { options: object };
-      writeFileSync(record, [JSON.stringify({ ...row, options: { ...row.options, [which]: model } }), ...rest].join("\n"));
+      savedAs(record, { lead: "openai:lead", fallback: null, worker: null, judge: null, [which]: model });
       expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", line]);
     }
     expect(h.sent).toHaveLength(1);
@@ -1975,6 +1981,56 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(lines(r.stderr())).toEqual(["Starting the sandbox...", expect.stringContaining("made-up failure.")]);
     expect([loop.left(), copies(h), h.sent.length]).toEqual([before, [loop.id], 1]);
     expect(loop.calls()).toContainEqual(["start begun"]);
+  });
+
+  // A resume takes neither --sandbox nor --network, so it says so after each line that advises one of them (piece 39).
+  const STAYS = "A loop goes on with the sandbox and network it was started with, so --sandbox and --network cannot be changed here.";
+  it("resume: copy mode, Docker's lines that advise another sandbox or network", async () => {
+    const h = await harness();
+    settings(h, { network: "sites", allowedSites: ["example.com"] });
+    const loop = await copyOutOfRounds(h);
+    const before = loop.left();
+    const go = async (env = {}) => {
+      const r = h.resume([loop.id, "--max-rounds", "2"], { env });
+      expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+      expect([loop.left(), h.sent.length]).toEqual([before, 1]); // so it is true that the copy is kept
+      return lines(r.stderr());
+    };
+    h.box("missing");
+    expect(await go()).toEqual([NOT_INSTALLED, `${STAYS} Its copy is kept.`]);
+    rmSync(path.join(h.top, "box", "missing"));
+    expect(await go({ TACHI_TEST_STANDIN_DOCKER: "sites-leak" })).toEqual([
+      "Starting the sandbox...", holdLine("the box connected straight to an outside address"), `${STAYS} Its copy is kept.`,
+    ]);
+  });
+
+  // A loop made in a live link that is now refused: where folders ignore letter case for that, and elsewhere for want of git.
+  it("resume: live link is refused", async () => {
+    const h = await harness();
+    const { id, record, files } = await outOfRounds(h);
+    savedAs(record, { sandbox: "live" });
+    const before = files();
+    const line = process.platform === "linux" ? "Live link needs git on this PC to read git's settings; use --sandbox copy, or install git." : CASE_REFUSED;
+    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual([1, "", `${line}\n${STAYS}\n`]);
+    expect([files(), h.sent.length]).toEqual([before, 1]);
+  });
+
+  // The loop goes on without that server. Its copy goes at the end, as the check then passes with nothing to review.
+  it("resume: copy mode, an MCP server that the network keeps off", async () => {
+    const h = await harness();
+    settings(h, { mcpServers: { far: { type: "http", url: "https://example.invalid/mcp" } } });
+    boxCheck(h, 1, 0);
+    const words = [...LEAD, "--sandbox", "copy", "-p", "fix it"];
+    const off = expect.stringMatching(/^note: MCP servers marked "host" and remote servers are off: .* Start with --network on to use them\.$/);
+    const first = h.tachi([...words, "--until", "CHECK it", "--max-rounds", "1"]);
+    expect(await first.closed).toBe(3);
+    expect(lines(first.stderr())).toContainEqual(off);
+    expect(first.stderr()).not.toContain(STAYS);
+    const r = h.resume([left(h).id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    const said = lines(r.stderr());
+    expect(said.filter((line) => line.includes("MCP") || line.includes(STAYS))).toEqual([off, `note: ${STAYS}`]);
+    expect(copies(h)).toEqual([]);
   });
 
   // Release 13a, part 2b, piece 22: a launch that ends before the loop runs again leaves the copy, the user's edit in it, the record

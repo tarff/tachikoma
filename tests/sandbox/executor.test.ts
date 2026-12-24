@@ -132,15 +132,15 @@ describe("the box's limits (choices 75, 76, 80, 82 and 83)", () => {
   it("stops when Docker has no more than the 1 GiB it keeps free", async () => {
     const stop = (has: string) =>
       `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.`;
-    expect(boxLimits(undefined, await room(info(2, 1 * GB)))).toEqual({ problem: stop("1g") });
-    expect(boxLimits(undefined, await room(info(2, 900 * MB)))).toEqual({ problem: stop("900m") });
+    expect(boxLimits(undefined, await room(info(2, 1 * GB)))).toEqual({ problem: stop("1g"), advises: true });
+    expect(boxLimits(undefined, await room(info(2, 900 * MB)))).toEqual({ problem: stop("900m"), advises: true });
   });
 
   it("stops when what is left is under Docker's 6 MiB minimum, and gives exactly 6 MiB at it (choice 86)", async () => {
     const stop = (has: string) =>
       `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.`;
-    expect(boxLimits(undefined, await room(info(2, 1 * GB + 1)))).toEqual({ problem: stop("1024m") });
-    expect(boxLimits(undefined, await room(info(2, 1 * GB + 5 * MB)))).toEqual({ problem: stop("1029m") });
+    expect(boxLimits(undefined, await room(info(2, 1 * GB + 1)))).toEqual({ problem: stop("1024m"), advises: true });
+    expect(boxLimits(undefined, await room(info(2, 1 * GB + 5 * MB)))).toEqual({ problem: stop("1029m"), advises: true });
     expect(boxLimits(undefined, await room(info(2, 1 * GB + 6 * MB)))).toEqual({ limits: { memory: 6 * MB, cpus: 1, pids: 1024 } });
   });
 

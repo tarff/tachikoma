@@ -304,6 +304,13 @@ describe("loopText: tachi loop resume (W30 to W37, W68, W70, W73, W81)", () => {
     );
   });
 
+  // Approved 2026-12-25 (answers.md items 299 and 305).
+  it("says that a loop keeps its sandbox and network, and its copy only when told so", () => {
+    const line = "A loop goes on with the sandbox and network it was started with, so --sandbox and --network cannot be changed here.";
+    expect(T.sandboxStays(false)).toBe(line);
+    expect(T.sandboxStays(true)).toBe(`${line} Its copy is kept.`);
+  });
+
   it("says which limit has nothing left, with its flag", () => {
     expect(T.nothingLeft("ab12", "rounds", "5", "5", "10")).toBe(
       "Loop ab12 has no rounds left (5 of 5); raise the limit to carry it on, such as tachi loop resume ab12 --max-rounds 10.",
