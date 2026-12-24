@@ -5,8 +5,9 @@ import { z } from "zod";
 import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
 import { Budget, BudgetRefusal } from "../../src/core/budget.js";
-import { judgeNotAsked, subagentStopped } from "../../src/core/budgetText.js";
+import { judgeNotAsked, subagentNotStarted, subagentStopped } from "../../src/core/budgetText.js";
 import { Checkpoints, type Ending } from "../../src/core/checkpoints.js";
+import { noteBefore } from "../../src/core/loopText.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { type Recording, type Recordings, Session } from "../../src/core/session.js";
 import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
@@ -21,13 +22,14 @@ import { pathsFor } from "../../src/hooks/tools.js";
 import { judgeOf } from "../../src/safety/judge.js";
 import { checkMerge, type MergePlan, type Planned, type Written, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
-import { heldCopies, keep, keptCopies, recoverWriters, writerCopy } from "../../src/sandbox/writerCopy.js";
+import { heldCopies, keep, keptCopies, recoverWriters, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
+import { shellTools } from "../../src/tools/commands.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
-import { reportStuckTool } from "../../src/tools/loop.js";
+import { nextWaitTool, reportStuckTool } from "../../src/tools/loop.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
-import { Bus, callTool, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, tempDir } from "../helpers.js";
+import { Bus, callTool, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, tempContext, tempDir } from "../helpers.js";
 
 // Step 19's lock spy: every lock is taken with withLock (the merge lock through mergeLock.ts, a copy's own through
 // writer.ts), so a decision made while it is never called took none. It runs as it is.
@@ -514,7 +516,7 @@ describe("a writer runs in its copy", () => {
     expect(existsSync(unchanged.copyOf())).toBe(false);
   });
 
-  // Release 13a plan, step 9; its own words come in step 30.
+  // Release 13a plan, step 9; only a loop's round has words of its own for it (W74, "a loop's round" below).
   it("never merges a writer that reports it is stuck, keeping its changed copy, its result carrying the reason", async () => {
     const worker = new FakeProvider("w", [callTool("c1", "write_file", { path: "a.txt", content: "half done" }), callTool("c2", "report_stuck", { reason: "no way on" })]);
     const w = await world({ worker, tools: [...WRITER_TOOLS, reportStuckTool] });
@@ -2124,6 +2126,91 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(seen.filter(([, state]) => state !== "running" && state !== "waiting")).toEqual([]);
     });
   });
+
+  // Release 13a plan-stage2c, piece 5a: how a loop's round ended, told beside its merge's own result (D10). The question's
+  // yes, no and Ctrl-C are the window's (keyRouting.ts): Ctrl-C answers no, then stops the question's owner, the merge's.
+  describe("a loop's round and its merge", () => {
+    const MERGED = "done\n\nMerged 1 file from t1: new.txt (added).";
+    const notMerged = (why: string) => `done\n\n${nothingMerged("t1", why, true)}`;
+    // A round adding new.txt, its model done and its merge question open.
+    async function asking() {
+      let answer!: (yes: boolean) => void;
+      const w = await merging({
+        worker: writing("new.txt", "hi\n"),
+        mode: "ask",
+        onAsk: (q) =>
+          new Promise<boolean>((resolve) => {
+            answer = resolve;
+            q.owner!.signal.addEventListener("abort", () => resolve(false), { once: true });
+          }),
+      });
+      const t = w.tasks.start("change things", { description: "loop round 1", background: true, writes: true, round: {} });
+      await vi.waitFor(() => expect(w.merges()).toHaveLength(1), { timeout: COPY_WAIT_MS });
+      return { w, t, answer: (yes: boolean) => answer(yes), owner: () => w.merges()[0]!.owner! };
+    }
+
+    it("loop round: a yes or a no to its merge question is no stop", async () => {
+      for (const yes of [true, false]) {
+        const { w, t, answer } = await asking();
+        answer(yes);
+        expect(await t.done).toEqual({ state: "done", text: yes ? MERGED : notMerged(NOT_MERGED.userNo) });
+        expect(t.round).toEqual({});
+        expect(existsSync(path.join(w.project, "new.txt"))).toBe(yes);
+      }
+    });
+
+    it.each(["user", "tool"] as const)("loop round: a stop by the %s while its merge question is open, its model having answered, is told", async (by) => {
+      const { w, t } = await asking();
+      expect(w.tasks.stop("t1", by)).toBe(true);
+      expect(await t.done).toEqual({ state: "done", text: notMerged(NOT_MERGED.cancelled) });
+      expect(t.round).toEqual({ stoppedBy: by });
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+      expect([w.tasks.wakes(), w.tasks.take()]).toEqual([false, []]);
+    });
+
+    it("loop round: Ctrl-C at its merge question is the user's stop", async () => {
+      const { w, t, answer, owner } = await asking();
+      answer(false);
+      owner().stop();
+      expect(await t.done).toEqual({ state: "done", text: notMerged(NOT_MERGED.cancelled) });
+      expect(t.round).toEqual({ stoppedBy: "user" });
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+    });
+
+    it("loop round: a stop once its merge is being written is told, and the write is finished", async () => {
+      const held = holdMerge("write");
+      const w = await merging({ worker: writing("new.txt", "hi\n") });
+      const t = w.tasks.start("change things", { description: "loop round 1", background: true, writes: true, round: {} });
+      await held.reached();
+      expect(w.tasks.stop("t1")).toBe(true);
+      held.free();
+      expect(await t.done).toEqual({ state: "done", text: MERGED });
+      expect(t.round).toEqual({ stoppedBy: "user" });
+      expect(file(w.project, "new.txt")).toBe("hi\n");
+    });
+
+    it.each([["yes", true], ["no", false]] as const)("loop round: a spending stop during its merge question leaves it open; answered %s, the merge is as answered and the limit is told", async (_name, yes) => {
+      const { w, t, answer } = await asking();
+      const stopped = w.tasks.budgetStop("cost");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect([t.state, t.stage, w.merges().length, owner(w)]).toEqual(["running", "answer", 1, false]);
+      answer(yes);
+      expect(await t.done).toEqual({ state: "done", text: yes ? MERGED : notMerged(NOT_MERGED.userNo) });
+      await stopped;
+      expect(t.round).toEqual({ limit: "cost" });
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(yes);
+    });
+    const owner = (w: Awaited<ReturnType<typeof merging>>) => w.merges()[0]!.owner!.signal.aborted;
+
+    it("loop round: a spending stop and then the user's, at an open merge question, are both told", async () => {
+      const { w, t } = await asking();
+      const stopped = w.tasks.budgetStop("cost");
+      expect(w.tasks.stop("t1")).toBe(true);
+      expect(await t.done).toEqual({ state: "done", text: notMerged(NOT_MERGED.cancelled) });
+      await stopped;
+      expect(t.round).toEqual({ limit: "cost", stoppedBy: "user" });
+    });
+  });
 });
 
 // Codex's review of release 12b (answers.md, answer 130): with the sandbox off, the lead's places among kept writer
@@ -2230,5 +2317,287 @@ describe.runIf(process.platform === "win32" || process.platform === "darwin")("a
         { path: "notes.txt", why: otherHalf("Notes.txt") },
       ],
     });
+  });
+});
+
+// Release 13a plan-stage2c, piece 5a (D8, D10): one round of a timer loop in the window, a background writer started with
+// `round`: nothing of it reaches the lead, it has the loop's tools and the note of the round before, a stuck one is kept
+// with W74, and the task says how it ended. Its merge question's cases are in "a loop's round and its merge" above.
+describe("a loop's round", { timeout: 15_000 }, () => {
+  type World = Awaited<ReturnType<typeof world>>;
+  const start = (w: World, round: NonNullable<Parameters<Tasks["start"]>[1]["round"]> = {}) =>
+    w.tasks.start("check it", { description: "loop round 1", background: true, writes: true, round });
+  const add = callTool("c1", "write_file", { path: "new.txt", content: "hi" });
+  const STUCK = "Nothing was merged from t1: the model reported it was stuck. Its copy is kept for the user's tachi review.";
+  const BY_USER = "t1 was stopped by the user before it finished.";
+  // A PostToolUse hook that stops the subagent whose call it follows.
+  function stopHook(): Hook[] {
+    const own = tempDir("tachi-writers-round-");
+    const script = path.join(own, "stop.cjs");
+    const answer = JSON.stringify({ continue: false, stopReason: "enough" });
+    writeFileSync(script, `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(answer)}));`);
+    return [{ event: "PostToolUse", matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
+  }
+
+  // Holds the lock the round's copy is kept or removed under, so the round is still ending once its model's work is over:
+  // `waits` until it is, `free` lets it end.
+  async function holdCopy(w: World) {
+    const lock = writerLock(w.copyOf());
+    const taken = () => vi.mocked(withLock).mock.calls.filter(([l]) => l === lock).length;
+    let free!: () => void;
+    const held = withLock(lock, () => new Promise<void>((resolve) => (free = resolve)));
+    await vi.waitFor(() => expect(free).toBeTypeOf("function"));
+    const before = taken();
+    return {
+      waits: () => vi.waitFor(() => expect(taken()).toBe(before + 1), { timeout: COPY_WAIT_MS }),
+      free: () => (free(), held),
+    };
+  }
+
+  const ENDS: [string, { turns?: (Turn | Error)[]; hook?: true; stop?: true }, string, string, object][] = [
+    ["finished", { turns: [add, reply("done")] }, "done", "merged: done", {}],
+    ["failed", { turns: [new Error("rate limited")] }, "failed", `rate limited\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}`, {}],
+    ["was stopped by a hook", { turns: [add, reply("done")], hook: true }, "stopped", `t1 was stopped by a hook: enough\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`, { stoppedBy: "hook" }],
+    ["was stopped by the user", { stop: true }, "stopped", `${BY_USER}\n\n${nothingMerged("t1", NOT_MERGED.stopped, false)}`, { stoppedBy: "user" }],
+    ["was refused by a limit", { turns: [add, new BudgetRefusal("cost", "request")] }, "failed", `${subagentStopped("t1", "cost")}\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`, { limit: "cost" }],
+  ];
+  it.each(ENDS)("loop round: one that %s leaves the lead nothing, and says how it ended", async (_name, how, state, text, round) => {
+    const held = new Held();
+    const w = await world({ worker: how.turns ? new FakeProvider("w", how.turns) : held, ...(how.hook ? { hooks: stopHook() } : {}) });
+    const t = start(w);
+    expect(t.round).toEqual({}); // marked from the start
+    if (how.stop) {
+      await asked(held, 1);
+      w.tasks.stop("t1");
+    }
+    expect(await t.done).toMatchObject({ state, text });
+    expect([t.state, t.answer, t.round]).toEqual([state, text, round]);
+    expect([w.tasks.wakes(), w.tasks.answering(), w.tasks.take()]).toEqual([false, [], []]);
+    // An ordinary background subagent beside it still wakes the lead with its answer.
+    await w.tasks.start("look", { description: "look", background: true, model: new FakeProvider("b", [reply("seen")]) }).done;
+    expect(w.tasks.wakes()).toBe(true);
+    expect(w.tasks.take()).toEqual(["Background task t2 (look) finished:\nseen"]);
+  });
+
+  it("loop round: its own background subagent answers the round, not the lead, and is no round itself", async () => {
+    const seen: { tools: string[]; messages: Message[] }[] = [];
+    const worker: Provider = {
+      id: "fake:w",
+      complete: async (req) => {
+        seen.push({ tools: req.tools.map((s) => s.name), messages: structuredClone(req.messages) });
+        const first = req.messages[0]!.parts[0]!;
+        if (first.type === "text" && first.text === "do a part") return reply("the part");
+        const all = JSON.stringify(req.messages);
+        if (!all.includes("tool_result")) return callTool("c1", "delegate", { description: "part", task: "do a part", write: true, background: true });
+        return reply(all.includes("Background task t2 (part) finished") ? "all done" : "waiting");
+      },
+    };
+    const w = await world({ worker });
+    const t = start(w);
+    expect(await t.done).toEqual({ state: "done", text: "merged: all done" });
+    expect(JSON.stringify(seen.at(-1)!.messages.at(-1))).toContain("Background task t2 (part) finished:\\nthe part");
+    const child = w.tasks.get("t2") as SubagentTask;
+    expect([child.parent, child.round]).toEqual(["t1", undefined]);
+    expect(seen.find((s) => JSON.stringify(s.messages[0]).includes("do a part"))!.tools).toEqual(NAMES);
+    expect([w.tasks.wakes(), w.tasks.take()]).toEqual([false, []]);
+  });
+
+  it("loop round: it is offered report_stuck, and next_wait when it is handed one, both named in its prompt; an ordinary writer neither", async () => {
+    const chosen: unknown[] = [];
+    const nextWait = nextWaitTool(60_000, 7_200_000, (choice) => void chosen.push(choice));
+    for (const [round, names] of [
+      [{ nextWait }, [...NAMES, "delegate", "report_stuck", "next_wait"]],
+      [{}, [...NAMES, "delegate", "report_stuck"]],
+      [undefined, [...NAMES, "delegate"]],
+    ] as const) {
+      const worker = new Held();
+      const w = await world({ worker });
+      const t = w.tasks.start("check it", { background: true, writes: true, ...(round ? { round } : {}) });
+      await asked(worker, 1);
+      expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual(names);
+      expect(worker.asked[0]!.system).toBe(writerPrompt(w.work(), [...names]));
+      if (round && "nextWait" in round) {
+        worker.answer(callTool("c1", "next_wait", { wait: "5m", note: "look at b.txt" }));
+        await asked(worker, 2);
+        expect(chosen).toEqual([{ wait: 300_000, note: "look at b.txt" }]);
+      }
+      worker.answer("done");
+      expect((await t.done).state).toBe("done");
+    }
+  });
+
+  it("loop round: the parts handed with it follow its prompt in its first message, marked as a note", async () => {
+    const worker = new FakeProvider("w", turns(reply("done")));
+    const w = await world({ worker });
+    await start(w, { after: [{ type: "text", text: noteBefore("look at b.txt"), from: "note" }] }).done;
+    expect(worker.seen[0]).toEqual([{ role: "user", parts: [
+      { type: "text", text: "check it" },
+      { type: "text", text: "Tachikoma's note, not the user's words. A note left by this loop's previous round:\nlook at b.txt", from: "note" },
+    ] }]);
+  });
+
+  it("loop round: one that edits a file and reports it is stuck leaves the project as it was, its copy kept, with W74", async () => {
+    const worker = new FakeProvider("w", [callTool("c1", "write_file", { path: "a.txt", content: "half done" }), callTool("c2", "report_stuck", { reason: "no way on" })]);
+    const w = await world({ worker });
+    const t = start(w);
+    expect(await t.done).toEqual({ state: "failed", text: `no way on\n\n${STUCK}`, stuck: "no way on" });
+    expect(t.round).toEqual({ stuck: "no way on" });
+    expect([w.merges, readFileSync(path.join(w.project, "a.txt"), "utf8")]).toEqual([[], "old\n"]);
+    expect(readFileSync(path.join(w.work(), "a.txt"), "utf8")).toBe("half done");
+    expect((await keptCopies("s1", w.data)).map((k) => k.folder)).toEqual([w.copyOf()]);
+    expect([w.tasks.wakes(), w.tasks.take()]).toEqual([false, []]);
+  });
+
+  it("loop round: one that reports it is stuck with nothing changed keeps no copy", async () => {
+    const w = await world({ worker: new FakeProvider("w", [callTool("c1", "report_stuck", { reason: "no way on" })]) });
+    expect((await start(w).done).text).toBe("no way on\n\nNothing was merged from t1: the model reported it was stuck.");
+    expect(await keptCopies("s1", w.data)).toEqual([]);
+  });
+
+  // answers.md item 108 c 2. The first stop comes while the stuck round still waits for its own subagent, the second as its
+  // copy is being kept.
+  it("loop round: one the user stops just after it reported it was stuck reads as stopped, the reason kept", async () => {
+    const child = new Held();
+    const steps = turns(add, callTool("c2", "delegate", { description: "part", task: "do a part", background: true }), callTool("c3", "report_stuck", { reason: "no way on" }));
+    const worker: Provider = {
+      id: "fake:w",
+      complete: (req) => {
+        const first = req.messages[0]!.parts[0]!;
+        return first.type === "text" && first.text === "do a part" ? child.complete(req) : Promise.resolve(steps.shift()!);
+      },
+    };
+    const w = await world({ worker });
+    const t = start(w);
+    await vi.waitFor(() => expect(t.stage).toBe("subagents"), { timeout: COPY_WAIT_MS });
+    expect(w.tasks.stop("t1")).toBe(true);
+    expect(await t.done).toEqual({ state: "stopped", text: `no way on\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`, stuck: "no way on" });
+    expect([t.state, t.round]).toEqual(["stopped", { stoppedBy: "user", stuck: "no way on" }]);
+    expect((await keptCopies("s1", w.data)).map((k) => k.folder)).toEqual([w.copyOf()]);
+    expect([w.tasks.wakes(), w.tasks.take()]).toEqual([false, []]);
+  });
+
+  it("loop round: a stop while a stuck round's copy is being kept reads as stopped too", async () => {
+    const worker = new Held();
+    const w = await world({ worker });
+    const t = start(w);
+    await asked(worker, 1);
+    worker.answer(add);
+    await asked(worker, 2);
+    const copy = await holdCopy(w);
+    worker.answer(callTool("c2", "report_stuck", { reason: "no way on" }));
+    await copy.waits();
+    expect(w.tasks.stop("t1")).toBe(true);
+    await copy.free();
+    expect(await t.done).toEqual({ state: "stopped", text: `no way on\n\n${STUCK}`, stuck: "no way on" });
+    expect(t.round).toEqual({ stoppedBy: "user", stuck: "no way on" });
+  });
+
+  it("loop round: a stop while its copy is being made is told", async () => {
+    const worker = new Held();
+    const w = await world({ worker });
+    let once = false;
+    w.bus.on("tasks", () => {
+      if (once || (w.tasks.get("t1") as SubagentTask).stage !== "copying") return;
+      once = true;
+      w.tasks.stop("t1");
+    });
+    const t = start(w);
+    expect(await t.done).toEqual({ state: "stopped", text: BY_USER });
+    expect([once, t.round, worker.asked.length]).toEqual([true, { stoppedBy: "user" }, 0]);
+  });
+
+  it("loop round: a stop by the lead's stop tool names it", async () => {
+    const worker = new Held();
+    const w = await world({ worker });
+    const t = start(w);
+    await asked(worker, 1);
+    const stopTask = shellTools(w.tasks, { shell: "PowerShell", headless: false }).find((tool) => tool.spec.name === "stop_task")!;
+    expect(await stopTask.run({ id: "t1" }, await tempContext())).toBe("Stopped t1.");
+    expect((await t.done).state).toBe("stopped");
+    expect(t.round).toEqual({ stoppedBy: "tool" });
+    expect(w.tasks.take()).toEqual([]);
+  });
+
+  // D10: a loop ends for the user's stop and goes on after a hook's.
+  it("loop round: one a hook stopped, which the user stops too while it is still ending, names the user", async () => {
+    const worker = new Held();
+    const w = await world({ worker, hooks: stopHook() });
+    const t = start(w);
+    await asked(worker, 1);
+    const copy = await holdCopy(w);
+    worker.answer(add);
+    await copy.waits();
+    expect(w.tasks.stop("t1")).toBe(true);
+    await copy.free();
+    expect(await t.done).toMatchObject({ state: "stopped", text: `t1 was stopped by a hook: enough\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}` });
+    expect(t.round).toEqual({ stoppedBy: "user" });
+  });
+
+  it.each([["user", "tool"], ["tool", "user"]] as const)("loop round: of a stop by the %s and then by the %s, the first stands", async (first, second) => {
+    const worker = new Held();
+    const w = await world({ worker });
+    const t = start(w);
+    await asked(worker, 1);
+    expect([w.tasks.stop("t1", first), w.tasks.stop("t1", second)]).toEqual([true, false]);
+    expect((await t.done).state).toBe("stopped");
+    expect(t.round).toEqual({ stoppedBy: first });
+  });
+
+  it("loop round: Ctrl-C at a question of its model's work is the user's stop", async () => {
+    const worker = new Held();
+    const w = await world({ worker });
+    const made = vi.spyOn(PermissionGate.prototype, "for");
+    onTestFinished(() => made.mockRestore());
+    const t = start(w);
+    await asked(worker, 1);
+    made.mock.calls[0]![0].stop(); // the owner its questions carry
+    expect((await t.done).state).toBe("stopped");
+    expect(t.round).toEqual({ stoppedBy: "user" });
+  });
+
+  it("loop round: a limit used up by the chat while it waited for a place is told, nothing sent", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Held();
+    const w = await world({ worker, budget });
+    w.tasks.setMax(1);
+    const other = w.tasks.start("look", { background: true });
+    await asked(worker, 1);
+    const t = start(w);
+    expect(t.state).toBe("waiting");
+    budget.takeRequest();
+    worker.answer("seen");
+    await other.done;
+    expect(await t.done).toEqual({ state: "failed", text: subagentNotStarted("t2", "requests") });
+    expect([t.round, worker.asked.length]).toEqual([{ limit: "requests" }, 1]);
+  });
+
+  it("loop round: a limit used up while its copy was made is told, nothing sent", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new Held();
+    const w = await world({ worker, budget });
+    w.bus.on("tasks", () => {
+      if ((w.tasks.get("t1") as SubagentTask).stage === "copying" && budget.turnRefusal() === undefined) budget.takeRequest();
+    });
+    const t = start(w);
+    expect((await t.done).state).toBe("failed");
+    expect([t.round, worker.asked.length]).toEqual([{ limit: "requests" }, 0]);
+  });
+
+  it.each(["a place", "its copy", "its model"] as const)("loop round: a spending stop while it waits for %s is told", async (what) => {
+    const worker = new Held();
+    const w = await world({ worker });
+    if (what === "a place") w.tasks.setMax(0);
+    let once = false;
+    w.bus.on("tasks", () => {
+      if (once || what !== "its copy" || (w.tasks.get("t1") as SubagentTask).stage !== "copying") return;
+      once = true;
+      void w.tasks.budgetStop("time");
+    });
+    const t = start(w);
+    if (what === "its model") await asked(worker, 1);
+    if (what !== "its copy") void w.tasks.budgetStop("time");
+    const { state, text } = await t.done;
+    expect([state, text.split("\n")[0]]).toEqual(["failed", (what === "a place" ? subagentNotStarted : subagentStopped)("t1", "time")]);
+    expect([t.round, worker.asked.length]).toEqual([{ limit: "time" }, what === "its model" ? 1 : 0]);
   });
 });

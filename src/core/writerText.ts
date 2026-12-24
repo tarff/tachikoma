@@ -135,6 +135,7 @@ export const NOT_MERGED = {
   userNo: "the user said no to the merge",
   print: "the merge needs the user's yes, and nobody can be asked in -p",
   cancelled: "the merge was cancelled before anything was written",
+  stuck: "the model reported it was stuck", // W74 of release 13a's plan: a loop's round in the window
   unconfirmed:
     "its container could not be confirmed stopped, so its copy was not read; it is kept and looked at again when " +
     "Tachikoma next starts",

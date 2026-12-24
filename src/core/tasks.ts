@@ -13,6 +13,7 @@ import { inMergeLock } from "../sandbox/mergeLock.js";
 import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
 import type { Place } from "../tools/files.js";
+import { reportStuckTool } from "../tools/loop.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type AuthStatusRun, checkSignIn } from "../workers/claudeAuth.js";
 import { workerEnv } from "../workers/claudeEnv.js";
@@ -49,6 +50,28 @@ export interface Result {
   stuck?: string;
 }
 
+// What a loop in the window starts one of its timer rounds with (release 13a plan-stage2c, D8; Tasks.start's `round`).
+export interface LoopRound {
+  // Its next_wait (tools/loop.ts, nextWaitTool), when the loop's wait is a range; report_stuck it always has.
+  nextWait?: Tool;
+  // Sent after its prompt, in the same message: the note of the round before, marked as Tachikoma's (W45).
+  after?: Part[];
+}
+
+// How a loop's round ended (release 13a plan-stage2c, D10), each kept apart from the others and from the task's state and
+// text, so a loop can end for the first that holds whatever its merge gave. None of them: it ended by itself, its state
+// saying whether it finished or failed.
+export interface RoundEnd {
+  // The user (/tasks stop, /loop stop, the window's close, Ctrl-C at a question of its own), the lead's stop_task, or a hook's
+  // continue: false. The first of the user's and the tool's stands; a hook's is told only without one.
+  stoppedBy?: "user" | "tool" | "hook";
+  // The limit that refused it, before or after its first request, or whose spending stop came while it ran, its merge
+  // included, though its model had answered by then.
+  limit?: Reason;
+  stuck?: string; // the reason its model gave, a stop after it included
+  skillNotRun?: true; // its prompt was a skill that did not run (set from piece 5b-i on)
+}
+
 // One subagent, as the panel and /tasks show it.
 export interface SubagentTask {
   kind: "subagent";
@@ -74,6 +97,9 @@ export interface SubagentTask {
   stage?: keyof typeof WRITER_STATES;
   // Who started it, when a writer did: that writer's id (release 12b plan, step 24; A16). None: the lead.
   parent?: string;
+  // A loop's round, marked so from its start (release 13a plan-stage2c, D8, D10): how it ended, whole once `done` has
+  // settled. None: any other subagent, a round's own among them.
+  round?: RoundEnd;
   // A Claude Code task's form, on the user's Claude plan or on the API key (release 12c plan, step 9), its `model` the
   // worker's name as listed; and the plan's allowance figures it last reported, for the status line.
   claude?: WorkerForm;
@@ -321,6 +347,8 @@ export class Tasks {
   // While that writer waits for it in the foreground, the writer's place is lent (A8), before this one asks for one.
   // `worker`: a Claude Code task in place of a subagent (release 12c plan, step 9), as names.ts reads a worker's name:
   // a reader, or with `writes` a writer, on the host; no fallback is recorded for it, as Claude Code cannot use one.
+  // `round`: one round of a timer loop in the window, with `background` and `writes` (release 13a plan-stage2c, D8): it is
+  // marked (SubagentTask.round), nothing of it goes to the lead, and its session has the loop's tools beside its own.
   start(
     task: string,
     opts: {
@@ -332,6 +360,7 @@ export class Tasks {
       writes?: boolean;
       parent?: string;
       worker?: { form: WorkerForm; model?: string };
+      round?: LoopRound;
     },
   ): SubagentTask {
     // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16). A
@@ -364,12 +393,13 @@ export class Tasks {
     const t = made as Omit<SubagentTask, "done"> as SubagentTask;
     if (opts.writes) t.writes = true;
     if (opts.parent !== undefined) t.parent = opts.parent;
+    if (opts.round) t.round = {};
     if (worker) t.claude = worker.form;
     this.all.push(t);
     // Lent before #run asks for a place, so the child can take it at once; taken back once it has ended (step 24).
     const lent = opts.parent !== undefined && !opts.background ? opts.parent : undefined;
     if (lent !== undefined) this.#lend(lent);
-    t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway);
+    t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway, opts.round);
     if (lent !== undefined) {
       const back = () => this.#back(lent);
       void t.done.then(back, back);
@@ -441,6 +471,7 @@ export class Tasks {
           this.#stop(t, by);
         } else {
           const s = this.#stops.get(t.id)!;
+          if (t.round) t.round.stoppedBy ??= by; // after a spending stop too (release 13a plan-stage2c, D10)
           // Still ending after an earlier stop: that stop's words stand, and this one stops nothing (Task 6's code review),
           // but a writer's merge a spending stop left going (A22), which this stop cancels (release 12b plan, step 21).
           if (s.stop.signal.aborted) {
@@ -490,6 +521,7 @@ export class Tasks {
       const s = this.#stops.get(t.id)!;
       if (s.stop.signal.aborted) continue;
       s.limit = reason;
+      if (t.round) t.round.limit ??= reason; // told even when its model had answered (release 13a plan-stage2c, D10)
       s.stop.abort();
       ending.push(t.done);
     }
@@ -583,6 +615,7 @@ export class Tasks {
     fallback: Provider | undefined,
     signal: AbortSignal,
     takenAway?: readonly string[],
+    round?: LoopRound,
   ): Promise<Result> {
     // Its own file, <id>/subagents/<tN>.jsonl beside the lead's pictures folder, named by a line in the lead's (release 8a
     // design, "Saving sessions"). The lead's line is written before the first wait; the subagent's own file only with its
@@ -609,7 +642,7 @@ export class Tasks {
     let result: (Result & { hook?: string }) | null = null;
     if (placed) {
       try {
-        result = await this.#work(t, provider, fallback, signal, own, takenAway);
+        result = await this.#work(t, provider, fallback, signal, own, takenAway, round);
       } catch (err) {
         result = { state: "failed", text: errorText(err) };
       }
@@ -632,6 +665,12 @@ export class Tasks {
     const noted = (text: string) => (unmerged === undefined ? text : `${text}\n\n${unmerged}`);
     const { hook, ...r }: Result & { hook?: string } =
       unmerged === undefined ? ended : { ...ended, text: noted(ended.text), ...(ended.stop ? { stop: { ...ended.stop, line: noted(ended.stop.line) } } : {}) };
+    if (t.round) {
+      if (hook !== undefined) t.round.stoppedBy ??= "hook";
+      // One the user or stop_task stopped just after it reported it was stuck reads as stopped, its reason still its text
+      // (release 13a, answers.md item 108 c 2).
+      if (t.round.stuck !== undefined && t.round.stoppedBy) r.state = "stopped";
+    }
     // How it ended, when the lead was told it failed or was stopped, waiting or running, so a resumed session never
     // reports it lost (release 8a plan, choice 4). A finished one's answer, its last reply, says so already; a Claude
     // Code task's every ending is written, a finished one's too (release 12c plan, step 9).
@@ -639,6 +678,8 @@ export class Tasks {
     t.state = r.state;
     t.answer = r.text;
     t.ended = Date.now();
+    // A loop's round tells the lead nothing, however it ended; the window's loop says it (release 13a plan-stage2c, D8).
+    const tells = t.background && !t.round;
     const name = `Background task ${t.id} (${t.description})`;
     // A writer's own subagent's entries are that writer's (release 12b plan, step 24; A16).
     const { id, kind } = t;
@@ -648,18 +689,18 @@ export class Tasks {
     const worker = t.claude ? readWorker(t.model) : undefined;
     const at = worker ? r.text.lastIndexOf(`\n[${workerName(worker.form, worker.model)} · `) : -1;
     const answer = at >= 0 ? `${truncateLeaving(r.text.slice(0, at), r.text.length - at)}${r.text.slice(at)}` : truncate(r.text);
-    if (t.background && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${answer}`, wake: true, ...to });
-    if (t.background && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit, ...to });
+    if (tells && r.state === "done") this.#inbox.push({ id, kind, text: `${name} finished:\n${answer}`, wake: true, ...to });
+    if (tells && r.state === "failed") this.#inbox.push({ id, kind, text: `${name} failed: ${r.text}`, wake: !limit, ...to });
     // Waking the lead, as a failure does; after an answer, the answer as a finished one's, then the stop's line (the user's
     // choices, 2026-11-09).
     // A writer's W71 after either: r.stop.line holds it already (above).
-    if (t.background && hook !== undefined) {
+    if (tells && hook !== undefined) {
       const text = r.stop
         ? `${name} finished:\n${truncate(r.stop.answer)}\n${r.stop.line}`
         : noted(`${name} was stopped by a hook${hook ? `: ${hook}` : "."}`);
       this.#inbox.push({ id, kind, text, wake: true, ...to });
     }
-    if (t.background && r.state === "stopped" && stopped.by) {
+    if (tells && r.state === "stopped" && stopped.by) {
       this.#inbox.push({ id, kind, text: noted(`${name} was stopped${byWhom}.`), wake: false, ...to });
     }
     this.#changed();
@@ -677,6 +718,7 @@ export class Tasks {
     signal: AbortSignal,
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
+    round: LoopRound | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     // With its place, the controller is asked again, as it may have waited: refused, it ends as failed with W31b, having
     // sent nothing (release 12a plan, step 16), a Claude Code task's marked as not started (release 12c plan, step 9). In
@@ -689,11 +731,14 @@ export class Tasks {
       this.#unroom(t.id);
       this.#release();
       const mark = t.claude ? { notStarted: true as const } : {};
-      if (err instanceof BudgetRefusal) return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason), ...mark });
+      if (err instanceof BudgetRefusal) {
+        if (t.round) t.round.limit ??= err.reason;
+        return Promise.resolve({ state: "failed", text: subagentNotStarted(t.id, err.reason), ...mark });
+      }
       if (err instanceof LedgerBlocked) return Promise.resolve({ state: "failed", text: err.message, ...mark });
       throw err;
     }
-    if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway);
+    if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway, round);
     return provider ? this.#session(t, provider, fallback, signal, own, takenAway) : this.#claude(t, signal, own);
   }
 
@@ -734,6 +779,7 @@ export class Tasks {
     signal: AbortSignal,
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
+    round: LoopRound | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     const kit = this.opts.kit!; // start is given `writes` only with a kit
     const mine: { holds: boolean; waits: number; copy?: WriterCopy; gate?: PermissionGate; box?: WriterBox; servers?: Servers } = { holds: true, waits: 0 };
@@ -864,7 +910,7 @@ export class Tasks {
       // plan, step 16).
       const boxed = { gone: true };
       try {
-        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed }) : await this.#claude(t, signal, own, copy, boxed);
+        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed }, round) : await this.#claude(t, signal, own, copy, boxed);
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
@@ -879,7 +925,10 @@ export class Tasks {
         return r;
       }
       const merge = this.#stops.get(t.id)!.merge.signal;
-      const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}) };
+      // Ctrl-C at its merge's question stops the merge alone, by the merge's own owner (mergeCopy), so a round is told here.
+      const { round: end } = t;
+      const stopped = end ? { stopped: () => void (end.stoppedBy ??= "user") } : {};
+      const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}), ...stopped };
       // Stopped, by any stop or a spending limit's ending (W31), or failed: never merged, W71 said after its words (#run).
       let answer = r?.state === "done" && !signal.aborted ? r.text : undefined;
       if (answer !== undefined && !mine.holds) {
@@ -892,7 +941,9 @@ export class Tasks {
         this.#changed();
         if (!mine.holds) answer = undefined; // stopped while it waited
       }
-      const why = r?.state === "failed" && !signal.aborted && !seen.limited ? NOT_MERGED.failed : NOT_MERGED.stopped;
+      // A loop's round whose model reported it was stuck says so (W74 of release 13a's plan).
+      const failed = t.round?.stuck === undefined ? NOT_MERGED.failed : NOT_MERGED.stuck;
+      const why = r?.state === "failed" && !signal.aborted && !seen.limited ? failed : NOT_MERGED.stopped;
       let text: string;
       try {
         text = await finish(kit, copy, answer, writer, why, t.parent === undefined ? undefined : this.#nested(t.parent, kit));
@@ -984,6 +1035,7 @@ export class Tasks {
     copy?: WriterCopy,
     seen?: { own?: Own; limited?: boolean },
     lent?: { late: () => Promise<boolean>; placed: () => Promise<void> },
+    round?: LoopRound,
   ): Promise<(Result & { hook?: string }) | null> {
     const bus = new Bus();
     let failure: ErrorEvent | undefined;
@@ -1042,7 +1094,9 @@ export class Tasks {
     const ownDelegate = () => delegateTool(this, { headless: this.opts.interactive === false, parent: t.id });
     // A writer in its own box has the shell tool too, its background commands its own (step 26; A16, answer 89).
     const shell = work && boxed && kit?.box ? shellTools(this, { shell: kit.box.shell, headless: this.opts.interactive === false, parent: t.id }) : [];
-    const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate()] : [...kit.tools, ...shell]) : this.opts.tools;
+    // A loop's round has the loop's tools after them (release 13a plan-stage2c, D8).
+    const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : [])] : [];
+    const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate(), ...looped] : [...kit.tools, ...shell]) : this.opts.tools;
     const memory = this.opts.tools.some((tool) => tool.spec.name === "memory_search");
     const system = work && kit
       ? [writerSubagentPrompt(at!, tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
@@ -1134,7 +1188,7 @@ export class Tasks {
         }
       }
       if (signal.aborted) return null;
-      ended = await session.send(t.task, signal);
+      ended = await session.send(round?.after?.length ? [{ type: "text", text: t.task }, ...round.after] : t.task, signal);
     } finally {
       working?.();
       if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
@@ -1144,10 +1198,14 @@ export class Tasks {
     // 12a plan, step 16).
     if (ended && "limit" in ended) {
       if (seen) seen.limited = true; // a writer's W71 says it was stopped (#writer; step 21's review)
+      if (t.round) t.round.limit ??= ended.limit;
       return { state: "failed", text: subagentStopped(t.id, ended.limit) };
     }
     // Its model reported it was stuck: never done, so a writer's edits are not merged (release 13a plan, step 9).
-    if (ended && "stuck" in ended) return { state: "failed", text: ended.stuck, stuck: ended.stuck };
+    if (ended && "stuck" in ended) {
+      if (t.round) t.round.stuck = ended.stuck;
+      return { state: "failed", text: ended.stuck, stuck: ended.stuck };
+    }
     const last = session.messages.at(-1);
     const text = last?.role === "assistant" ? last.parts.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("\n") : "";
     // A hook's continue: false in its session, at any of its events, ends it as stopped, never the lead's turn (release 8b
