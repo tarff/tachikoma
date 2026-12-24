@@ -26,6 +26,7 @@ import {
   type TotalsRow,
 } from "../../src/core/loopRecord.js";
 import { commandEnv, system32 } from "../../src/exec/env.js";
+import { MAX_TOOL_OUTPUT } from "../../src/exec/executor.js";
 import { fileTempDir, tempDir } from "../helpers.js";
 
 // The real file calls, each one kept, so the test of flushing sees their order.
@@ -106,6 +107,7 @@ const RUNNING: Later = { row: "running", time: 0 };
 const begun = (n: number, id: string | null = null): Later => ({ row: "round", n, id, time: 0 });
 const CHECK: Later = { row: "check begun", time: 0 };
 const checked = (code: number, time = 0): Later => ({ row: "check ended", result: { code }, time });
+const printed = (output: string): Later => ({ row: "check output", output, time: 0 });
 const sent = (id: string, free = false): Later => ({ row: "sent", id, free, time: 0 });
 const settled = (id: string, ...charges: (number | "unknown")[]): Later => ({ row: "settled", id, charges, time: 0 });
 const NOTHING = { requests: 0, units: 0, unknown: 0, time: 0, counted: [] };
@@ -153,7 +155,7 @@ describe("a loop's record: its rows", () => {
       start({ rounds: 5, time: 1000, requests: 9, cost: D }, { name: "tests", options: FULL }), RUNNING, begun(1), ...both,
       CHECK, { row: "check interrupted", how: "time", time: 7 }, CHECK, { row: "check ended", result: { signal: "SIGTERM" }, time: 8 },
       { row: "time", time: 9 }, { row: "ended", how: "rounds", time: 9 },
-      { row: "running again", limits: { ...NO_LIMITS, rounds: 8 }, time: 9 }, begun(2), CHECK, checked(1),
+      { row: "running again", limits: { ...NO_LIMITS, rounds: 8 }, time: 9 }, begun(2), CHECK, checked(1), printed("2 failed\n"),
     ];
     const every: Row[] = [
       start({}, { repeat: { every: { shortest: 600_000, longest: 7_200_000 }, typed: ["lead", "memory"] } }), RUNNING, begun(1, "r1"),
@@ -206,6 +208,33 @@ describe("a loop's record: its rows", () => {
       expect(text(folder)).toBe(whole + torn); // reading writes nothing
       addRow(folder, checked(1));
       expect(text(folder)).toBe(`${whole}${JSON.stringify(checked(1))}\n`);
+    }
+  });
+
+  // As much as a check's output can be, of characters that each take six bytes in the row, and others that need care: a zero
+  // byte, which in the file would read as a torn row, line breaks, and half of a character that is two.
+  const ODD = `\0\u001b[31m2 failed\r\n\u2028\ud83d${"\u0001".repeat(MAX_TOOL_OUTPUT)}`;
+  it("keeps what a failed check printed whole, whatever is in it, on one line", () => {
+    const folder = record(start(), RUNNING, begun(1), CHECK, checked(1), printed(ODD));
+    expect([text(folder).split("\n").length, text(folder).includes("\0")]).toEqual([7, false]);
+    expect(loop(folder).lastCheck).toEqual({ check: { code: 1 }, output: ODD });
+    addRow(folder, begun(2)); // which reads that row back first
+    expect(loop(folder)).toMatchObject({ roundsUsed: 1, nextRound: 2, lastCheck: null });
+  });
+
+  it("loses only the output when its row was cut anywhere: the round is used, and nothing spent is lost", () => {
+    const folder = record(start({ rounds: 5 }), RUNNING, begun(1), sent("a"), settled("a", 7), CHECK, checked(1, 40));
+    const before = loop(folder);
+    expect(before).toMatchObject({ roundsUsed: 1, used: { requests: 1, units: 7, time: 40 }, lastCheck: { check: { code: 1 } } });
+    const whole = text(folder);
+    const row = JSON.stringify(printed(ODD));
+    const at = [1, 20, row.indexOf('"output"') + 12, 4096, 90_000, row.length - 1, row.length];
+    // Cut short, or whole but for a block of zeros where the disk had not yet kept it.
+    for (const torn of [...at.map((n) => row.slice(0, n)), ...at.map((n) => `${row.slice(0, n - 1)}\0\0\0${row.slice(n + 2)}\n`)]) {
+      put(folder, whole + torn);
+      expect(loop(folder)).toEqual(before);
+      addRow(folder, begun(2));
+      expect(text(folder)).toBe(`${whole}${JSON.stringify(begun(2))}\n`);
     }
   });
 
@@ -276,6 +305,9 @@ describe("a loop's record: its rows", () => {
       [[RUNNING, begun(1), checked(0)], 4], // no check was begun
       [[RUNNING, CHECK], 3], // no round was begun, so none can be used up
       [[RUNNING, begun(1), CHECK, checked(1), CHECK], 6], // its round's check has ended
+      [[RUNNING, printed("")], 3], // no check failed
+      [[RUNNING, begun(1), CHECK, checked(0), printed("")], 6],
+      [[RUNNING, begun(1), CHECK, checked(1), begun(2), printed("")], 7], // it would be told as round 2's
       [[RUNNING, begun(1, "r1")], 3], // a round's id in an until-done loop
       [[begun(1)], 2], // spending is allowed only after "running"
       [[sent("a")], 2],
@@ -570,6 +602,37 @@ describe("a loop's record: its state after each row", () => {
     ] as [Later, unknown[]][]) {
       addRow(folder, row);
       expect([row.row, now()]).toEqual([row.row, want]);
+    }
+  });
+
+  // For the first prompt of a loop carried on, which tells of it only while the model has not been told: a round's prompt
+  // tells it, and may have been sent once the round is begun (answers.md item 301).
+  it("says how the last check failed and what it printed, until the next round is begun", () => {
+    const folder = record(start({ rounds: 5 }));
+    const said = { check: { code: 1 }, output: "2 failed\n" };
+    const again: Later = { row: "running again", limits: { ...NO_LIMITS, rounds: 6 }, time: 1 };
+    for (const [row, want] of [
+      [RUNNING, null],
+      [begun(1), null],
+      [CHECK, null],
+      [checked(1), { check: { code: 1 } }],
+      [printed("2 failed\n"), said],
+      [{ row: "ended", how: "rounds", time: 1 }, said],
+      [again, said], // and cut off before a round
+      [again, said],
+      [begun(2), null],
+      [CHECK, null],
+      [{ row: "check interrupted", how: "stopped", time: 1 }, null], // nor told of round 1's again
+      [begun(2), null],
+      [CHECK, null],
+      [{ row: "check ended", result: { signal: "SIGTERM" }, time: 1 }, { check: { signal: "SIGTERM" } }],
+      [printed(""), { check: { signal: "SIGTERM" }, output: "" }],
+      [begun(3), null],
+      [CHECK, null],
+      [checked(0), null],
+    ] as [Later, LoopState["lastCheck"]][]) {
+      addRow(folder, row);
+      expect([row, loop(folder).lastCheck]).toStrictEqual([row, want]);
     }
   });
 

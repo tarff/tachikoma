@@ -14,7 +14,7 @@ import { type BudgetUsed, keyEndUnits, type LimitKind, type TimeCounts } from ".
 import { dataDir, listed } from "./datadir.js";
 import { recordFolder, roundFolder } from "./loopLock.js";
 import { chargeUncounted } from "./loopRules.js";
-import { HOW, type LoopLimit } from "./loopText.js";
+import { type CheckFailed, HOW, type LoopLimit } from "./loopText.js";
 import type { Mode } from "./permissions.js";
 
 // A loop's record and a timer round's (release 13a plan, step 4; its R2, R3 and R9): record.jsonl in a folder of its own
@@ -22,7 +22,8 @@ import type { Mode } from "./permissions.js";
 // goes on. What was spent, which rounds are used and whether the loop is finished are worked out from the rows, never
 // kept beside them. A row that lacks a field, holds one of the wrong kind or holds one not known here is never written,
 // and a record holding one cannot be read: nothing is filled in from defaults, and no key, environment value or MCP
-// server's entry can get in. "None" is written as null. Errors name a field, never what it holds.
+// server's entry can get in, but for what a failed check itself printed. "None" is written as null. Errors name a field,
+// never what it holds.
 
 // The options the launch resolved, saved whole so a resume uses them as they were (R9). Null where nothing was chosen.
 export interface LoopOptions {
@@ -119,6 +120,8 @@ export type Row =
   | { row: "check begun"; time: number }
   | { row: "check interrupted"; how: "stopped" | "failed" | "unknown" | LimitKind; time: number }
   | { row: "check ended"; result: { code: number } | { signal: string }; time: number }
+  // What a check that failed printed, as a round's prompt gives it: written only when no round follows it.
+  | { row: "check output"; output: string; time: number }
   | TotalsRow
   | { row: "time"; time: number }
   | { row: "ended"; how: LoopHow; time: number }
@@ -229,6 +232,7 @@ const ROWS: { [K in Row["row"]]: Checks<Omit<Extract<Row, { row: K }>, "row">> }
   "check begun": { time: count },
   "check interrupted": { how: among(CUT), time: count },
   "check ended": { result: either("code", object({ code: whole }), object({ signal: named })), time: count },
+  "check output": { output: text, time: count },
   totals: {
     id: named,
     used: USED,
@@ -462,6 +466,9 @@ export interface LoopState {
   totals: TotalsRow[]; // the timer rounds counted, in order, each once
   ended: LoopHow | "cutOff"; // since it last ran
   onHold: boolean; // the cost limit cannot be counted on alone, as a charge was not reported (R7 rule 3)
+  // How the last check failed, and what it printed when that was kept; null once a round is begun after it, as that
+  // round's prompt tells the model.
+  lastCheck: { check: CheckFailed; output?: string } | null;
 }
 
 // The endings that use a timer round up (R5).
@@ -485,6 +492,7 @@ export function readLoop(folder: string): LoopState | "missing" {
   let passed = false;
   let checks = 0;
   let ended: LoopState["ended"] = "cutOff";
+  let lastCheck: LoopState["lastCheck"] = null;
   // Takes one row in; false when it cannot follow the ones before it.
   const follow = (row: Row): boolean => {
     if (!ran) return (ran = row.row === "running");
@@ -497,6 +505,7 @@ export function readLoop(folder: string): LoopState | "missing" {
         if (row.id !== null) begun.add(row.id);
         open = until;
         checking = false;
+        lastCheck = null;
         return true;
       case "check begun":
         checking = open;
@@ -508,7 +517,12 @@ export function readLoop(folder: string): LoopState | "missing" {
         if (!checking) return false;
         open = checking = false;
         checks++;
-        passed ||= "code" in row.result && row.result.code === 0;
+        if ("code" in row.result && row.result.code === 0) passed = true;
+        else lastCheck = { check: row.result };
+        return true;
+      case "check output":
+        if (!lastCheck) return false;
+        lastCheck.output = row.output;
         return true;
       case "totals":
         if (!begun.has(row.id)) return false;
@@ -560,6 +574,7 @@ export function readLoop(folder: string): LoopState | "missing" {
     totals,
     ended,
     onHold: chargeUncounted(limits, used.unknown),
+    lastCheck,
   };
 }
 

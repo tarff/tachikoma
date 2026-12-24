@@ -8,7 +8,7 @@ import { Bus } from "../../src/core/bus.js";
 import { type BlockedFor, Ledger, LedgerBlocked } from "../../src/core/loopLedger.js";
 import { recordFolder } from "../../src/core/loopLock.js";
 import { addRow, createRecord, readLoop, recordFile, type StartRow } from "../../src/core/loopRecord.js";
-import { costAlone } from "../../src/core/loopText.js";
+import { checkFailedPrompt, costAlone } from "../../src/core/loopText.js";
 import { type Ended, Session } from "../../src/core/session.js";
 import { Tasks } from "../../src/core/tasks.js";
 import type { Part, Turn } from "../../src/core/types.js";
@@ -613,14 +613,14 @@ describe("the until-done loop: its rounds", () => {
     expect(await u.go()).toBe("rounds");
     expect(u.trail).toEqual(["prompt", "wait", "check", "prompt", "wait", "check"]);
     expect(u.said).toEqual([failedAt(1, 2), failedAt(2, 2), "The rounds limit ran out: 2 of 2 rounds."]);
-    expect(u.kinds()).toEqual(["round 1", "check begun", "check ended", "round 2", "check begun", "check ended"]);
+    expect(u.kinds()).toEqual(["round 1", "check begun", "check ended", "round 2", "check begun", "check ended", "check output"]);
     expect(u.told).toEqual(["rounds"]);
   });
 
   it("starts at the round it is given, and sends nothing when no round is left", async () => {
     const u = until({ round: 3, max: 3, checks: [1] });
     expect(await u.go()).toBe("rounds");
-    expect(u.kinds()).toEqual(["round 3", "check begun", "check ended"]);
+    expect(u.kinds()).toEqual(["round 3", "check begun", "check ended", "check output"]);
     const none = until({ round: 4, max: 3 });
     expect(await none.go()).toBe("rounds");
     expect([none.prompts, none.rows(), none.said]).toEqual([[], [], ["The rounds limit ran out: 3 of 3 rounds."]]);
@@ -634,6 +634,57 @@ describe("the until-done loop: its rounds", () => {
     expect(u.said).toEqual([failedAt(1), line]);
     expect(u.kinds()).not.toContain("round 2");
     expect(u.prompts).toHaveLength(1);
+  });
+});
+
+// Only the last one, as each row's write takes the longer the larger the record is (step 2b-40's measurement).
+describe("the until-done loop: what the last failed check printed, kept for a resume", () => {
+  const printed = `\u001b[31m\0${"x".repeat(MAX_TOOL_OUTPUT)}`;
+  const fails = (run: Exec) => (run.log.add(printed), run.end(ended({ code: 2 })));
+  const output = `[${printed.length - MAX_TOOL_OUTPUT} earlier characters were dropped]\n${printed.slice(-MAX_TOOL_OUTPUT)}`;
+  const lastCheck = { check: { code: 2 }, output };
+
+  it("is in the record once the loop stops, as a round's prompt gives it, and no other check's is", async () => {
+    const u = until({ max: 2, checks: [fails, fails] });
+    expect(await u.go()).toBe("rounds");
+    expect(u.prompts[1]).toEqual([{ type: "text", text: checkFailedPrompt("npm test", { code: 2 }, output), from: "note" }]);
+    expect(u.rows().filter((r) => "output" in r)).toEqual([{ row: "check output", output, time: 0 }]);
+    expect(u.state()).toMatchObject({ roundsUsed: 2, lastCheck });
+  });
+
+  it("is kept however the loop stops there", async () => {
+    const cases: [string, Script, (u: ReturnType<typeof until>) => void][] = [
+      ["stuck", { turns: [STUCK] }, () => {}],
+      ["stopped", {}, (u) => u.stop.abort()],
+      ["notSaved", {}, (u) => (u.ledger.saveFailed = () => "disk full")],
+      ["free", {}, (u) => u.ledger.block("free")],
+      ["local", { rules: () => ({ line: "a rule", how: "local" }) }, () => {}],
+      ["cost", { limits: { cost: 100 } }, (u) => u.budget.settle({ units: 100 })],
+      ["notWritten", {}, (u) => u.fail.add("round")], // round 2 is not begun, so its prompt was not sent
+    ];
+    for (const [how, script, during] of cases) {
+      let asked = 0; // the rule stops the second round, not the first
+      const rules = script.rules && (() => (++asked > 1 ? script.rules!() : undefined));
+      const u: ReturnType<typeof until> = until({ ...script, ...(rules && { rules }), checks: [(run) => (fails(run), during(u))] });
+      expect([how, await u.go()]).toEqual([how, how]);
+      expect([how, u.state().lastCheck]).toEqual([how, lastCheck]);
+    }
+  });
+
+  it("is not kept once the next round is begun, nor of a check that passed", async () => {
+    const cut = until({ checks: [fails], turns: [undefined, () => ({ limit: "time" })] });
+    expect(await cut.go()).toBe("time");
+    expect(cut.kinds()).toEqual(["round 1", "check begun", "check ended", "round 2"]);
+    const passed = until({ checks: [fails, 0] });
+    expect(await passed.go()).toBe("passed");
+    expect(passed.kinds()).not.toContain("check output");
+  });
+
+  it("changes nothing of how the loop ends when it cannot be written", async () => {
+    const u = until({ max: 1, checks: [fails] });
+    u.fail.add("check output");
+    expect(await u.go()).toBe("rounds");
+    expect([u.told, u.stops, u.state().lastCheck]).toEqual([["rounds"], [], { check: { code: 2 } }]);
   });
 });
 
@@ -742,8 +793,8 @@ describe("the until-done loop: the limits", () => {
   it("ends when that check fails, saying today's line, with no second round in the record", async () => {
     const u: ReturnType<typeof until> = until({ limits: { requests: 1 }, max: 3, turns: [() => u.request(7)], checks: [4] });
     expect(await u.go()).toBe("requests");
-    expect(u.kinds()).toEqual(["round 1", "sent", "settled", "check begun", "check ended"]);
-    expect(u.rows().at(-1)).toMatchObject({ result: { code: 4 } });
+    expect(u.kinds()).toEqual(["round 1", "sent", "settled", "check begun", "check ended", "check output"]);
+    expect(u.rows().at(-2)).toMatchObject({ result: { code: 4 } });
     expect(u.prompts).toHaveLength(1);
     expect(u.said).toEqual([failedAt(1, 3, 4), "The request limit ran out: 1 of 1 requests."]);
     expect(u.told).toEqual(["requests"]);
@@ -921,7 +972,7 @@ describe("the until-done loop: a blocked ledger", () => {
     const next: ReturnType<typeof until> = until({ checks: [(run) => (run.end(ended({ code: 1 })), (next.ledger.saveFailed = () => "disk full"))] });
     expect(await next.go()).toBe("notSaved");
     expect(next.prompts).toHaveLength(1);
-    expect(next.kinds()).toEqual(["round 1", "check begun", "check ended"]);
+    expect(next.kinds()).toEqual(["round 1", "check begun", "check ended", "check output"]);
   });
 
   it("ends as not saved when saving stopped in a turn that a limit ended too", async () => {

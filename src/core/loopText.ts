@@ -259,14 +259,16 @@ export const keptCopyNotUsed = (name: string) =>
 
 // W41: a later until-done round's prompt. The output comes already cut, as shell output is.
 export const checkFailedPrompt = (command: string, check: CheckFailed, output: string) =>
-  `Tachikoma's note, not the user's words. The check command (${command}) ` +
-  `${"code" in check ? `failed with exit code ${check.code}` : `was ended by ${check.signal}`}. Its output:\n` +
+  `Tachikoma's note, not the user's words. The check command (${command}) ${failedHow(check)}. Its output:\n` +
   `${output}\n\nGo on with the task until the check passes.`;
+const failedHow = (check: CheckFailed) => ("code" in check ? `failed with exit code ${check.code}` : `was ended by ${check.signal}`);
 
 // W42: the first prompt after a resume, in parts: only Tachikoma's own sentences are marked as a note, never the user's
 // prompt between them (answers.md item 57). The line breaks are the note's, so the parts joined are W42 as written. In copy
-// mode nobody else edits the files.
-export const carriedOnPrompt = (prompt: string, sandbox: "off" | "live" | "copy"): Part[] => [
+// mode nobody else edits the files. `last`: the last check, when it failed and the model has not been told (approved
+// 2026-12-25, answers.md item 301); without `output`, only how it failed.
+export type LastCheck = { command: string; check: CheckFailed; output?: string };
+export const carriedOnPrompt = (prompt: string, sandbox: "off" | "live" | "copy", last?: LastCheck): Part[] => [
   {
     type: "text",
     text: "Tachikoma's note, not the user's words. This loop was interrupted and is now carried on. The task:\n",
@@ -274,7 +276,11 @@ export const carriedOnPrompt = (prompt: string, sandbox: "off" | "live" | "copy"
   },
   { type: "text", text: prompt },
   ...(sandbox === "copy" ? [] : [{ type: "text" as const, text: "\nFiles in the project may have changed since.", from: "note" as const }]),
+  ...(last ? [{ type: "text" as const, text: lastCheckText(last), from: "note" as const }] : []),
 ];
+
+const lastCheckText = ({ command, check, output }: LastCheck) =>
+  `\nThe last check (${command}) ${failedHow(check)}.${output === undefined ? "" : ` Its output:\n${output}`}`;
 
 // W43: the report_stuck tool.
 export const STUCK_DESCRIPTION =

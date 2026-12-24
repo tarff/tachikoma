@@ -18,7 +18,7 @@ import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockF
 import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, LOOP_IN_PRINT,
+  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyNotUsed, keptCopyOf, type LastCheck, LOOP_IN_PRINT,
   containerStays, lockInUse, LOOP_USAGE, loopFinished, loopInUse, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noLeadNow, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
@@ -1704,15 +1704,19 @@ describe("tachi loop", { timeout: 60_000 }, () => {
 // again from its own round, its first prompt with the approved sentences around it.
 describe("tachi loop resume", { timeout: 60_000 }, () => {
   const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
-  // An until-done loop with its one round used up, and all it left: its record and its conversation. `codes`: the check's, those
-  // of a resume's rounds after the first; `more`: more words for its launch.
+  // An until-done loop with its one round used up, and all it left: its record, its conversation and its check, which failed.
+  // `codes`: the check's, those of a resume's rounds after the first; `more`: more words for its launch.
   const outOfRounds = async (h: Harness, codes = [1], ...more: string[]) => {
-    const r = h.tachi([...OFF, "--until", hostCheck(h, ...codes), "--max-rounds", "1", ...more]);
+    const check = hostCheck(h, ...codes);
+    const r = h.tachi([...OFF, "--until", check, "--max-rounds", "1", ...more]);
     expect(await r.closed).toBe(3);
     const { id } = left(h);
     const [record, conversation] = [recordFile(recordFolder(loops(h), id)), path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`)];
-    return { id, record, conversation, files: () => [record, conversation].map((file) => readFileSync(file, "utf8")) };
+    return { id, record, conversation, last: failedCheck(check, 1), files: () => [record, conversation].map((file) => readFileSync(file, "utf8")) };
   };
+  // A check that failed with exit code 1 at its nth run, as the model is told of it.
+  const failedCheck = (command: string, n: number): LastCheck => ({ command: visible(command), check: { code: 1 }, output: `check ${n} has run\n` });
+  const lastSaid = (last: LastCheck) => (carriedOnPrompt("", "copy", last).at(-1) as { text: string }).text.trim();
   // The loop's record with these of its saved options changed.
   const savedAs = (record: string, options: object) => {
     const [start, ...rest] = readFileSync(record, "utf8").split("\n");
@@ -1722,24 +1726,28 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
   // What a resume that goes on says first, on stderr: the approved line, then the opened conversation's own.
   const goesOn = (id: string, max: number) => [carryingOn(id, 2, max), "Resumed: fix it."];
   // The first prompt of a loop carried on, in what the model was sent: the approved sentences around the task, each once and in their
-  // order, and `more` right after the task. Between two parts the sender here puts a line break of its own.
-  const carriedOn = (request: Request, task: string, ...more: string[]) => {
+  // order, `more` right after the task and at the end how the last check failed, or not a word of it with `last` undefined. Between
+  // two parts the sender here puts a line break of its own.
+  const carriedOn = (request: Request, task: string, last: LastCheck | undefined, ...more: string[]) => {
     const [note, line, changed] = carriedOnPrompt(task, "off").map((part) => (part as { text: string }).text.trim()) as [string, string, string];
     const said = lastText(request);
     expect(said.split(note), note).toHaveLength(2);
-    const asked = said.slice(said.indexOf(note)); // a prompt nothing answered stands before it in the same message
-    const places = [note, line, ...more, changed].map((words) => {
+    const asked = said.slice(said.indexOf(note)).replaceAll("\r\n", "\n"); // a prompt nothing answered stands before it in the same message
+    if (!last) expect(asked).not.toContain("The last check");
+    if (last?.output === undefined) expect(asked).not.toContain("Its output:");
+    const places = [note, line, ...more, changed, ...(last ? [lastSaid(last)] : [])].map((words) => {
       expect(asked.split(words), words).toHaveLength(2);
       return asked.indexOf(words);
     });
     expect(places).toEqual(places.toSorted((a, b) => a - b));
   };
   // In this conversation as saved, the task is the user's own words twice, at the loop's first launch and as it is carried on, with
-  // no mark and nothing of Tachikoma's in it; the sentences are marked.
+  // no mark and nothing of Tachikoma's in it; the sentences are marked, the one on the last check too.
   const savedAsTyped = (conversation: string, task: string) => {
     const parts = lines(readFileSync(conversation, "utf8")).flatMap((line) => (JSON.parse(line) as { message?: { parts: { text?: string }[] } }).message?.parts ?? []);
     expect(parts.filter((part) => part.text?.trim() === task)).toEqual([{ type: "text", text: task }, { type: "text", text: task }]);
     expect(parts).toEqual(expect.arrayContaining(carriedOnPrompt(task, "off")));
+    expect(parts.filter((part) => part.text?.includes("The last check"))).toEqual([{ type: "text", text: expect.any(String), from: "note" }]);
   };
   // The rows a resume added to a loop's record, of which one says that it runs again, and none that it runs a first time.
   const added = (h: Harness, id: string, before: { row: string }[]) => {
@@ -1797,7 +1805,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
   // A file is edited while nobody runs the loop, which is what the last sentence is there for.
   it("resume: sandbox off", async () => {
     const h = await harness();
-    const { id, conversation } = await outOfRounds(h, [1, 1, 0]);
+    const { id, conversation, last } = await outOfRounds(h, [1, 1, 0]);
     writeFileSync(path.join(h.proj, "notes.txt"), "edited meanwhile\n");
     blocked(path.join(h.data, "writers")); // the merge repair fails, which is no matter without a copy
     const r = h.resume([id, "--max-rounds", "3"]);
@@ -1805,9 +1813,9 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(lines(r.stderr())).toEqual([...goesOn(id, 3), failed(2, 3, 1), checkLine(3, 3, "passed")]);
     expect([h.sent.length, checksRun(h), records(h)]).toEqual([3, 3, []]);
     const [first, second, third] = h.sent as [Request, Request, Request];
-    carriedOn(second, "fix it");
+    carriedOn(second, "fix it", last);
     expect(lastText(third)).toContain("check 2 has run"); // a later round's prompt, as in a first launch
-    for (const other of [first, third]) expect(lastText(other)).not.toContain("carried on");
+    for (const other of [first, third]) for (const words of ["carried on", "The last check"]) expect(lastText(other)).not.toContain(words);
     expect(second.messages.slice(0, first.messages.length)).toEqual(first.messages); // one conversation
     expect(third.messages.slice(0, second.messages.length)).toEqual(second.messages);
     savedAsTyped(conversation, "fix it");
@@ -1831,14 +1839,15 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const skill = path.join(settingsDir(h.home), "skills", "alpha");
     mkdirSync(skill, { recursive: true });
     writeFileSync(path.join(skill, "SKILL.md"), "---\nname: alpha\ndescription: Alpha\n---\nLook at $ARGUMENTS.\n");
-    const r = h.tachi([...LEAD, "--sandbox", "off", "-p", " /alpha the plan ", "--until", hostCheck(h, 1, 0), "--max-rounds", "1"]);
+    const check = hostCheck(h, 1, 0);
+    const r = h.tachi([...LEAD, "--sandbox", "off", "-p", " /alpha the plan ", "--until", check, "--max-rounds", "1"]);
     expect(await r.closed).toBe(3);
     const { id } = left(h);
     const again = h.resume([id, "--max-rounds", "2"]);
     expect([await again.closed, again.stdout(), lines(again.stderr())])
       .toEqual([0, "done\n", [carryingOn(id, 2, 2), "Resumed: /alpha the plan.", checkLine(2, 2, "passed")]]);
     expect(h.sent).toHaveLength(2);
-    carriedOn(h.sent[1]!, "/alpha the plan", "Look at the plan.");
+    carriedOn(h.sent[1]!, "/alpha the plan", failedCheck(check, 1), "Look at the plan.");
     savedAsTyped(path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`), "/alpha the plan"); // the line trimmed both times
   });
 
@@ -1853,7 +1862,31 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
     expect(lines(r.stderr())).toEqual([carryingOn(id, 1, 1), "Resumed: fix it.", checkLine(1, 1, "passed")]);
     expect([h.sent.length, checksRun(h), records(h)]).toEqual([2, 1, []]);
-    carriedOn(h.sent[1]!, "fix it");
+    carriedOn(h.sent[1]!, "fix it", undefined);
+  });
+
+  // Cut off in round 2, whose prompt told the model of round 1's check, so that is not said again. Then carried on once more, from a
+  // record as it was before it kept what a check printed: only how the check failed is said.
+  it("resume: the last check, told once, and without an output that was not kept", async () => {
+    const h = await harness((n) => (n === 2 ? new Promise<Reply>(() => {}) : { text: "done" }));
+    const check = `${hostCheck(h, 1, 1, 0)}\n`; // the line break is shown as a sign
+    const first = h.tachi([...OFF, "--until", check, "--max-rounds", "2"]);
+    await h.until(() => expect(h.sent).toHaveLength(2));
+    await kill(first);
+    const { id } = left(h);
+    const again = h.resume([id]);
+    expect([await again.closed, lines(again.stderr())]).toEqual([3, [...goesOn(id, 2), failed(2, 2, 1), roundsRanOut(2), notFinished(id, "rounds")]]);
+    carriedOn(h.sent[2]!, "fix it", undefined);
+    expect(JSON.stringify(h.sent[2]!.messages).split("check 1 has run")).toHaveLength(2); // in this conversation all the same, once
+    const record = recordFile(recordFolder(loops(h), id));
+    const rows = lines(readFileSync(record, "utf8"));
+    const kept = rows.filter((row) => row.startsWith('{"row":"check output"'));
+    expect(kept).toEqual([expect.stringContaining("check 2 has run")]);
+    writeFileSync(record, rows.filter((row) => !kept.includes(row)).map((row) => `${row}\n`).join(""));
+    const last = h.resume([id, "--max-rounds", "3"]);
+    expect([await last.closed, lines(last.stderr())]).toEqual([0, [carryingOn(id, 3, 3), "Resumed: fix it.", checkLine(3, 3, "passed")]]);
+    carriedOn(h.sent[3]!, "fix it", { command: visible(check), check: { code: 1 } });
+    expect([h.sent.length, checksRun(h), records(h)]).toEqual([4, 3, []]);
   });
 
   // The conversation alone is held here, as by an earlier Tachikoma, which knew of no loops.
@@ -1963,8 +1996,9 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     // Nothing but the loop changes the copy, so the model is not told that files may have changed.
     const [, second, third] = h.sent as [Request, Request, Request];
     const parts = (sandbox: "off" | "copy") => carriedOnPrompt("fix it", sandbox).map((part) => (part as { text: string }).text.trim());
-    for (const words of parts("copy")) expect(lastText(second)).toContain(words);
+    for (const words of [...parts("copy"), lastSaid(failedCheck("CHECK it", 1))]) expect(lastText(second).split(words), words).toHaveLength(2);
     expect(lastText(second)).not.toContain(parts("off")[2]);
+    expect(lastText(third)).not.toContain("The last check");
     expect([lastText(third).includes("check 2 has run"), h.sent.length]).toEqual([true, 3]);
   });
 
@@ -2441,6 +2475,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       ]);
       const parts = carriedOnPrompt("fix it", "copy").map((part) => (part as { text: string }).text.trim());
       for (const words of parts) expect(lastText(h.sent[1]!)).toContain(words);
+      expect(lastText(h.sent[1]!)).not.toContain("The last check"); // none was run
       expect([h.sent.length, left(h).state.used.requests, copies(h), h.calls().filter((c) => c[0] === "run").length]).toEqual([2, 2, [id], 2]);
       const copy = path.join(h.data, "copies", id);
       expect([existsSync(path.join(copy, MANIFEST)), readdirSync(path.join(copy, "work"))]).toEqual([true, ["notes.txt"]]);
@@ -2541,7 +2576,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       expect(lines(r.stderr())).toEqual([
         "Starting the sandbox...", expect.stringContaining(`Sandbox: live link on ${h.proj}, `), ...goesOn(id, 2), checkLine(2, 2, "passed"),
       ]);
-      carriedOn(h.sent[1]!, "fix it"); // with the last sentence, as others may have changed the folder
+      carriedOn(h.sent[1]!, "fix it", failedCheck("CHECK it", 1)); // also that files may have changed, as in any folder others can edit
       const start = h.calls().slice(asked).find((c) => c[0] === "run")!;
       expect(start).toContain(`${h.proj}:/work`);
       expect([h.sent.length, copies(h), records(h), readFileSync(path.join(h.proj, "notes.txt"), "utf8")]).toEqual([2, [], [], "edited meanwhile\n"]);
