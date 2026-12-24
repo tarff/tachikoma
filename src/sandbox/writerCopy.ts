@@ -278,8 +278,9 @@ export const removeWriter = removeCopy;
 // under the loop's id with no record at all counts for nothing when it has no log or its newest one ended, as a removal
 // cut short leaves it (the record is there before a merge begins); and one so filed whose log cannot be read is such an
 // error whatever its record names.
+// `cleanUp`, with `owns`: the clean-up of old loops asks (loopExpiry.ts; part 2b, piece 37), which never waits for a lock.
 export async function recoverWriters(
-  o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; owns?: string } = {},
+  o: { data?: string; run?: DockerRun; say?: (line: string) => void; signal?: AbortSignal; owns?: string; cleanUp?: boolean } = {},
 ): Promise<Repaired> {
   const data = o.data ?? dataDir();
   const run = o.run ?? docker;
@@ -348,6 +349,7 @@ export async function recoverWriters(
   };
   // recoverMerge, with the merge lock tried once: a try of its own first, then a wait for one taken since is ended.
   const recoverOnce = async (c: Recorded) => {
+    if (o.cleanUp) return recoverMerge(c.folder, { ...lock, run, once: true }); // one try in all
     const log = await newestLog(c.folder).catch(() => undefined);
     if (!log || log.ended) return recoverMerge(c.folder, { ...lock, run });
     await inMergeLock(log.target, async () => {}, { ...lock, once: true });

@@ -15,7 +15,7 @@ import { commandEnv, system32 } from "../../src/exec/env.js";
 import type { DockerRun } from "../../src/sandbox/docker.js";
 import { applyChange, toReview } from "../../src/sandbox/apply.js";
 import { appliedSomething, boxCheck, copyOfLoop, dropIfNothing, retireCopy, type ReviewIo, reviewCommand } from "../../src/sandbox/copies.js";
-import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
+import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keep, recoverWriters, removeWriter, writerCopy } from "../../src/sandbox/writerCopy.js";
 import { copyLock, type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
@@ -1904,7 +1904,7 @@ describe("whether a copy is this loop's", () => {
       expect(everything()).toEqual(before);
     });
 
-    // The copy changes while its merge lock is waited for, its own lock held by then.
+    // The copy changes while its merge lock is taken over from a process that is gone, its own lock held by then.
     it.each<[string, string, (m: Made) => void]>([
       ["is gone", "absent", (m) => cut(m.folder)],
       ["is another session's", "failed", (m) => says(m, { session: OTHER })],
@@ -1918,19 +1918,36 @@ describe("whether a copy is this loop's", () => {
       const m = unchanged();
       renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
       link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
-      let go!: () => void;
-      const held = inMergeLock(m.at("work"), () => new Promise<void>((resolve) => (go = resolve)), { data: m.data });
-      await vi.waitFor(() => expect(go).toBeDefined());
-      const asked: string[][] = [];
-      const retired = retireCopy(m.data, m.loops, ID, async (args) => (asked.push(args), ok()));
-      await vi.waitFor(() => expect(existsSync(copyLock(m.folder))).toBe(true));
-      expect(asked).toEqual([]);
-      change(m);
-      go();
-      await held;
-      expect(await retired).toBe(want);
-      expect(asked).toEqual(want === "kept" ? [REMOVAL] : []);
+      const [own, merges] = locks(m) as [string, string];
+      mkdirSync(path.dirname(merges), { recursive: true });
+      writeFileSync(merges, "4242");
+      const asks = vi.spyOn(process, "kill").mockImplementation(() => {
+        expect(existsSync(own)).toBe(true);
+        change(m);
+        throw Object.assign(new Error("made-up: no such process"), { code: "ESRCH" });
+      });
+      onTestFinished(() => asks.mockRestore());
+      expect(await retire(m)).toEqual({ answer: want, asked: want === "kept" ? [REMOVAL] : [] });
+      expect(asks.mock.calls).toEqual([[4242, 0]]);
     });
+
+    // As a crash leaves one, its process number another program's since.
+    it.each([["its own lock", 0], ["the merge lock of its work folder", 1]] as const)(
+      "fails while another process holds %s, not waited for: nothing is touched and Docker is not asked; the next call removes it",
+      async (_, n) => {
+        const m = unchanged();
+        const lock = locks(m)[n]!;
+        const before = all(m);
+        mkdirSync(path.dirname(lock), { recursive: true });
+        writeFileSync(lock, String(liveSession()));
+        const held = all(m);
+        expect(await retire(m)).toEqual({ answer: "failed", asked: [] });
+        expect(all(m)).toEqual(held);
+        unlinkSync(lock);
+        expect((await retire(m)).answer).toBe("removed");
+        expect(all(m)).toEqual(besides(m, before));
+      },
+    );
 
     it.each<[string, DockerRun]>([
       ["with an error", async () => ({ code: 1, out: "", err: "Error response from daemon: made-up failure\n" })],

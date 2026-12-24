@@ -894,26 +894,24 @@ describe("the clean-up of old loops", () => {
     it.each<[string, (w: World, id: string) => string]>([
       ["the copy's own lock", (w, id) => copyLock(copyOf(w, id))],
       ["the merge lock of its work folder", (w, id) => mergeLockFile(path.join(copyOf(w, id), "work"), w.data)],
-    ])("waits while another process holds %s, saying nothing, and then goes", async (_, at) => {
+    ])("is left whole while another process holds %s, not waited for, and goes once it is free; the next loop is not kept back", async (_, at) => {
       const w = world();
-      const id = withCopy(w);
+      withCopy(w);
+      withCopy(w);
+      const [id, next] = loopIds(w.loops) as [string, string]; // in the order the clean-up takes them
       const lock = at(w, id);
       mkdirSync(path.dirname(lock), { recursive: true });
       writeFileSync(lock, String(living()));
-      let tries = 0;
-      const watched = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
-        if (signal === 0) tries++;
-        return Reflect.apply(kill, process, [pid, signal]);
-      }) as typeof process.kill);
-      onTestFinished(() => watched.mockRestore());
-      const cleaned = run(w);
-      await vi.waitFor(() => expect(tries).toBeGreaterThan(0));
-      expect(has(w, id)).toEqual(WHOLE);
+      const its = () => [recordFolder(w.loops, id), copyOf(w, id)].map(under);
+      const before = its();
+      expect(await run(w)).toEqual([removal(next)]);
+      expect(its()).toEqual(before);
+      expect(has(w, next)).toEqual(GONE);
+      expect(lockIs(lockFolder(w.loops, id))).toBe("free");
       unlinkSync(lock);
-      expect(await cleaned).toEqual([removal(id)]);
+      expect(await run(w)).toEqual([removal(id)]);
       expect(has(w, id)).toEqual(GONE);
     });
-    const kill = process.kill;
 
     // Each answer comes well inside the limit, also on a machine 3.4 times slower (vitest.config.ts), and all together after it.
     it("goes when Docker is slow but answers each time, however long that takes in all", async () => {

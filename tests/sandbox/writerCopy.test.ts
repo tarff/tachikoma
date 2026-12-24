@@ -1664,6 +1664,20 @@ describe("a loop's owner:", { timeout: 60_000 }, () => {
     expect([w.texts(), said, readdirSync(path.dirname(lock))]).toEqual([HALF("t1"), [], [path.basename(lock)]]);
   });
 
+  // Piece 37. A program that opens the lock's file just after it was let go, as a backup may, keeps it from being made again, and
+  // no process is known that holds it.
+  it("the clean-up of old loops takes a merge lock in one try, so one that could not be made again is not waited for", async () => {
+    const w = await owned();
+    await w.cutShort();
+    const lock = mergeLockFile(w.work, w.data);
+    let tries = 0;
+    onCalls((name, args) => {
+      if (name === "linkSync" && args[1] === lock && ++tries > 1) throw Object.assign(new Error("made-up: held open"), { code: "EBUSY" });
+    });
+    expect(await w.lines({ cleanUp: true })).toStrictEqual({ lines: [mergeUndone("t1", w.work)], loop: CLEAR });
+    expect([w.texts(), tries]).toEqual([AS_WAS, 1]);
+  });
+
   // Release 13a plan of part 2b, piece 13: a held lock is told apart from any other error, and only the first one counts.
   it("a writer's lock that another Tachikoma holds is said to be in use when the loop is to be carried on; once it is free the loop goes on", async () => {
     const w = await owned();
