@@ -302,16 +302,18 @@ function manifestOf(text: string): Manifest | undefined {
 // part 2b, D17). A resume mounts what this calls the loop's, and the clean-up may remove it. So its folder, manifest and
 // work/ must be the real things, not links, and its manifest must name this loop and a project whose folder of loops is
 // `loops`: whoever holds the loop's lock then holds the one `tachi review` takes for the copy (takeLoop). The folder of
-// copies itself may be a link. A folder that cannot be listed throws, as that does not say the copy is gone.
+// copies itself may be a link. A folder that is there but cannot be listed throws, as that does not say the copy is gone.
 export function copyOfLoop(data: string, loops: string, id: string): { folder: string; manifest: Manifest } | "none" | "notThisLoops" {
   const copies = path.join(data, "copies");
   const folder = path.join(copies, id);
-  const its = named(copies, id);
+  const top = path.dirname(copies); // the data folder, spelled as in the paths below it
+  const its = named(listed(copies, top), id);
   if (!its.length) return "none";
   if (!isOnly(its, id, "isDirectory")) return "notThisLoops";
-  const file = named(folder, MANIFEST);
+  const inside = listed(folder, top);
+  const file = named(inside, MANIFEST);
   if (!file.length) return "none";
-  if (!isOnly(file, MANIFEST, "isFile") || !isOnly(named(folder, "work"), "work", "isDirectory")) return "notThisLoops";
+  if (!isOnly(file, MANIFEST, "isFile") || !isOnly(named(inside, "work"), "work", "isDirectory")) return "notThisLoops";
   let manifest: Manifest | undefined;
   try {
     manifest = manifestOf(readFileSync(path.join(folder, MANIFEST), "utf8"));
@@ -323,15 +325,20 @@ export function copyOfLoop(data: string, loops: string, id: string): { folder: s
   return manifest && ours ? { folder, manifest } : "notThisLoops";
 }
 
-// What a folder that may not be there lists under this name in any letter case, as on Windows and macOS each leads there.
-function named(folder: string, name: string): Dirent[] {
+// What a folder in the data folder `top`, or `top` itself, lists: nothing only when it is not there. One whose name is still
+// listed, a link whose place is away, is there, so the error comes out. The listing tells that, as lstat can follow a link.
+export function listed(folder: string, top: string): Dirent[] {
   try {
-    return readdirSync(folder, { withFileTypes: true }).filter((e) => e.name.toLowerCase() === name.toLowerCase());
+    return readdirSync(folder, { withFileTypes: true });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    const gone = (err as NodeJS.ErrnoException).code === "ENOENT" && (folder === top || !named(listed(path.dirname(folder), top), path.basename(folder)).length);
+    if (gone) return [];
     throw err;
   }
 }
+
+// The entries of this name in any letter case, as on Windows and macOS each leads there.
+const named = (entries: Dirent[], name: string) => entries.filter((e) => e.name.toLowerCase() === name.toLowerCase());
 
 // Whether that is one thing alone, of this kind, in the letters Tachikoma gives it. The kind is the listing's, which gives
 // a link as a link.
