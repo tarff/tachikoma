@@ -41,6 +41,7 @@ import { holdLine } from "../src/sandbox/sitesNet.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { writerCopy, writerLock } from "../src/sandbox/writerCopy.js";
 import { workerAsModel } from "../src/workers/claudeText.js";
+import { NO_PID } from "./helpers.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
 const OFF = [...LEAD, "--sandbox", "off", "-p", "fix it"];
@@ -855,6 +856,14 @@ const rowsOf = (h: Harness, id: string) =>
 const kill = async (r: Run) => {
   r.child.kill("SIGKILL");
   expect([await r.closed, r.child.signalCode]).toEqual([null, "SIGKILL"]);
+};
+// The same for a loop that is then resumed: the lock of its conversation, which it left behind with its number in it, is
+// given that of a process that is gone, as Windows may have given the loop's to a new one before the resume asks (NO_PID).
+const killToResume = async (h: Harness, r: Run) => {
+  await kill(r);
+  const lock = path.join(sessionsDir(h.proj, h.data), `${left(h).id}.lock`);
+  expect(readFileSync(lock, "utf8")).toBe(String(r.child.pid));
+  writeFileSync(lock, String(NO_PID));
 };
 // `fn` under the loop's lock, or why it cannot be taken: tried by this process, which is not the loop's.
 const underLock = <T>(h: Harness, id: string, fn: (lock: OsLock) => T) => {
@@ -1856,7 +1865,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
     const first = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "1"]);
     await h.until(() => expect(h.sent).toHaveLength(1));
-    await kill(first);
+    await killToResume(h, first);
     const { id } = left(h);
     const r = h.resume([id]);
     expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
@@ -1872,7 +1881,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const check = `${hostCheck(h, 1, 1, 0)}\n`; // the line break is shown as a sign
     const first = h.tachi([...OFF, "--until", check, "--max-rounds", "2"]);
     await h.until(() => expect(h.sent).toHaveLength(2));
-    await kill(first);
+    await killToResume(h, first);
     const { id } = left(h);
     const again = h.resume([id]);
     expect([await again.closed, lines(again.stderr())]).toEqual([3, [...goesOn(id, 2), failed(2, 2, 1), roundsRanOut(2), notFinished(id, "rounds")]]);
@@ -2497,7 +2506,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       boxCheck(h, 1, 1);
       const first = h.tachi([...COPY, "--max-requests", "2"]);
       await h.until(() => expect(h.sent).toHaveLength(1));
-      await kill(first);
+      await killToResume(h, first);
       const { id } = left(h);
       const r = h.resume([id]);
       expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
@@ -2586,7 +2595,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       const { id } = await outOfRounds(h, [1, 1, 0]);
       const first = h.resume([id, "--max-rounds", "3"]);
       await h.until(() => expect(h.sent).toHaveLength(3));
-      await kill(first);
+      await killToResume(h, first);
       const r = h.resume([id]);
       expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]);
       expect(lines(r.stderr())).toEqual([...goesOn(id, 3), failed(2, 3, 1), checkLine(3, 3, "passed")]);
