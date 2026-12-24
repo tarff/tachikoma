@@ -7,14 +7,16 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { withLock } from "./auth/lock.js";
 import { privateDir } from "./auth/private.js";
 import type { Budget, BudgetSnapshot, BudgetUsed, LimitKind, Reason } from "./core/budget.js";
-import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
+import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts, timeText } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
 import type { BlockedFor, Ledger } from "./core/loopLedger.js";
 import { lockFolder, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
 import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
-import type { HandedRow, LoopHow, LoopOptions, ReadAfresh, RoundHow, Row as LoopRow, SafetyOptions, StartRow } from "./core/loopRecord.js";
+import type {
+  HandedRow, LoopHow, LoopLimits, LoopOptions, ReadAfresh, RoundHow, Row as LoopRow, SafetyOptions, StartRow,
+} from "./core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
 import {
   costAlone, endEvent, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore, notFinished, ONLY_WITH_PRINT, parseEvery,
@@ -557,6 +559,50 @@ export function savedOptions(options: ReturnType<typeof resolve>, lead: string, 
   };
 }
 
+// The way back, for a loop carried on (release 13a plan, part 2b, piece 10; its D5): from its start row and the limits now in
+// force, the object resolve gives, the lead, and the few flags the launch still reads. A null stays none, whatever the settings
+// file says now; only what is for the screen comes from the file. roundSettings lays the sites, the sandbox's limits and the
+// dangerous-command rules over it. A timer loop's rounds read the models that were not typed afresh instead (roundModels).
+export function savedLaunch(
+  { prompt, repeat, options: saved }: StartRow,
+  limits: LoopLimits,
+  settings: Settings,
+): { flags: Flags; lead: string; options: ReturnType<typeof resolve> } {
+  const { segments, speed } = resolve({ print: prompt }, {}, settings);
+  const { mode, sandbox, network, workers, maxTasks, memory, search, timeCounts } = saved;
+  const flags: Flags = { print: prompt };
+  let every: ReturnType<typeof resolve>["every"];
+  if ("until" in repeat) flags.until = repeat.until;
+  else {
+    const { shortest, longest } = repeat.every;
+    every = longest === null ? { shortest } : { shortest, longest };
+    flags.every = longest === null ? timeText(shortest) : `${timeText(shortest)}-${timeText(longest)}`;
+  }
+  return {
+    flags,
+    lead: saved.lead,
+    options: {
+      mode,
+      effort: saved.effort ?? undefined,
+      fallback: saved.fallback ?? undefined,
+      worker: saved.worker ?? undefined,
+      workers,
+      sandbox,
+      network,
+      judge: saved.judge ?? undefined,
+      maxTasks,
+      segments,
+      speed,
+      memory,
+      search,
+      limits: roundLimits({ limits, rounds: false }).limits,
+      timeCounts,
+      maxRounds: limits.rounds ?? undefined,
+      every,
+    },
+  };
+}
+
 // The options a timer loop's rounds read afresh, each with the flag that gives it (release 13a plan, part 2a; its C1).
 const AFRESH = {
   lead: "lead", fallback: "fallback", worker: "worker", judge: "judge", workers: "workers", effort: "effort", maxTasks: "max-tasks",
@@ -618,7 +664,7 @@ export function costAloneRefusal(
 
 // The settings a timer loop's round runs under (release 13a plan, part 2a; its C2 and R9): the file's as they are now, with
 // the seven safety options handed over laid over them, so all that reads the settings gets the loop's. A null, also one of
-// the sandbox's three limits, takes the file's entry away. savedOptions wrote them; this is the one place that reads them.
+// the sandbox's three limits, takes the file's entry away. savedOptions wrote them; savedLaunch reads the four that are options.
 export function roundSettings(settings: Settings, options: SafetyOptions): Settings {
   const { mode, sandbox, network, allowedSites, sandboxLimits: limits, dangerousCommands, timeCounts } = options;
   const { sandboxLimits: _limits, dangerousCommands: _rules, ...rest } = settings;
