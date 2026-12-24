@@ -1,5 +1,5 @@
 import { type LimitKind, UNITS_PER_DOLLAR } from "./budget.js";
-import { dollars, FLAG_NAMES, parseRequests, parseTime, timeText, timeUsed } from "./budgetText.js";
+import { cents, dollars, FLAG_NAMES, parseRequests, parseTime, timeText, timeUsed } from "./budgetText.js";
 
 // The words of the loops (release 13a plan, step 1): every line of the plan's section 4 that is not a README sentence,
 // W1 to W59, W68 to W73, W78, W79 and W81, copied as written; and the parsers of --max-rounds and --every. The lines
@@ -196,12 +196,13 @@ export const nothingLeft = (name: string, limit: LoopLimit, used: string, max: s
   `such as tachi loop resume ${name} ${LIMIT_FLAGS[limit]} ${example}.`;
 
 // Those figures for one limit, from amounts as its flag's parser gives them (counts, milliseconds, units of a dollar).
-// The example is what was used plus the limit again, rounded up to the unit the used figure is shown in (answers.md
-// items 108 a and 192), and never above the largest value the parser takes.
+// The example is the used figure as shown plus the limit again, rounded up to the unit that figure is shown in
+// (answers.md items 108 a, 192 and 203), and never above the largest value the parser takes.
 export function limitFigures(limit: LoopLimit, used: number, max: number): { used: string; max: string; example: string } {
   // Time by timeUsed's rule (src/core/budgetText.ts): to the minute when the limit is whole minutes, else to the second.
   const unit = BigInt({ rounds: 1, requests: 1, time: max % 60_000 === 0 ? 60_000 : 1000, cost: UNITS_PER_DOLLAR / 100 }[limit]);
-  const sum = (BigInt(used) + BigInt(max) + unit - 1n) / unit;
+  const shown = limit === "cost" ? cents(used) : BigInt(used) / unit;
+  const sum = shown + (BigInt(max) + unit - 1n) / unit;
   const largest = BigInt(Number.MAX_SAFE_INTEGER) / unit;
   const example = Number((sum < largest ? sum : largest) * unit);
   if (limit === "time") return { used: timeUsed(used, max).text, max: timeText(max), example: timeText(example) };

@@ -29,7 +29,7 @@ export function timeUsed(used: number, max: number | undefined): { text: string;
 
 // Dollars with two decimals, as the status line writes them, rounded to the nearest cent with a half cent going up (as
 // toFixed does), worked from the controller's whole units so no fraction can drift.
-function cents(units: number): bigint {
+export function cents(units: number): bigint {
   const u = BigInt(UNITS_PER_DOLLAR);
   return (BigInt(units) * 200n + u) / (2n * u);
 }

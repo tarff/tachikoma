@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { jsonLine } from "../../src/clilib.js";
 import { UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { FLAG_NAMES, parseCost, parseRequests, parseTime } from "../../src/core/budgetText.js";
+import { usedUp } from "../../src/core/loopRules.js";
 import * as T from "../../src/core/loopText.js";
 
 // Release 13a plan, step 1: every line of the plan's section 4 that is not a README sentence (W1 to W59, W68 to W73,
@@ -354,17 +355,49 @@ describe("loopText: the figures of a limit with nothing left (W35)", () => {
     check("cost", 200 * CENT, 200 * CENT, { used: "$2.00", max: "$2.00", example: "4" }, 400 * CENT);
   });
 
-  it("rounds a time up to the minute or the second, whichever the used time is shown in", () => {
-    check("time", 30 * MIN + 1, 30 * MIN, { used: "30m", max: "30m", example: "1h1m" }, 61 * MIN);
-    check("time", 30 * MIN + 5000, 30 * MIN, { used: "30m", max: "30m", example: "1h1m" }, 61 * MIN);
+  it("counts the used time as it is shown, to the minute or the second", () => {
+    check("time", 30 * MIN + 200, 30 * MIN, { used: "30m", max: "30m", example: "1h" }, HOUR);
+    check("time", 31 * MIN - 1, 30 * MIN, { used: "30m", max: "30m", example: "1h" }, HOUR);
+    check("time", 31 * MIN, 30 * MIN, { used: "31m", max: "30m", example: "1h1m" }, 61 * MIN);
     check("time", 90_000, 90_000, { used: "1m30s", max: "1m30s", example: "3m" }, 3 * MIN);
-    check("time", 90_001, 90_000, { used: "1m30s", max: "1m30s", example: "3m1s" }, 181_000);
+    check("time", 90_999, 90_000, { used: "1m30s", max: "1m30s", example: "3m" }, 3 * MIN);
+    check("time", 91_000, 90_000, { used: "1m31s", max: "1m30s", example: "3m1s" }, 181_000);
   });
 
-  it("rounds money up to the cent, also where the used figure is shown rounded down", () => {
-    check("cost", 203 * CENT, 200 * CENT, { used: "$2.03", max: "$2.00", example: "4.03" }, 403 * CENT);
-    check("cost", 203 * CENT + 1, 200 * CENT, { used: "$2.03", max: "$2.00", example: "4.04" }, 404 * CENT);
+  it("counts the used money as it is shown, to the cent", () => {
+    check("cost", 500.3 * CENT, 500 * CENT, { used: "$5.00", max: "$5.00", example: "10" }, 1000 * CENT);
+    check("cost", 500.5 * CENT - 1, 500 * CENT, { used: "$5.00", max: "$5.00", example: "10" }, 1000 * CENT);
+    check("cost", 500.5 * CENT, 500 * CENT, { used: "$5.01", max: "$5.00", example: "10.01" }, 1001 * CENT);
     check("cost", 50 * CENT, 40 * CENT, { used: "$0.50", max: "$0.40", example: "0.90" }, 90 * CENT);
+  });
+
+  it("rounds a limit finer than a cent up", () => {
+    check("cost", 500.3 * CENT, 500.3 * CENT, { used: "$5.00", max: "$5.00", example: "10.01" }, 1001 * CENT);
+    check("cost", 0.2 * CENT, 0.2 * CENT, { used: "$0.00", max: "$0.00", example: "0.01" }, CENT);
+  });
+
+  it("gives an example above what was really used and above the limit", () => {
+    const cases: [limit: T.LoopLimit, used: number, max: number][] = [];
+    for (const over of [0, 1, 999, 1000, 1001, MIN - 1, MIN, MIN + 1]) {
+      for (const max of [MIN, 30 * MIN, 1000, 90_000]) cases.push(["time", max + over, max]);
+      // Shown as `<1s` at first; the flag takes whole seconds, so only a record changed by hand holds such a limit.
+      cases.push(["time", 500 + over, 500]);
+    }
+    for (const over of [0, 1, CENT / 2 - 1, CENT / 2, CENT / 2 + 1, CENT - 1, CENT, CENT + 1]) {
+      for (const max of [1, CENT / 2 - 1, CENT / 2, CENT - 1, CENT, CENT + 1, 500 * CENT]) cases.push(["cost", max + over, max]);
+    }
+    for (const over of [0, 1]) cases.push(["rounds", 1 + over, 1], ["requests", 1 + over, 1]);
+    for (const [limit, used, max] of cases) {
+      const amount = parse[limit](T.limitFigures(limit, used, max).example);
+      expect(amount, `${limit}: ${used} of ${max}`).toBeGreaterThan(Math.max(used, max));
+    }
+  });
+
+  it("is never asked about a time shown as `<1m`, as a limit in whole minutes is not used up then", () => {
+    const used = { units: 0, requests: 0, rounds: 0 };
+    expect(usedUp({ time: MIN }, { ...used, time: MIN - 1 })).toBeUndefined();
+    expect(usedUp({ time: MIN }, { ...used, time: MIN })).toBe("time");
+    check("time", MIN, MIN, { used: "1m", max: "1m", example: "2m" }, 2 * MIN);
   });
 
   it("gives the largest value the flag takes when the sum is above it", () => {
