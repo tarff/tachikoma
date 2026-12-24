@@ -28,7 +28,10 @@ import { onPath, system32 } from "../../src/exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
-import { cannot, Session, type SessionOptions } from "../../src/core/session.js";
+import { inLoop, type LoopContext } from "../../src/core/loopContext.js";
+import { Ledger } from "../../src/core/loopLedger.js";
+import { checkFailedPrompt } from "../../src/core/loopText.js";
+import { cannot, type Ended, Session, type SessionOptions } from "../../src/core/session.js";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
 import { REWIND_WORDS } from "../../src/core/rewindWords.js";
@@ -43,7 +46,7 @@ import { INCOMPLETE, listSessions, openSession, RESTORES } from "../../src/core/
 import { CANCELLED, INSTRUCTIONS } from "../../src/core/shorten.js";
 import { Stats } from "../../src/core/stats.js";
 import { readTranscript, sessionPaths, Transcript } from "../../src/core/transcript.js";
-import type { CompletionRequest, Message, Provider, Setup, Turn } from "../../src/core/types.js";
+import type { CompletionRequest, Message, Part, Provider, Setup, Turn } from "../../src/core/types.js";
 import type { TodoItem } from "../../src/tools/todo.js";
 import { connect, type Palace } from "../../src/memory/client.js";
 import { tryLock } from "../../src/memory/oslock.js";
@@ -69,6 +72,7 @@ import { readKeybindings } from "../../src/keybindings.js";
 import { History } from "../../src/tui/history.js";
 import { AnthropicProvider } from "../../src/providers/anthropic.js";
 import { LocalServers } from "../../src/providers/localServers.js";
+import { Meter } from "../../src/providers/metered.js";
 import { listModels, type ModelGroup, serverAddresses } from "../../src/providers/models.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { createProvider } from "../../src/providers/registry.js";
@@ -92,6 +96,7 @@ import { SEARCH_WORDS } from "../../src/search/words.js";
 import { searchCodeTool } from "../../src/tools/searchCode.js";
 import { type Loaded, readSettings, type Settings, settingsDir, shownFile } from "../../src/settings.js";
 import { App, type AppProps } from "../../src/tui/App.js";
+import type { LoopWindow } from "../../src/tui/app/queue.js";
 import { Bindings, type Context, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
 import { Clipboard, type Reader, readImage } from "../../src/tui/clipboard.js";
 import { asBlock } from "../../src/tui/describe.js";
@@ -493,6 +498,7 @@ async function mount(
   const copies: string[] = [];
   const write = (s: string) => copies.push(Buffer.from(s.slice(7, -1), "base64").toString("utf8")); // 7: ESC ] 52 ; c ;
   const run = opts.run === undefined ? async () => {} : opts.run;
+  let loopWindow!: LoopWindow; // what the window hands a loop (release 13a plan, part 2c, piece 3a)
   const tree = (
     <App
       session={session}
@@ -530,6 +536,9 @@ async function mount(
       bindAsk={(fn) => {
         ask = fn;
       }}
+      bindLoop={(w) => {
+        loopWindow = w;
+      }}
       screen={screen}
       fullPossible={opts.fullPossible ?? true}
       mouse={mouse}
@@ -564,7 +573,7 @@ async function mount(
   app.stdout.emit("resize");
   if (opened) session.load(opened.conversation); // once the App listens, as cli.tsx loads it
   await tick();
-  return { app, session, ctx, bus, tasks, historyFile, sessions, mouse, copies, gate, pictures, hooks, mcp, data, ask: (...a: Parameters<Ask>) => ask(...a) };
+  return { app, session, ctx, bus, tasks, historyFile, sessions, mouse, copies, gate, pictures, hooks, mcp, data, ask: (...a: Parameters<Ask>) => ask(...a), window: () => loopWindow };
 }
 
 async function type(app: ReturnType<typeof render>, text: string) {
@@ -22449,5 +22458,261 @@ describe("the window with a llamacpp lead and the stand-in llama.cpp server", ()
     expect(app.lastFrame()).not.toContain("llamacpp:");
     expect(p.starts()).toEqual([]);
     expect(p.servers.started).toEqual([]);
+  });
+});
+
+// Release 13a plan, part 2c, piece 3a (its D4 and D17): a turn sent for a loop from parts already made, through the
+// window's hand-over (App.tsx, bindLoop), how each turn or command sent through it says it went, and that nothing
+// ordinary the window starts by itself is a loop's. Every limit and count below is a test fixture, not a setting.
+describe("the window's hand-over to a loop", { timeout: 30_000 }, () => {
+  const BACK = "Your words are back in the prompt box.";
+  const NOTE = checkFailedPrompt("npm test", { code: 1 }, "1 test failed");
+  const parts: Part[] = [{ type: "text", text: NOTE, from: "note" }];
+  const words = (text: string) => ({ text, spans: [] });
+  const ended = (how?: Ended, stopped = false) => ({ is: "ended", ended: how, stopped });
+  // A UserPromptSubmit hook, its runs stood in (configRuns), that answers each prompt as given.
+  const submitHook = (answer?: object) => ({
+    hooks: [configHook({ event: "UserPromptSubmit" })],
+    runs: configRuns(() => ran(answer ? JSON.stringify(answer) : ""), ["UserPromptSubmit"]),
+  });
+  const BLOCK = { decision: "block", reason: "not yet" };
+  // A loop's context on a budget of its own, `rows` the kinds of row its ledger wrote, and a model whose requests go
+  // through a real meter on that budget, the network a stand-in function.
+  function loop(blocked = false) {
+    const budget = new Budget();
+    const rows: string[] = [];
+    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    if (blocked) ledger.block("free");
+    const context: LoopContext = { kind: "until", ledger, budget };
+    const metered = (model: Provider): Provider => {
+      const meter = new Meter(budget, "openrouter:some/model", (async () => new Response("{}")) as typeof fetch);
+      return {
+        id: meter.provider,
+        complete: (req) =>
+          meter.run(req, async ({ signal }) => {
+            await meter.fetch("https://api.test/v1", { signal: signal! });
+            return model.complete(req);
+          }),
+      };
+    };
+    return { budget, rows, context, metered };
+  }
+
+  it("loop parts: a turn from parts reaches the model as Tachikoma's note alone, runs no UserPromptSubmit hook and shows no prompt", async () => {
+    const { hooks, runs } = submitHook();
+    const lead = new FakeProvider("a", [reply("on it")]);
+    const { app, window, session } = await mount([], { lead, hooks });
+    expect(await window().sendParts(parts)).toEqual(ended());
+    await until(app, "on it");
+    expect(lead.seen[0]!.at(-1)!.parts).toEqual(parts);
+    expect([runs, session.prompts]).toEqual([[], []]);
+    expect(app.lastFrame()).not.toContain("npm test");
+  });
+
+  it("loop parts: a turn from parts shows the working line and leaves the window free after it", async () => {
+    const lead = new Held("fake:a");
+    const { app, window } = await mount([], { lead });
+    const sending = window().sendParts(parts);
+    await until(app, "Working");
+    await press(app, "mine", "\r"); // waits, as during any turn
+    expect(app.lastFrame()).toContain("↑ to edit queued messages");
+    lead.answer("one");
+    expect(await sending).toEqual(ended());
+    await gone(app, "Esc to stop");
+    expect(lead.asked).toHaveLength(1); // whoever sent the parts says what goes next
+  });
+
+  it("loop parts: says a turn was stopped by its own stop, from parts and typed", async () => {
+    const { app, window } = await mount([], { lead: hanging() });
+    for (const send of [() => window().sendParts(parts), () => window().perform(words("hello"))]) {
+      const sending = send();
+      await until(app, "Esc to stop");
+      await press(app, "\u001b");
+      expect(await sending).toEqual(ended(undefined, true));
+      await gone(app, "Esc to stop");
+    }
+  });
+
+  it("loop parts: says a hook blocked a typed prompt, and that a typed skill did not run", async () => {
+    const { hooks } = submitHook(BLOCK);
+    const blocked = await mount([], { hooks });
+    expect(await blocked.window().perform(words("hello"))).toEqual(ended({ blocked: "not yet" }));
+    const home = tempDir("tachi-skills-home-");
+    const dir = path.join(home, ".tachikoma", "skills", "shelly");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "SKILL.md"), "---\nname: shelly\ndescription: d\nshell: zsh\n---\n!`echo hi`\n");
+    const skill = await mount([], { skills: { home } });
+    const line = "Skill shelly has `shell: zsh` in frontmatter, but a skill's commands run only in bash or powershell";
+    expect(await skill.window().perform(words("/shelly now"))).toEqual(ended({ unexpanded: line }));
+  });
+
+  it("loop parts: says a list was opened, and that a command that only spoke is done", async () => {
+    const { app, window } = await mount([], { models: [{ provider: "fake", models: ["a", "c"] }] });
+    expect(await window().perform(words("/tasks"))).toEqual(ended());
+    expect(await window().perform(words("/model"))).toEqual({ is: "list" });
+    await until(app, "fake:c");
+    await press(app, "\u001b");
+  });
+
+  it("loop parts: says a send that threw could not complete, its error said once", async () => {
+    const { app, window, session } = await mount([reply("after")]);
+    const broken = new Error("the send broke");
+    for (const [n, send] of [() => window().sendParts(parts), () => window().perform(words("hello"))].entries()) {
+      vi.spyOn(session, "send").mockRejectedValueOnce(broken);
+      expect(await send()).toEqual({ is: "threw", error: broken });
+      const said = () => app.lastFrame()!.split("the send broke").length - 1;
+      await waitFor(() => said() > n);
+      await tick();
+      expect(said()).toBe(n + 1);
+    }
+    await type(app, "go on"); // the window is free again
+    await until(app, "after");
+  });
+
+  it("loop parts: a refused turn from parts leaves the prompt box empty and a message queued behind it in the queue", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const lead = new Held("fake:a");
+    const { app, window } = await mount([], { lead, budget });
+    const first = window().sendParts(parts);
+    await until(app, "Esc to stop");
+    await press(app, "mine", "\r");
+    budget.takeRequest();
+    lead.answer("one");
+    expect(await first).toEqual(ended());
+    expect(await window().sendParts(parts)).toEqual(ended({ limit: "requests", unsent: true }));
+    await tick();
+    expect(app.lastFrame()).toMatch(/\nmine\n─{100}\n›\n─{100}\n↑ to edit queued messages\n/);
+    expect(app.lastFrame()).not.toContain(BACK);
+    expect(app.lastFrame()).not.toContain("npm test");
+    expect(lead.asked).toHaveLength(1);
+  });
+
+  it("loop parts: a turn from parts a limit ends was not stopped by its own stop", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const { app, window } = await mount([], { lead: new Held("fake:a"), budget });
+    const sending = window().sendParts(parts);
+    await until(app, "Esc to stop");
+    budget.settle({ units: UNITS_PER_DOLLAR });
+    expect(await sending).toEqual(ended({ limit: "cost" }));
+  });
+
+  it("loop parts: a turn from parts leaves a finished subagent in the panel, which the user's next turn clears", async () => {
+    const lead = new FakeProvider("a", [reply("read it"), reply("on it"), reply("yours")]);
+    const { app, window, tasks } = await mount([], { lead, worker: new FakeProvider("w", [reply("found")]) });
+    tasks.start("find x", { background: true });
+    await until(app, "read it");
+    await window().sendParts(parts);
+    await until(app, "on it");
+    await tick();
+    expect(app.lastFrame()).toContain("✓ t1 find x");
+    await type(app, "mine");
+    await until(app, "yours");
+    expect(app.lastFrame()).not.toContain("✓ t1 find x");
+  });
+
+  it("loop parts: a typed prompt a hook blocks still comes back into the box with its picture and the message queued behind it", async () => {
+    let answer!: (r: Ran) => void;
+    const runs = configRuns(() => new Promise<Ran>((r) => (answer = r)), ["UserPromptSubmit"]);
+    const pictures = new Pictures();
+    const { app, session } = await mount([], { pictures, hooks: [configHook({ event: "UserPromptSubmit" })] });
+    await press(app, "look at ", process.platform === "win32" ? "\u001bv" : "\u0016"); // chat:imagePaste
+    pictures.set(1, { mediaType: "image/png", data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) });
+    await press(app, "\r");
+    await waitFor(() => runs.length === 1);
+    await press(app, "second", "\r");
+    answer(ran(JSON.stringify(BLOCK)));
+    await until(app, BACK);
+    expect(app.lastFrame()).toMatch(/› look at \[Image #1\]\n\s*second\n/);
+    expect(app.lastFrame()!.split(BACK)).toHaveLength(2);
+    expect([session.messages, pictures.sent(1), runs.length]).toEqual([[], false, 1]);
+  });
+
+  it("loop parts: the next queued message still goes after a typed turn that threw, and after a closed model list", async () => {
+    const { lead, fake, release } = gated([reply("r1"), reply("r2"), reply("r3")]);
+    const { app, session } = await mount([], { lead, models: [{ provider: "fake", models: ["a", "c"] }] });
+    await type(app, "one");
+    await until(app, "Esc to stop");
+    await press(app, "/tasks", "\r", "two", "\r", "/model", "\r", "three", "\r");
+    const send = session.send.bind(session);
+    vi.spyOn(session, "send").mockImplementationOnce(async () => {
+      throw new Error("the send broke");
+    }).mockImplementation(send);
+    release();
+    await until(app, "the send broke");
+    await until(app, "fake:c");
+    await tick();
+    expect(prompts(session)).toEqual(["one"]);
+    await press(app, "\u001b");
+    await until(app, "r2");
+    expect(prompts(session)).toEqual(["one", "three"]);
+    expect(fake.seen).toHaveLength(2);
+  });
+
+  it("loop parts: a turn from parts sent inside a loop's context is that loop's request", async () => {
+    const { budget, rows, context, metered } = loop();
+    const { window } = await mount([], { lead: metered(new FakeProvider("a", [reply("on it")])), budget });
+    expect(await inLoop(context, () => window().sendParts(parts))).toEqual(ended());
+    expect(rows).toEqual(["sent", "settled"]);
+  });
+
+  // What the window starts by itself when something changes inside a loop's context: never the loop's, and so never
+  // refused by its ledger, blocked here in the second run of each.
+  describe.each([["", false], [", its ledger blocked", true]])("inside a loop's context%s", (_name, blocked) => {
+    it("loop parts: a queued message a task's change starts is not the loop's", async () => {
+      const { budget, rows, context, metered } = loop(blocked);
+      const held = new Held("fake:a");
+      const { app, window, tasks } = await mount([], { lead: metered(held), budget, worker: new Held("fake:w") });
+      const first = window().sendParts(parts);
+      await until(app, "Esc to stop");
+      await press(app, "mine", "\r");
+      held.answer("one");
+      await first;
+      inLoop(context, () => tasks.start("find x", { background: true }));
+      await waitFor(() => held.asked.length === 2);
+      held.answer("yours");
+      await until(app, "yours");
+      expect(held.asked[1]!.messages.at(-1)!.parts).toEqual([{ type: "text", text: "mine" }]);
+      expect([rows, budget.snapshot().requests.used]).toEqual([[], 2]);
+    });
+
+    it("loop parts: a turn of the background answers waiting is not the loop's", async () => {
+      const { budget, rows, context, metered } = loop(blocked);
+      const worker = new Held("fake:w");
+      const lead = new FakeProvider("a", [reply("read it")]);
+      const { app, tasks } = await mount([], { lead: metered(lead), budget, worker });
+      inLoop(context, () => tasks.start("find x", { background: true }));
+      await waitFor(() => worker.asked.length === 1);
+      worker.answer("found");
+      await until(app, "read it");
+      expect([rows, lead.seen.length, budget.snapshot().requests.used]).toEqual([[], 1, 1]);
+    });
+
+    it("loop parts: the draft of an accepted offer of a skill is not the loop's", async () => {
+      const { budget, rows, context, metered } = loop(blocked);
+      const lead = new FakeProvider("a", [reply('---\nname: "read-right"\ndescription: "d"\n---\n\n1. List first.')]);
+      const { app, bus } = await mount([], { lead: metered(lead), budget, offers: true });
+      const kept = { failed: { name: "read_file", input: {} }, error: "ENOENT", lessons: [] };
+      inLoop(context, () => bus.emit("offer", { reason: "reading the right file", kept, live: () => true }));
+      await until(app, "This could be a skill: reading the right file. Draft it? [y/n]");
+      await press(app, "y");
+      await until(app, "1. List first.");
+      expect([rows, budget.snapshot().requests.used]).toEqual([[], 1]);
+    });
+
+    it("loop parts: a message whose Enter is read there is not the loop's, nor is the one queued behind it", async () => {
+      const { budget, rows, context, metered } = loop(blocked);
+      const held = new Held("fake:a");
+      const { app } = await mount([], { lead: metered(held), budget });
+      await press(app, "one");
+      inLoop(context, () => app.stdin.write("\r"));
+      await until(app, "Esc to stop");
+      await press(app, "two", "\r");
+      held.answer("r1");
+      await waitFor(() => held.asked.length === 2);
+      held.answer("r2");
+      await until(app, "r2");
+      expect([rows, budget.snapshot().requests.used]).toEqual([[], 2]);
+    });
   });
 });
