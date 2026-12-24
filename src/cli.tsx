@@ -88,7 +88,7 @@ import { Bus } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
-import { countRounds, listLoops, loopArgs, type TakenOver, takeOver } from "./core/loopCommand.js";
+import { countRounds, listLoops, loopArgs, repairRefusal, type TakenOver, takeOver } from "./core/loopCommand.js";
 import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
@@ -133,7 +133,7 @@ import { sandboxCommand } from "./sandbox/image.js";
 import { ignoresCase } from "./sandbox/mounts.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { startWriterBox, writerFits } from "./sandbox/writerBox.js";
-import { endWriters, keptCopies, recoverWriters } from "./sandbox/writerCopy.js";
+import { endWriters, keptCopies, recoverWriters, type Repaired } from "./sandbox/writerCopy.js";
 import { answerFor, saveAnswer } from "./search/asked.js";
 import { findCard, isInstalled } from "./search/install.js";
 import { launch as searchLaunch, needsCard } from "./search/launch.js";
@@ -743,8 +743,6 @@ if (chosen !== undefined) {
   const got = openSaved(sessions, chosen, { fork: parsed["fork-session"] === true, loop: carried?.loop.start.id });
   if ("problem" in got) fail(visible(got.problem));
   saved = got;
-  // Piece 21 goes on from here: before that, the exit's removal of a copy (dropOnExit, below) must not be set up for a kept one.
-  if (carried && sandbox === "copy") fail(LOOP_USAGE);
 }
 
 // The launch's one budget controller (release 12a plan, step 13), made from the limits and how time counts before any
@@ -908,15 +906,23 @@ const looped = loop ?? round; // for what a loop and a timer loop's round do ali
 // Copy mode's copy is removed when the launch ends before the session starts, however it ends (clilib.ts, dropOnExit).
 // From the image's steps until the box has started, Ctrl-C, with raw mode off, ends the launch through process.exit, so
 // the exit handlers remove the copy and any box already started (executor.ts); at the instruction files' question, it
-// is read as a key, and exits the same way (askAtStart).
-const keepCopy = sandbox === "copy" ? dropOnExit(path.join(dataDir(), "copies", sessionId)) : undefined;
+// is read as a key, and exits the same way (askAtStart). Never for a loop carried on: its kept copy holds the loop's work and
+// the user's edits, and the removal is of the whole folder (release 13a, part 2b, piece 21).
+const keepCopy = sandbox === "copy" && !carried ? dropOnExit(path.join(dataDir(), "copies", sessionId)) : undefined;
 // Release 12b plan, step 31 (choice 10): before the sandbox is set up, whose set-up can already make the project's
 // .tachikoma, and before anything else writes to the project, the writer copies of sessions that have ended are settled,
 // a merge a crash cut short undone first (writerCopy.ts, recoverWriters), whether or not this launch has a sandbox. The
 // launch waits for it. W78, while another process holds a lock it waits for, is said at once, grey, as the launch's own
 // lines before the window are. What it did (W79, W80) is said on stderr with -p, and in the window under the start-up
 // box, as the sandbox's lines are. A recovery that fails says nothing, and leaves the copies for a later launch.
-const recovered = await recoverWriters({ data, say: (line) => console.error(gray(line)) }).then((r) => r.lines).catch(() => [] as string[]);
+// A loop carried on in its kept copy goes on only when the recovery answers that this copy is clear of a merge cut short: one
+// that fails, or gives no answer, refuses it too (release 13a, part 2b, piece 21).
+const owns = carried && sandbox === "copy" ? sessionId : undefined;
+const repaired = await recoverWriters({ data, say: (line) => console.error(gray(line)), ...(owns !== undefined && { owns }) })
+  .catch((err: unknown): Repaired => ({ lines: [], loop: { kind: "unknown", error: errorText(err) } }));
+const notClear = owns === undefined ? undefined : repairRefusal(owns, { loop: { kind: "outstanding" }, ...repaired });
+if (notClear) fail(notClear.map((line) => visible(line)).join("\n"));
+const recovered = repaired.lines;
 if (!interactive) for (const line of recovered) console.error(gray(line));
 if (sandbox !== "off") {
   const stop = new AbortController();
@@ -931,7 +937,8 @@ if (sandbox !== "off") {
     note: (line: string) => console.error(styleText("gray", line, { stream: process.stderr })),
     signal: stop.signal,
   };
-  const got = await sandboxReady(root, io, sandbox === "copy" ? { session: sessionId } : undefined);
+  const its = carried ? { loop: sessionId, loops: loopsDir(root, data) } : { session: sessionId };
+  const got = await sandboxReady(root, io, sandbox === "copy" ? its : undefined);
   process.off("SIGINT", onInt);
   if ("exit" in got) process.exit(got.exit);
   ready = got;

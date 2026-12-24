@@ -17,19 +17,20 @@ import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockF
 import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
-  LOOP_USAGE, loopFinished, loopNotStarted, NEEDS_COMMAND,
+  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, keptCopyOf, LOOP_IN_PRINT,
+  LOOP_USAGE, loopFinished, loopNotStarted, mergeOutstanding, mergeUnchecked, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
-import { mergeUnderWay } from "../src/core/writerText.js";
+import { mergeUnderWay, mergeUndone } from "../src/core/writerText.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
 import { inMergeLock } from "../src/sandbox/mergeLock.js";
+import { startLog } from "../src/sandbox/mergeLog.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
@@ -1678,9 +1679,9 @@ describe("tachi loop", { timeout: 60_000 }, () => {
   });
 });
 
-// `tachi loop resume <name>` (release 13a, part 2b, pieces 18 to 20a). An until-done loop with the sandbox off runs again, from round
-// 1 and with its first prompt as it was until piece 20b, so nothing here looks at either. One in copy mode ends with the usage line
-// once its conversation is open, which piece 21 changes, and a timer loop once it has been taken over, which piece 25 does.
+// `tachi loop resume <name>` (release 13a, part 2b, pieces 18 to 21). An until-done loop with the sandbox off, or in copy mode, runs
+// again from its own round, its first prompt with the approved sentences around it. A timer loop ends with the usage line once it
+// has been taken over, which piece 25 changes.
 describe("tachi loop resume", { timeout: 60_000 }, () => {
   const NOT_BUILT = [1, "", `${LOOP_USAGE}\n`];
   const answer = async (r: Run) => [await r.closed, r.stdout(), r.stderr()];
@@ -1776,6 +1777,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const h = await harness();
     const { id, conversation } = await outOfRounds(h, [1, 1, 0]);
     writeFileSync(path.join(h.proj, "notes.txt"), "edited meanwhile\n");
+    blocked(path.join(h.data, "writers")); // the merge repair fails, which is no matter without a copy
     const r = h.resume([id, "--max-rounds", "3"]);
     expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]);
     expect(lines(r.stderr())).toEqual([...goesOn(id, 3), failed(2, 3, 1), checkLine(3, 3, "passed")]);
@@ -1880,19 +1882,108 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([files(), h.sent.length]).toEqual([before, 1]);
   });
 
-  // The kept copy, with an edit of the user's in it, is what a launch that ends before its session removes (answers.md item 234).
-  it("resume: copy mode is not built yet, and the kept copy stays", async () => {
-    const h = await harness();
-    boxCheck(h, 1);
+  // An until-done loop in copy mode with its one round used up, and an edit of the user's in the copy it left. `left`: everything
+  // of the copy, each file with its bytes and its time, and the loop's record and conversation.
+  const copyOutOfRounds = async (h: Harness, ...codes: number[]) => {
+    boxCheck(h, 1, ...codes);
     expect(await h.tachi([...LEAD, "--sandbox", "copy", "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]).closed).toBe(3);
     const { id } = left(h);
     const copy = path.join(h.data, "copies", id);
     writeFileSync(path.join(copy, "work", "mine.txt"), "an edit\n");
-    const kept = () => readdirSync(copy, { recursive: true, withFileTypes: true })
-      .map((e) => [path.join(e.parentPath, e.name), e.isFile() && readFileSync(path.join(e.parentPath, e.name), "utf8")]);
-    const before = [kept(), rowsOf(h, id), h.calls()];
-    expect(await answer(h.resume([id, "--max-rounds", "2"]))).toEqual(NOT_BUILT);
-    expect([kept(), rowsOf(h, id), h.calls()]).toEqual(before);
+    const tree = () => [copy, ...readdirSync(copy, { recursive: true }).map((name) => path.join(copy, name as string))].map((file) => {
+      const { ino, mtimeMs } = statSync(file);
+      return statSync(file).isFile() ? [file, ino, mtimeMs, readFileSync(file, "latin1")] : [file, ino];
+    });
+    const texts = () => [recordFile(recordFolder(loops(h), id)), path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`)].map((file) => readFileSync(file, "utf8"));
+    const asked = h.calls().length;
+    return { id, copy, tree, left: () => [tree(), ...texts()], calls: () => h.calls().slice(asked) };
+  };
+  // A writer's folder of this loop's, whose process is gone, with this record.
+  const writerOf = (h: Harness, id: string, name: string, record: string) => {
+    const folder = path.join(h.data, "writers", id, name);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "record.json"), record);
+    return folder;
+  };
+
+  it("resume: copy mode", async () => {
+    const h = await harness();
+    const { id, tree, calls } = await copyOutOfRounds(h, 1, 0);
+    const [before, box] = [tree(), `tachikoma-loop-${id}`];
+    const r = h.resume([id, "--max-rounds", "5"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]);
+    expect(lines(r.stderr())).toEqual([
+      "Starting the sandbox...", expect.stringContaining(`${keptCopyOf(h.proj)}, network `), ...goesOn(id, 5),
+      failed(2, 5, 1), checkLine(3, 5, "passed"), `Changes kept for review: tachi review ${id}`,
+    ]);
+    // The container an earlier run may have left goes first, by the name the new one then has; the copy has its repository already.
+    const [rm, run] = [calls().findIndex((c) => c[0] === "rm" && c.includes(box)), calls().findIndex((c) => c[0] === "run")];
+    expect([calls()[rm], calls()[run]!.slice(calls()[run]!.indexOf("--name")).slice(0, 2)]).toEqual([["rm", "-f", box], ["--name", box]]);
+    expect(rm).toBeLessThan(run);
+    expect(calls().filter((c) => c[0] === "run" || c.includes("git"))).toHaveLength(1);
+    expect([tree(), copies(h), records(h), readdirSync(h.proj)]).toEqual([before, [id], [], ["notes.txt"]]); // the same folder, with the edit
+    // Nothing but the loop changes the copy, so the model is not told that files may have changed.
+    const [, second, third] = h.sent as [Request, Request, Request];
+    const parts = (sandbox: "off" | "copy") => carriedOnPrompt("fix it", sandbox).map((part) => (part as { text: string }).text.trim());
+    for (const words of parts("copy")) expect(lastText(second)).toContain(words);
+    expect(lastText(second)).not.toContain(parts("off")[2]);
+    expect([lastText(third).includes("check 2 has run"), h.sent.length]).toEqual([true, 3]);
+  });
+
+  // A launch that ends before its session removes the copy it made; the kept one is the only place of the loop's work and the user's
+  // edits (answers.md item 234).
+  it("resume: copy mode, Docker fails and the kept copy stays", async () => {
+    const h = await harness();
+    const loop = await copyOutOfRounds(h);
+    const before = loop.left();
+    h.box("hold-start");
+    h.box("start", "fail");
+    const r = h.resume([loop.id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout()]).toEqual([1, ""]);
+    expect(lines(r.stderr())).toEqual(["Starting the sandbox...", expect.stringContaining("made-up failure.")]);
+    expect([loop.left(), copies(h), h.sent.length]).toEqual([before, [loop.id], 1]);
+    expect(loop.calls()).toContainEqual(["start begun"]);
+  });
+
+  it("resume: copy mode, a merge cut short is undone first, and said", async () => {
+    const h = await harness();
+    const { id, copy } = await copyOutOfRounds(h, 0);
+    const work = path.join(copy, "work");
+    const writer = writerOf(h, id, "t1", JSON.stringify({ id: "t1", description: "helps", pid: process.pid, to: work, copy: id }));
+    await startLog(writer, 1, { target: work, backups: path.join(h.top, "backups") });
+    const r = h.resume([id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    expect(lines(r.stderr()).slice(0, 2)).toEqual([mergeUndone("t1", work), "Starting the sandbox..."]);
+  });
+
+  // The loop does not go on unless the repair says that its copy is clear, and Docker is then not asked for a box.
+  it("resume: copy mode, the merge repair cannot tell", async () => {
+    const h = await harness();
+    const loop = await copyOutOfRounds(h);
+    const writer = writerOf(h, loop.id, "t1\u202e", "{");
+    const before = loop.left();
+    const error = `${path.join(writer, "record.json")} is not valid JSON: line 1, column 2`;
+    expect(await answer(h.resume([loop.id, "--max-rounds", "2"]))).toEqual([1, "", `${visible(mergeUnchecked(loop.id, error))}\n`]);
+    expect([loop.left(), loop.calls(), h.sent.length]).toEqual([before, [], 1]);
+  });
+
+  // The repair itself made to fail, as nothing here can from outside.
+  it.each([
+    ["throws", 'throw new Error("made-up failure")', (id: string) => mergeUnchecked(id, "made-up failure")],
+    ["gives no answer", "return { lines: [] }", mergeOutstanding],
+  ])("resume: copy mode, the merge repair %s", async (_what, body, line) => {
+    const h = await harness();
+    const loop = await copyOutOfRounds(h);
+    const before = loop.left();
+    const [real, broken] = ["export async function recoverWriters(", `export async function recoverWriters() { ${body}; }\nasync function real(`];
+    const hooks = `export async function load(url, context, next) {
+      const got = await next(url, context);
+      if (!url.endsWith("/sandbox/writerCopy.js")) return got;
+      return { ...got, source: String(got.source).replace(${JSON.stringify(real)}, ${JSON.stringify(broken)}) };
+    }`;
+    const module = imported(`import { register } from "node:module"; register(${JSON.stringify(imported(hooks))});`);
+    expect(await answer(h.resume([loop.id, "--max-rounds", "2"], { imports: [module] }))).toEqual([1, "", `${line(loop.id)}\n`]);
+    expect([loop.left(), loop.calls(), h.sent.length]).toEqual([before, [], 1]);
   });
 
   // Another model led the conversation last, so the launch would say in it that the loop's own leads again.
