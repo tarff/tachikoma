@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Budget } from "../core/budget.js";
-import { Declined, type PermissionGate } from "../core/permissions.js";
+import { Declined, type Owner, type PermissionGate } from "../core/permissions.js";
 import type { TypedSkill } from "../core/session.js";
 import type { Provider, ToolSpec } from "../core/types.js";
 import type { Executor } from "../exec/executor.js";
@@ -10,6 +10,7 @@ import { type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
 import type { Skill } from "../skills/load.js";
 import { switchOn } from "../skills/paths.js";
+import type { Choosing } from "../skills/models.js";
 import type { Registry } from "../skills/registry.js";
 import { DEFAULT_TIMEOUT } from "./commands.js";
 import { defineTool, type Tool } from "./tool.js";
@@ -68,31 +69,48 @@ const typedSkill = (skill: Skill, args: string, context: () => SkillContext): Ty
 });
 
 // Where a loop's round runs its prompt's skill (release 13a plan-stage2c, D16; core/tasks.ts): the round's own folder as
-// its commands see it, gate and hooks, its box's command runner, none with the sandbox off, when no command may run, and
-// the model it started with.
+// its commands see it, gate and hooks, its box's command runner, none with the sandbox off, when no command may run, the
+// model it started with, the owner its questions name, and what it is told the skill's own model with (models.ts).
 export interface RoundPlace {
   root: string;
   gate: PermissionGate;
   hooks?: Hooks;
   executor?: Executor;
   model: Provider;
+  owner: Owner;
+  picked: (model: Provider) => void;
 }
 export type RoundSkill = (skill: Skill, args: string, place: RoundPlace) => TypedSkill;
 
+// What a round's skill needs of the launch: how a model is made and the dollar-limit check, as a typed skill's (models.ts),
+// and the way to ask the user in the name of the round.
+export interface RoundLaunch extends Pick<Choosing, "make" | "unpriced"> {
+  sessionId: string;
+  ask?: (question: string, owner: Owner) => Promise<boolean>;
+  budget?: Budget;
+}
+
 // The maker of a round's typed skill (D16): the same path as a typed skill's, in the round's place and never the lead's.
-// `launch`: what is the launch's own, read as the skill runs.
-export const roundSkills = (launch: () => { sessionId: string; budget?: Budget }): RoundSkill => (skill, args, place) =>
-  typedSkill(skill, args, () => ({
-    ...launch(),
-    projectDir: place.root,
-    cwd: place.root,
-    effort: place.model.effort ?? "",
-    gate: place.gate,
-    ...(place.hooks && { hooks: place.hooks }),
-    ...(place.executor && { executor: place.executor }),
-    where: place.executor ? "box" : "host",
-    timeout: DEFAULT_TIMEOUT,
-  }));
+// `launch` is read as the skill runs.
+export const roundSkills = (launch: () => RoundLaunch): RoundSkill => (skill, args, place) =>
+  typedSkill(skill, args, () => {
+    const { sessionId, make, unpriced, ask, budget } = launch();
+    return {
+      sessionId,
+      projectDir: place.root,
+      cwd: place.root,
+      effort: place.model.effort ?? "",
+      gate: place.gate,
+      ...(place.hooks && { hooks: place.hooks }),
+      ...(place.executor && { executor: place.executor }),
+      where: place.executor ? "box" : "host",
+      timeout: DEFAULT_TIMEOUT,
+      models: { lead: place.model, make, ...(unpriced && { unpriced }), picked: place.picked },
+      subagent: true,
+      ...(ask && { ask: (question: string) => ask(question, place.owner) }),
+      ...(budget && { budget }),
+    };
+  });
 
 export function skillTool(o: SkillToolOptions): SkillTool {
   const tool = defineTool(

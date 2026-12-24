@@ -1585,11 +1585,12 @@ export class Session {
     // UserPromptExpansion, for a typed command that becomes a prompt, after UserPromptSubmit and before anything the
     // command sets going: a typed skill's commands, or an MCP prompt's fetch, which `supply` makes only once this has
     // let it through (release 10 plan, step 15). Its text for the model goes beside the expanded prompt; a block or a
-    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved.
+    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved. In a subagent, only for the skill a loop's round
+    // was handed (release 13a plan-stage2c, D16).
     const expansion: Part[] = [];
     let unexpanded: Ended | undefined;
     const expanding: Expanding = async (fields) => {
-      if (!words || this.opts.subagent || !hooks) return true;
+      if (!words || (this.opts.subagent && !skill) || !hooks) return true;
       const e = await this.#userPromptExpansion(hooks, { ...fields, prompt: words }, signal);
       if (Array.isArray(e)) expansion.push(...e);
       else unexpanded = e ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)

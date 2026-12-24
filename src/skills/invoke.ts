@@ -15,7 +15,8 @@ import { type Chosen, type Choosing, turnModel } from "./models.js";
 // with -p. `fork`: what a fork skill's subagent needs (step 17). `waiting`: the caller's way to say that, from now until
 // the call it returns is made, it only waits for a subagent, the tool call's when the model started the skill and the
 // turn's when the user typed it (release 12a plan, step 16; A14). No `executor`: no command may run, as in a loop's round
-// with the sandbox off, and a skill that has any is refused (release 13a plan-stage2c, D16).
+// with the sandbox off, and a skill that has any is refused (release 13a plan-stage2c, D16). `subagent`: the skill runs in
+// a subagent of its caller's, that round, so its model's lines and question are in a subagent's words.
 export type Invoking = Omit<Expanding, "skill" | "executor"> & {
   skill: Skill;
   executor?: Executor;
@@ -23,6 +24,7 @@ export type Invoking = Omit<Expanding, "skill" | "executor"> & {
   ask?: (question: string) => Promise<boolean>;
   fork?: Forking;
   waiting?: () => () => void;
+  subagent?: true;
 };
 
 // A fork skill's subagent (release 10 plan, step 17; Q10): started through the subagents' `tasks`, whose `worker` is
@@ -55,7 +57,7 @@ export async function invoke(i: Invoking): Promise<Invoked> {
   // A skill the user typed has its turn's model chosen first, so a question about it comes before its commands run, and
   // a stop there runs none of them. The model's own call keeps the session's model, as in Claude Code.
   const chosen = i.invokedBy === "user" && i.models
-    ? await turnModel({ ...i.models, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal })
+    ? await turnModel({ ...i.models, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, ...(i.subagent && { fork: true }) })
     : { notes: [] };
   if (!chosen) throw new Error("Cancelled"); // as a stop while a command runs (commands.ts)
   const r = await expanded({ ...i, effort: effortOf(chosen, i.effort) });

@@ -98,7 +98,7 @@ import {
   carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
   HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, noLeadNow, recordNotWritten, sandboxStays, savedModelGone,
 } from "./core/loopText.js";
-import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
+import { type Ask, type Owner, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
 import { sessionsDir, sweep } from "./core/sessions.js";
 import { localDate } from "./core/setup.js";
@@ -1376,7 +1376,13 @@ const kit: Kit | undefined =
         kept: leadKeptPlaces.kept,
       }
     : undefined;
-const tasks = new Tasks({
+// The dollar-limit check with a skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead,
+// its fallback, the worker, the judge, and each running or waiting subagent's models.
+const unpricedWith = (spec: string): string | undefined => {
+  const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));
+  return budget.unpriced([spec, ...now, ...tasks.takingPart()]);
+};
+const tasks: Tasks = new Tasks({
   bus,
   max: maxTasks,
   worker: () => worker ?? session.lead,
@@ -1404,7 +1410,13 @@ const tasks = new Tasks({
   claudeProgram,
   env: process.env,
   // A window loop's round whose prompt is a skill (release 13a plan-stage2c, D16).
-  roundSkill: roundSkills(() => ({ sessionId: session.id, budget })),
+  roundSkill: roundSkills(() => ({
+    sessionId: session.id,
+    make: makeNotWorker,
+    unpriced: unpricedWith,
+    ...(interactive && { ask: (question: string, owner: Owner) => ask(question, undefined, owner, true) }),
+    budget,
+  })),
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until
@@ -1457,15 +1469,11 @@ const skill = skillTool({
     timeout: DEFAULT_TIMEOUT,
     // A typed skill's model for its turn (release 10 plan, step 16): the lead now, made as /lead makes one, and the
     // status line's context number for PreModelSwitch, as /lead sends it (step 16's review); and the dollar-limit check
-    // with the skill's model and everyone taking part now (release 12a plan, step 21; A18): the lead, its fallback, the
-    // worker, the judge, and each running or waiting subagent's model and fallback.
+    // (unpricedWith, above).
     models: {
       lead: session.lead, lastReply: session.lastReply, make: makeNotWorker, contextTokens: stats.context,
       effortNow: () => session.effortNow,
-      unpriced: (spec: string) => {
-        const now = [session.lead, session.fallback, tasks.worker, judgeProvider].flatMap((p) => (p ? [p.id] : []));
-        return budget.unpriced([spec, ...now, ...tasks.takingPart()]);
-      },
+      unpriced: unpricedWith,
     },
     // A fork skill's subagent, always waited for with -p (step 17), and the window's question before its model of
     // another provider when the model calls it; none with -p, where nobody can answer.

@@ -276,6 +276,7 @@ export class Tasks {
   // A writer's W71, when it ended without its changes merging, stopped or failed (step 21), said after its own words.
   #unmerged = new Map<string, string>();
   #fallbacks = new Map<string, string>(); // each subagent's fallback, by its id, as it started with it (A18)
+  #skillModels = new Map<string, string>(); // the model a round's skill chose, by the round's id (release 13a plan-stage2c, D16)
   #working = new Map<string, () => void>(); // each background command's working-time report, ended at its end (A14)
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
   // Each writer still running (release 12b plan, step 24): whether it holds a place now, how many of its waits for its own
@@ -331,12 +332,11 @@ export class Tasks {
   }
 
   // The model and the fallback of every subagent running or waiting, by their `provider:model` ids, those each started
-  // with, for the dollar limit's check (release 12a plan, step 16; A18).
+  // with, and a loop's round's skill's own model, for the dollar limit's check (release 12a plan, step 16; A18).
   takingPart(): string[] {
     return this.all.flatMap((t) => {
       if (t.kind !== "subagent" || (t.state !== "running" && t.state !== "waiting")) return [];
-      const fallback = this.#fallbacks.get(t.id);
-      return fallback === undefined ? [t.model] : [t.model, fallback];
+      return [t.model, this.#fallbacks.get(t.id), this.#skillModels.get(t.id)].filter((m) => m !== undefined);
     });
   }
 
@@ -1071,6 +1071,8 @@ export class Tasks {
     });
     // A hook's grey lines reach the user through the lead's bus, as its errors do (second round, finding 3).
     bus.on("hook-note", (line, named) => this.opts.bus.emit("hook-note", named ? line : `${t.id}: ${line}`));
+    // So do the grey lines of a loop's round's skill (release 13a plan-stage2c, D16).
+    if (round?.skill) bus.on("note", (line) => this.opts.bus.emit("note", `${t.id}: ${line}`));
     bus.on("tool-start", ({ name, input }) => {
       t.lastTool = { name, input };
       this.#changed();
@@ -1199,7 +1201,8 @@ export class Tasks {
       // A round's skill runs in the round's own place, and is never handed the lead's command runner (D16): with the
       // sandbox off, `ctx` holds that one, and the round has none.
       const skill = round?.skill && this.opts.roundSkill!(round.skill.skill, round.skill.args, {
-        root: at!, gate, model: provider, ...(hooks ? { hooks } : {}), ...(boxed ? { executor: boxed.executor } : {}),
+        root: at!, gate, model: provider, owner, picked: (model) => void this.#skillModels.set(t.id, model.id),
+        ...(hooks ? { hooks } : {}), ...(boxed ? { executor: boxed.executor } : {}),
       });
       const parts = round?.after?.length ? [{ type: "text" as const, text: t.task }, ...round.after] : t.task;
       ended = await session.send(parts, signal, undefined, undefined, skill);
@@ -1215,9 +1218,10 @@ export class Tasks {
       if (t.round) t.round.limit ??= ended.limit;
       return { state: "failed", text: subagentStopped(t.id, ended.limit) };
     }
-    // A round's skill that did not run, nothing sent: the reason is said once, in the round's name (D16).
+    // A round's skill that did not run, nothing sent: a UserPromptExpansion hook's block or stop has said so itself, and any
+    // other reason is said here, once, in the round's name (D16).
+    if (t.round && ended && ("unexpanded" in ended || "blocked" in ended || ("stopped" in ended && ended.unsent))) t.round.skillNotRun = true;
     if (ended && "unexpanded" in ended) {
-      if (t.round) t.round.skillNotRun = true;
       this.opts.bus.emit("note", `${t.id}: ${ended.unexpanded}`);
       return { state: "failed", text: ended.unexpanded };
     }
