@@ -327,7 +327,7 @@ export function copyOfLoop(data: string, loops: string, id: string): { folder: s
 
 // What a folder in the data folder `top`, or `top` itself, lists: nothing only when it is not there. One whose name is still
 // listed, a link whose place is away, is there, so the error comes out. The listing tells that, as lstat can follow a link.
-function listed(folder: string, top: string): Dirent[] {
+export function listed(folder: string, top: string): Dirent[] {
   try {
     return readdirSync(folder, { withFileTypes: true });
   } catch (err) {

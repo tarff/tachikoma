@@ -176,6 +176,19 @@ describe("the clean-up of old loops", () => {
       expect(there(loops, id)).toBe(false);
     });
 
+    it("goes by every round's record, whichever is the young one", async () => {
+      const { data, loops } = project();
+      const { id, rounds } = timer(loops, 3);
+      for (const one of rounds) {
+        const file = recordFile(roundFolder(loops, id, one));
+        age(file, YOUNG);
+        await leaves(data);
+        age(file, OLD);
+      }
+      expect(await clean(data)).toEqual([]);
+      expect(there(loops, id)).toBe(false);
+    });
+
     it("allows for a round that has no record, and for a loop that has no conversation", async () => {
       const { data, loops } = project();
       const [bare, half] = [randomUUID(), randomUUID()];
@@ -185,6 +198,36 @@ describe("the clean-up of old loops", () => {
       const until = loop(loops);
       expect(await clean(data)).toEqual([]);
       expect([there(loops, id), there(loops, until)]).toEqual([false, false]);
+    });
+
+    // As when the folder was moved to another disk by a link, and that disk is not connected for now.
+    it.each([
+      ["the folder of sessions", (data: string) => path.join(data, "sessions")],
+      ["the project's folder of sessions", (data: string) => path.join(data, "sessions", "project")],
+    ])("is not known while %s is a link whose place is away, and the loop is left", async (_, at) => {
+      const { data, loops, sessions } = project();
+      const id = loop(loops);
+      const file = session(sessions, id, YOUNG);
+      const place = path.join(tempDir("tachi-loopexpiry-away-"), "place");
+      renameSync(at(data), place);
+      symlinkSync(place, at(data), "junction");
+      renameSync(place, `${place}-gone`);
+      await leaves(data);
+      expect(lockIs(lockFolder(loops, id))).toBe("free");
+      renameSync(`${place}-gone`, place);
+      await leaves(data); // the conversation is young
+      age(file, OLD);
+      expect(await clean(data)).toEqual([]);
+      expect([there(loops, id), existsSync(file)]).toEqual([false, true]);
+    });
+
+    it.each(["sessions", path.join("sessions", "project")])("allows for there being no %s folder", async (name) => {
+      const { data, loops } = project();
+      const id = loop(loops);
+      renameSync(path.join(data, name), path.join(data, "other"));
+      expect(await clean(data)).toEqual([]);
+      expect(there(loops, id)).toBe(false);
+      expect(existsSync(path.join(data, name))).toBe(false);
     });
 
     it("does not go by a link in the conversation's place, and leaves what is behind it alone", async () => {

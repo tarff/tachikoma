@@ -1,11 +1,11 @@
 import { lstatSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import type { OsLock } from "../memory/oslock.js";
+import { listed } from "../sandbox/copies.js";
 import { loopIds, readById } from "./loopCommand.js";
 import { lockFolder, makeAndTake, recordFolder, roundFolder } from "./loopLock.js";
 import { tidyLoop } from "./loopOwner.js";
 import { foldersIn, recordFile, removeRecord } from "./loopRecord.js";
-import { entryOf } from "./sessions.js";
 import { lookInto } from "./timerLoop.js";
 
 // The clean-up of loops left unchanged for a number of days (release 13a, the plan of its part 2b, D19). A loop's conversation
@@ -77,7 +77,8 @@ async function expire(
 }
 
 // The latest change among the loop's record, which must be there, those of its rounds, which one never started has not, and
-// its conversation, where that is an ordinary file; a timer loop has none.
+// its conversation, where that is an ordinary file; a timer loop has none. Throws when the folder of conversations is there but
+// cannot be listed, as a link whose place is away: the loop's age is then not known.
 function lastChange(data: string, project: string, id: string, rounds: string[]): number {
   const loops = path.join(data, "loops", project);
   const changes = [lstatSync(recordFile(recordFolder(loops, id))).mtimeMs];
@@ -86,7 +87,8 @@ function lastChange(data: string, project: string, id: string, rounds: string[])
     if (record) changes.push(record.mtimeMs);
   }
   const sessions = path.join(data, "sessions", project); // named as its folder of loops is
-  if (entryOf(sessions, `${id}.jsonl`)?.isFile()) changes.push(lstatSync(path.join(sessions, `${id}.jsonl`)).mtimeMs);
+  const conversation = listed(sessions, data).find((e) => e.name === `${id}.jsonl`);
+  if (conversation?.isFile()) changes.push(lstatSync(path.join(sessions, conversation.name)).mtimeMs);
   return Math.max(...changes);
 }
 
