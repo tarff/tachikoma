@@ -176,7 +176,7 @@ describe("Tasks", () => {
     expect(errors.map((e) => [e.kind, e.attempted, e.message])).toEqual([["provider", "t1: request to fake:w", "rate limited"]]);
   });
 
-  // Release 13a plan, step 9: not done, so a writer's edits are never merged (writers.test.ts); its words come in step 30.
+  // Release 13a plan, step 9: not done, so a writer's edits are never merged (writers.test.ts), a loop's round with W74.
   it("ends a subagent that reports it is stuck as failed, never done, its result carrying the reason", async () => {
     const worker = new FakeProvider("w", [callTool("c1", "report_stuck", { reason: "no such file" }), reply("never")]);
     const { tasks, errors } = await setup(worker, { tools: [reportStuckTool] });
@@ -184,6 +184,19 @@ describe("Tasks", () => {
     expect(await t.done).toEqual({ state: "failed", text: "no such file", stuck: "no such file" });
     expect([t.state, worker.seen.length, errors]).toEqual(["failed", 1, []]);
     expect(tasks.take()).toEqual(["Background task t1 (find x) failed: no such file"]);
+  });
+
+  // Release 13a plan-stage2c, piece 5a: what a loop's round is given, no other subagent is (tests/core/writers.test.ts).
+  it("loop round: an ordinary subagent is not marked, and is offered neither report_stuck nor next_wait", async () => {
+    const worker = new Held();
+    const { tasks } = await setup(worker);
+    const both = [true, false].map((background) => tasks.start("find x", { background }));
+    await settle();
+    expect(worker.asked.map((r) => r.tools.map((s) => s.name))).toEqual([["read_file"], ["read_file"]]);
+    expect(both.map((t) => t.round)).toEqual([undefined, undefined]);
+    tasks.stop();
+    expect((await both[0]!.done).state).toBe("stopped");
+    expect(both.map((t) => t.round)).toEqual([undefined, undefined]);
   });
 
   it("does not wake the lead for a subagent the user stopped, but tells it with the next message", async () => {
