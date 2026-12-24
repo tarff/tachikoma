@@ -93,8 +93,8 @@ import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
-  HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT,
-  LOOP_USAGE, loopNotStarted, recordNotWritten,
+  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse,
+  LOOP_IN_PRINT, LOOP_USAGE, loopNotStarted, recordNotWritten,
 } from "./core/loopText.js";
 import { type Ask, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -1757,7 +1757,8 @@ if (parsed.print !== undefined) {
   // unasked (skills/models.ts), and a command the gate would ask about reaches the launch's ask, which declines it. A
   // skill that did not run says its one line, as the window does, and the run fails, as at a blocked prompt. A skill's
   // typed line is the text trimmed, as the window's is; any other text goes as it is. A round's note from the round before
-  // follows it, never read for a first word (release 13a plan, part 2a).
+  // follows it, never read for a first word (release 13a plan, part 2a). The first prompt of a loop carried on has
+  // Tachikoma's sentences around it, marked as a note (part 2b, piece 20b).
   const sendPrompt = async (prompt: string) => {
     const before = session.messages.at(-1);
     const typed = typedInPrint(prompt, (spelling) => registry.find(spelling));
@@ -1767,7 +1768,7 @@ if (parsed.print !== undefined) {
     }
     const typedSkill = typed && typed !== "new-skill" ? skill.typed(typed.skill, typed.args) : undefined;
     const line = typed && typed !== "new-skill" ? typed.line : prompt;
-    const text = round ? roundPrompt(line, round.handed.note) : line;
+    const text = carried ? carriedOnPrompt(line, sandbox) : round ? roundPrompt(line, round.handed.note) : line;
     const first =
       typed === "new-skill" ? undefined : await session.send(text, stop.signal, undefined, undefined, typedSkill);
     if (first && "unexpanded" in first) console.error(prose(first.unexpanded));
@@ -1805,7 +1806,7 @@ if (parsed.print !== undefined) {
       add: (row) => addRow(owner.folder, row),
       signal: stop.signal,
       prompt: parsed.print!,
-      round: 1,
+      round: carried?.round ?? 1,
       ...(options.maxRounds !== undefined && { max: options.maxRounds }),
       async send(prompt: string | Part[]) {
         if (typeof prompt === "string") return sendPrompt(prompt);

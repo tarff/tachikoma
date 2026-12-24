@@ -17,7 +17,7 @@ import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockF
 import { type RoundMessage, tidyLoop } from "../src/core/loopOwner.js";
 import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
-  carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
+  carriedOnPrompt, carryingOn, checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, LOOP_IN_PRINT,
   LOOP_USAGE, loopFinished, loopNotStarted, NEEDS_COMMAND,
   NEEDS_LIMIT, NO_LOOPS, noRequest, noResult, noSuchLoop, noteBefore, nothingLeft, notFinished, ONLY_WITH_PRINT, recordNotRead, recordNotWritten, roundLine, roundsRanOut, sessionInUse, sessionOpen, STARTS_NEW,
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
@@ -1693,7 +1693,26 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
   };
   // What a resume that goes on says first, on stderr: the approved line, then the opened conversation's own.
   const goesOn = (id: string, max: number) => [carryingOn(id, 2, max), "Resumed: fix it."];
-  const ofCheck = expect.stringMatching(/^Round \d+ of \d+: /) as string; // a round's line, whatever its number
+  // The first prompt of a loop carried on, in what the model was sent: the approved sentences around the task, each once and in their
+  // order, and `more` right after the task. Between two parts the sender here puts a line break of its own.
+  const carriedOn = (request: Request, task: string, ...more: string[]) => {
+    const [note, line, changed] = carriedOnPrompt(task, "off").map((part) => (part as { text: string }).text.trim()) as [string, string, string];
+    const said = lastText(request);
+    expect(said.split(note), note).toHaveLength(2);
+    const asked = said.slice(said.indexOf(note)); // a prompt nothing answered stands before it in the same message
+    const places = [note, line, ...more, changed].map((words) => {
+      expect(asked.split(words), words).toHaveLength(2);
+      return asked.indexOf(words);
+    });
+    expect(places).toEqual(places.toSorted((a, b) => a - b));
+  };
+  // In this conversation as saved, the task is the user's own words twice, at the loop's first launch and as it is carried on, with
+  // no mark and nothing of Tachikoma's in it; the sentences are marked.
+  const savedAsTyped = (conversation: string, task: string) => {
+    const parts = lines(readFileSync(conversation, "utf8")).flatMap((line) => (JSON.parse(line) as { message?: { parts: { text?: string }[] } }).message?.parts ?? []);
+    expect(parts.filter((part) => part.text?.trim() === task)).toEqual([{ type: "text", text: task }, { type: "text", text: task }]);
+    expect(parts).toEqual(expect.arrayContaining(carriedOnPrompt(task, "off")));
+  };
   // The rows a resume added to a loop's record, of which one says that it runs again, and none that it runs a first time.
   const added = (h: Harness, id: string, before: { row: string }[]) => {
     const rows = rowsOf(h, id);
@@ -1742,12 +1761,73 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     // of the two is left, and no time went by in between.
     const r = h.resume([id, "--max-rounds", "3", "--max-requests", "2"]);
     expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
-    expect(lines(r.stderr())).toEqual([...goesOn(id, 3), ofCheck, requestsRanOut(2), ...TOTALS, notFinished(id, "requests")]);
+    expect(lines(r.stderr())).toEqual([...goesOn(id, 3), failed(2, 3, 1), requestsRanOut(2), ...TOTALS, notFinished(id, "requests")]);
     const now = added(h, id, rows);
     const limits = { rounds: 3, time: null, requests: 2, cost: null };
     expect([now[0], now.at(-1)]).toEqual([{ row: "running again", limits, time: rows.at(-1)!.time }, expect.objectContaining({ row: "ended", how: "requests" })]);
     expect([h.sent.length, left(h).state.used.requests, checksRun(h), underLock(h, id, () => "taken")]).toEqual([2, 2, 2, "taken"]);
     expect(files()[1]!.startsWith(before[1]!)).toBe(true); // in its own conversation
+  });
+
+  // A file is edited while nobody runs the loop, which is what the last sentence is there for.
+  it("resume: sandbox off", async () => {
+    const h = await harness();
+    const { id, conversation } = await outOfRounds(h, [1, 1, 0]);
+    writeFileSync(path.join(h.proj, "notes.txt"), "edited meanwhile\n");
+    const r = h.resume([id, "--max-rounds", "3"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]);
+    expect(lines(r.stderr())).toEqual([...goesOn(id, 3), failed(2, 3, 1), checkLine(3, 3, "passed")]);
+    expect([h.sent.length, checksRun(h), records(h)]).toEqual([3, 3, []]);
+    const [first, second, third] = h.sent as [Request, Request, Request];
+    carriedOn(second, "fix it");
+    expect(lastText(third)).toContain("check 2 has run"); // a later round's prompt, as in a first launch
+    for (const other of [first, third]) expect(lastText(other)).not.toContain("carried on");
+    expect(second.messages.slice(0, first.messages.length)).toEqual(first.messages); // one conversation
+    expect(third.messages.slice(0, second.messages.length)).toEqual(second.messages);
+    savedAsTyped(conversation, "fix it");
+  });
+
+  // The rounds used before count against the limit.
+  it("resume: no more rounds than its limit", async () => {
+    const h = await harness();
+    const { id } = await outOfRounds(h, [1, 1, 1]);
+    const before = rowsOf(h, id);
+    const r = h.resume([id, "--max-rounds", "2"]);
+    expect([await r.closed, r.stdout()]).toEqual([3, "done\n"]);
+    expect(lines(r.stderr())).toEqual([...goesOn(id, 2), failed(2, 2, 1), roundsRanOut(2), notFinished(id, "rounds")]);
+    const now = added(h, id, before);
+    expect(now.filter((row) => row.row === "round")).toEqual([expect.objectContaining({ n: 2 })]);
+    expect([h.sent.length, checksRun(h), left(h).state.roundsUsed]).toEqual([2, 2, 2]);
+  });
+
+  it("resume: a typed skill", async () => {
+    const h = await harness();
+    const skill = path.join(settingsDir(h.home), "skills", "alpha");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(path.join(skill, "SKILL.md"), "---\nname: alpha\ndescription: Alpha\n---\nLook at $ARGUMENTS.\n");
+    const r = h.tachi([...LEAD, "--sandbox", "off", "-p", " /alpha the plan ", "--until", hostCheck(h, 1, 0), "--max-rounds", "1"]);
+    expect(await r.closed).toBe(3);
+    const { id } = left(h);
+    const again = h.resume([id, "--max-rounds", "2"]);
+    expect([await again.closed, again.stdout(), lines(again.stderr())])
+      .toEqual([0, "done\n", [carryingOn(id, 2, 2), "Resumed: /alpha the plan.", checkLine(2, 2, "passed")]]);
+    expect(h.sent).toHaveLength(2);
+    carriedOn(h.sent[1]!, "/alpha the plan", "Look at the plan.");
+    savedAsTyped(path.join(sessionsDir(h.proj, h.data), `${id}.jsonl`), "/alpha the plan"); // the line trimmed both times
+  });
+
+  // Cut off in its only round, which was not used, so no limit has to be raised.
+  it("resume: one round, cut short", async () => {
+    const h = await harness((n) => (n === 1 ? new Promise<Reply>(() => {}) : { text: "done" }));
+    const first = h.tachi([...OFF, "--until", hostCheck(h, 0), "--max-rounds", "1"]);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    await kill(first);
+    const { id } = left(h);
+    const r = h.resume([id]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
+    expect(lines(r.stderr())).toEqual([carryingOn(id, 1, 1), "Resumed: fix it.", checkLine(1, 1, "passed")]);
+    expect([h.sent.length, checksRun(h), records(h)]).toEqual([2, 1, []]);
+    carriedOn(h.sent[1]!, "fix it");
   });
 
   // The conversation alone is held here, as by an earlier Tachikoma, which knew of no loops.
@@ -1763,7 +1843,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([h.sent.length, underLock(h, id, () => "taken")]).toEqual([1, "taken"]);
     open.release();
     const r = h.resume([id, "--max-rounds", "2"]);
-    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [...goesOn(id, 2), ofCheck]]);
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([0, "done\n", [...goesOn(id, 2), checkLine(2, 2, "passed")]]);
     expect([inFolder(folder), records(h)]).toEqual([[`${id}.jsonl`], []]);
   });
 
@@ -1782,7 +1862,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const again = h.resume([id, "--max-rounds", "2"]);
     expect([await again.closed, again.stdout()]).toEqual([0, "done\n"]);
     expect(lines(again.stderr())).toEqual([
-      checkOffLine({ add: [], off }), carryingOn(id, 2, 2), "Resumed: fix it.", "1 damaged lines of this session were skipped.", ofCheck,
+      checkOffLine({ add: [], off }), carryingOn(id, 2, 2), "Resumed: fix it.", "1 damaged lines of this session were skipped.", checkLine(2, 2, "passed"),
     ]);
     expect(mended().filter((line) => line.startsWith('{"t":"lead"'))).toEqual([]);
     expect([h.sent.map((request) => (request as { model?: string }).model), records(h)]).toEqual([["lead", "lead"], []]);
