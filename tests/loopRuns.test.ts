@@ -2336,10 +2336,14 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     });
 
     // What the file says at the resume would refuse the launch (its models), let the first command run and refuse the second, and allow
-    // another site.
+    // another site. The sites are read where the sandbox's proxy has them, in the folder it is given, while the model is asked.
     it("resume: the settings changed since", async () => {
-      const h = await harness((n) =>
-        n === 2 ? { tools: ["made-up destroy it", "made-up paint it"].map((command) => ({ name: "shell", args: { command } })) } : { text: "done" });
+      const reached: unknown[] = [];
+      const h: Harness = await harness((n) => {
+        const folder = h.calls().flat().findLast((arg) => arg.endsWith(":/proxy:ro"))!.slice(0, -":/proxy:ro".length);
+        reached.push((JSON.parse(readFileSync(path.join(folder, "settings.json"), "utf8")) as { sites: unknown }).sites);
+        return n === 2 ? { tools: ["made-up destroy it", "made-up paint it"].map((command) => ({ name: "shell", args: { command } })) } : { text: "done" };
+      });
       boxCheck(h, 1, 0);
       settings(h, { network: "sites", allowedSites: ["example.com"], dangerousCommands: { add: ["made-up destroy"] } });
       expect(await h.tachi([...LEAD, "-p", "fix it", "--until", "CHECK it", "--max-rounds", "1"]).closed).toBe(3);
@@ -2350,10 +2354,9 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
       });
       const r = h.resume([id, "--max-rounds", "2"]);
       expect([await r.closed, r.stdout()]).toEqual([0, "done\n"]);
-      const [, second, third] = h.sent as [Request, Request, Request];
-      const reaches = "The sandbox's network reaches only these sites: ";
-      expect(String(second.messages[0]!.content)).toContain(`${reaches}example.com. `);
-      const results = third.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+      const allowed = [{ name: "example.com", port: 443 }];
+      expect(reached).toEqual([allowed, allowed, allowed]);
+      const results = h.sent[2]!.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
       expect(results).toEqual([expect.stringContaining("Not allowed: this command matches the dangerous-command check"), expect.not.stringContaining("Not allowed")]);
       expect(h.calls().filter((c) => c[0] === "exec" && c.at(-1)!.startsWith("made-up")).map((c) => c.at(-1))).toEqual(["made-up paint it"]);
     });
