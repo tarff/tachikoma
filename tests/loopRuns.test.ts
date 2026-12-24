@@ -1794,8 +1794,8 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect([rowsOf(h, id), h.sent.length]).toEqual([before, 1]);
   });
 
-  // The round's lock is held here, as by a round still stopping. SIGTERM stands for the signals that end a launch.
-  it.each([["SIGINT", CTRL_C], ["SIGTERM", 128 + constants.signals.SIGTERM]] as const)("resume: timer, %s in the wait for a round", async (sig, code) => {
+  // The round's lock is held here, as by a round still stopping.
+  it.each(["SIGINT", ...exitSignals(process.platform)] as const)("resume: timer, %s in the wait for a round", async (sig) => {
     const h = await harness();
     const { id, round } = madeRound(h, {}, loops(h), randomUUID());
     const before = rowsOf(h, id);
@@ -1805,7 +1805,7 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     const r = h.resume([id], { imports: [module] });
     await h.until(() => expect(readHolder(lockFolder(loops(h), id))).toEqual({ pid: r.child.pid, what: "a running loop" }));
     send();
-    expect(await answer(r)).toEqual([code, "", ""]);
+    expect(await answer(r)).toEqual([128 + constants.signals[sig], "", ""]);
     lock.release();
     expect([rowsOf(h, id), underLock(h, id, () => "taken")]).toEqual([before, "taken"]);
     expect(await answer(h.resume([id]))).toEqual(NOT_BUILT);

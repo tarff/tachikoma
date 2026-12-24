@@ -527,11 +527,16 @@ const loaded = loadSettings();
 if ("problem" in loaded) fail(visible(loaded.problem));
 // The loop `tachi loop resume` carries on (release 13a, part 2b, piece 18), taken over: what takeOver gives, with the models
 // a timer loop's next round will use, the launch's stop and its lines. `time`: the time the loop has used, which whoever runs
-// it sets before "running again" is written. A refusal ends the launch, as the loop's lock is held until the process ends.
-// Undefined in every other launch.
+// it sets before "running again" is written; it throws until then, as a 0 would wipe that time. A refusal ends the launch, as
+// the loop's lock is held until the process ends. Undefined in every other launch.
 const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
   const loops = loopsDir(process.cwd());
-  const now = { time: () => 0, models: [] as (string | undefined)[] };
+  const now = {
+    time: (): number => {
+      throw new Error("time not set");
+    },
+    models: [] as (string | undefined)[],
+  };
   const lines = loopLines((line) => console.error(line));
   let taken: TakenOver | undefined;
   const stop = loopStop({ stopped: () => taken?.owner.ended("stopped"), quit });
