@@ -1057,6 +1057,27 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     expect(state()).toMatchObject({ ended: { how: "finished", reason: null }, used: { requests: 1, unknown: 1 } });
   });
 
+  it("round: a request fails", async () => {
+    const h = await harness(() => ({ status: 400 }));
+    const { folder, state } = madeRound(h, {});
+    const r = h.round(folder, ROUND);
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([1, "", [expect.stringContaining("the stand-in refused")]]);
+    expect([h.sent.length, state().ended]).toEqual([1, { how: "failed", reason: null }]);
+  });
+
+  it("round: Ctrl-C while the model answers", async () => {
+    let answer!: (reply: Reply) => void;
+    const held = new Promise<Reply>((resolve) => (answer = resolve));
+    const h = await harness(() => held);
+    const { folder, state } = madeRound(h, {});
+    const r = h.round(folder, ROUND);
+    await h.until(() => expect(h.sent).toHaveLength(1));
+    h.ctrlC();
+    expect([await r.closed, r.stdout(), r.stderr()]).toEqual([CTRL_C, "", ""]);
+    answer({ text: "late" });
+    expect([h.sent.length, state().ended]).toEqual([1, { how: "stopped", reason: null }]);
+  });
+
   it("round: its loop goes away during the sandbox's start", async () => {
     const h = await harness();
     h.box("hold-start");
