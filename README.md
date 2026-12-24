@@ -253,7 +253,7 @@ Options:
                     claude-code[:<model>] uses your Claude plan, claude-code-api[:<model>]
                     your ANTHROPIC_API_KEY (none unless set)
   --max-tasks <n>   how many subagents run at once (default: 8)
-  --status <list>   status line parts, comma-separated: lead,context,tokens,cost,requests,mode,errors,memory,index,project,time,tasks,tools
+  --status <list>   status line parts, comma-separated: lead,context,tokens,cost,requests,mode,errors,memory,index,project,time,tasks,loop,tools
   --classic         use the terminal's own scrollback, not the full screen (or set TACHI_CLASSIC=1)
   --scroll-speed <n>  lines a wheel notch scrolls in full screen, above 0 and up to 20
                       (default: 3; or set TACHI_SCROLL_SPEED)

@@ -99,7 +99,7 @@ describe("readSettings", () => {
     }
     expect(problem({ status: ["lead", "nope"] })).toBe(
       'settings.json: "status" must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, ' +
-        'project, time, tasks, tools (got "nope")',
+        'project, time, tasks, loop, tools (got "nope")',
     );
   });
 
@@ -760,7 +760,7 @@ describe("readSettings", () => {
       [{ mode: address }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@127.0.0.1:8080")'],
       [{ mode: "https://alice@127.0.0.1" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "https://…@127.0.0.1")'],
       [{ mode: "http://alice:s3cr3t@pw@127.0.0.1/x@y" }, 'settings.json: "mode" must be one of: ask, project, auto, never (got "http://…@y")'], // up to the last "@", answer 56
-      [{ status: ["lead", address] }, `settings.json: "status" must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools (got "http://…@127.0.0.1:8080")`],
+      [{ status: ["lead", address] }, `settings.json: "status" must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, loop, tools (got "http://…@127.0.0.1:8080")`],
       [{ timeLimitCounts: address }, 'settings.json: "timeLimitCounts" must be one of: working, wall (got "http://…@127.0.0.1:8080")'],
       [{ search: address }, 'settings.json: "search" must be true or false, without quotes (got "http://…@127.0.0.1:8080")'],
       [{ workers: [address] }, 'settings.json: "workers": "http://…@127.0.0.1:8080" is not a Claude Code worker; use claude-code, claude-code:<model>, claude-code-api or claude-code-api:<model>'],
