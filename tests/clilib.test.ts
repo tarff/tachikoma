@@ -2638,6 +2638,7 @@ describe("a loop's saved options", () => {
       maxTasks: 20, memory: true, search: true, timeLimitCounts: "working", status: ["lead"], scrollSpeed: 9,
     }],
     ["memory and search switched off", { memory: false, search: false }],
+    ["a sandbox and another memory program", { sandbox: "copy", memory: { use: "/opt/other" } }],
   ];
   const every = { print: "look", every: "30m" };
   const LAUNCHES: [string, Launched, File][] = [
@@ -2645,6 +2646,7 @@ describe("a loop's saved options", () => {
     ["a timer loop with nothing named", every, { lead: "x:1" }],
     ["an until-done loop, all from the file", { ...until, "max-rounds": "5" }, FULL],
     ["a timer loop, all from the file", { ...every, every: "10m-2h", "max-requests": "9" }, FULL],
+    ["one with the sandbox off", { ...until, sandbox: "off" }, { lead: "x:1" }],
     ["one with everything typed", {
       ...until, lead: "openai:a", fallback: "openai:b", worker: "openai:c", judge: "openai:d", workers: "claude-code", effort: "high",
       mode: "ask", sandbox: "copy", network: "off", "max-tasks": "2", "time-counts": "working", "no-memory": true,
