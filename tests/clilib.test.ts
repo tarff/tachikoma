@@ -5207,6 +5207,63 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       });
     });
 
+    // Release 13a, piece 34 of the plan of its part 2b: as when the folder was moved to another disk by a link, and that disk is
+    // not connected for now. The session may then be a loop's, so it is not taken for one that is not.
+    describe.each([
+      ["the folder of loops", (data: string) => path.join(data, "loops")],
+      ["the project's folder of loops", (data: string) => path.join(data, "loops", "project")],
+    ])("when %s is a link whose place is away", (_what, at) => {
+      // A data folder of its own, with a saved session of a loop, and the link; `back` brings the link's place back.
+      const world = (lines: object[] = talk("lp-away", "one")) => {
+        const data = folder();
+        const [own, its] = [path.join(data, "sessions", "project"), recordFolder(path.join(data, "loops", "project"), "lp-away")];
+        for (const f of [own, its]) mkdirSync(f, { recursive: true });
+        writeFileSync(recordFile(its), "");
+        const file = saved(own, "lp-away", lines);
+        const [link, there, away] = [at(data), path.join(data, "there"), path.join(data, "away")];
+        renameSync(link, away);
+        symlinkSync(there, link, "junction");
+        return { own, file, why: `ENOENT: no such file or directory, scandir '${link}'`, back: () => renameSync(away, there), lock: lockFolder(path.join(data, "loops", "project"), "lp-away") };
+      };
+
+      it("is not opened, by the launch or in a window, saying why, with nothing locked or copied, and opens once the place is back", () => {
+        const w = world();
+        const problem = `${w.file} could not be read as a session (${w.why}).`;
+        expect(openSaved(w.own, "lp-away", { fork: false })).toEqual({ problem });
+        const window = new WindowSessions(w.own, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
+        expect(window.resume("lp-away", (lead) => lead)).toEqual({ problem });
+        expect(readdirSync(w.own)).toEqual(["lp-away.jsonl"]);
+        w.back();
+        const s = must(openSaved(w.own, "lp-away", { fork: false }));
+        onTestFinished(s.release);
+        expect([s.id, readHolder(w.lock)]).toEqual(["lp-away", { pid: process.pid, what: "an open session" }]);
+      });
+
+      it.each([
+        ["--fork-session", { lock: true }],
+        ["/branch", {}],
+      ])("is copied by %s, its leftovers kept from the copy's clean-up until the place is back", async (_, more) => {
+        const ctx = await tempContext();
+        const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+        const w = world([start("lp-away"), message(prompt("one")), message(said("Done.")), message(prompt("two")),
+          { t: "restoring", at: "2026-11-06T00:00:00.000Z", id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder: "r1" }]);
+        const own = path.join(w.own, "lp-away", RESTORES, "r1");
+        writeFileSync(staged, "new");
+        mkdirSync(own, { recursive: true });
+        writeFileSync(path.join(own, "in-flight.jsonl"), `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+        const s = must(openSaved(w.own, "lp-away", { fork: true }));
+        const fork = resumed(s, { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+        onTestFinished(fork.release);
+        expect([s.id === "lp-away", s.copied]).toEqual([false, false]);
+        const tidied = () => tidyOpened(fork, { dir: w.own, place: "off", workspace: ctx.workspace, original: "lp-away", ...more })!.ended;
+        await tidied();
+        expect(existsSync(staged)).toBe(true);
+        w.back();
+        await tidied();
+        expect(existsSync(staged)).toBe(false);
+      });
+    });
+
     it("leaves a session with no loop as it was: nothing of a loop's is made by opening, copying, forking, tidying or sweeping it", async () => {
       const root = tempDir("tachi-clilib-noloop-");
       const data = path.join(root, "data");

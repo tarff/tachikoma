@@ -3,12 +3,12 @@
 // of one copy take turns, and only once no box of its session is running for a live session (release 7 design: review and
 // apply "run on the host only after the box has stopped"). Docker is reached only through a DockerRun (choice 69), and the
 // terminal through `ask` and `open`, so tests touch neither.
-import { type Dirent, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { type Dirent, readFileSync, realpathSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { withLock } from "../auth/lock.js";
 import { protectionOf } from "../clilib.js";
-import { dataDir } from "../core/datadir.js";
+import { dataDir, listed, named } from "../core/datadir.js";
 import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "../core/loopLock.js";
 import { findRecord } from "../core/loopRecord.js";
 import { COPY_IN_USE, copyInUse, type Holder, mergesIntoLoop } from "../core/loopText.js";
@@ -324,21 +324,6 @@ export function copyOfLoop(data: string, loops: string, id: string): { folder: s
   const ours = manifest?.session === id && path.isAbsolute(manifest.root) && loopsDir(manifest.root, data) === loops;
   return manifest && ours ? { folder, manifest } : "notThisLoops";
 }
-
-// What a folder in the data folder `top`, or `top` itself, lists: nothing only when it is not there. One whose name is still
-// listed, a link whose place is away, is there, so the error comes out. The listing tells that, as lstat can follow a link.
-function listed(folder: string, top: string): Dirent[] {
-  try {
-    return readdirSync(folder, { withFileTypes: true });
-  } catch (err) {
-    const gone = (err as NodeJS.ErrnoException).code === "ENOENT" && (folder === top || !named(listed(path.dirname(folder), top), path.basename(folder)).length);
-    if (gone) return [];
-    throw err;
-  }
-}
-
-// The entries of this name in any letter case, as on Windows and macOS each leads there.
-const named = (entries: Dirent[], name: string) => entries.filter((e) => e.name.toLowerCase() === name.toLowerCase());
 
 // Whether that is one thing alone, of this kind, in the letters Tachikoma gives it. The kind is the listing's, which gives
 // a link as a link.

@@ -11,7 +11,7 @@ import { type Kind, KINDS, type UserRules } from "../safety/rules.js";
 import type { Site } from "../sandbox/sites.js";
 import type { SandboxLimits } from "../settings.js";
 import { type BudgetUsed, keyEndUnits, type LimitKind, type TimeCounts } from "./budget.js";
-import { dataDir } from "./datadir.js";
+import { dataDir, listed } from "./datadir.js";
 import { recordFolder, roundFolder } from "./loopLock.js";
 import { chargeUncounted } from "./loopRules.js";
 import { HOW, type LoopLimit } from "./loopText.js";
@@ -601,15 +601,26 @@ export function removeRecord(folder: string, _held: OsLock): void {
   rmSync(folder, { recursive: true, force: true });
 }
 
+// Whether the project's folder of loops `loops`, in the data folder `top`, holds a record with this id, whatever it says. The
+// listing alone says "no" (datadir.ts, listed): with either folder of loops out of reach, a link whose place is away, the
+// error comes out, as a loop's conversation or copy taken for one of no loop could be removed or changed.
+export function hasRecord(loops: string, id: string, top: string): boolean {
+  const file = recordFile(recordFolder(loops, id));
+  return statSync(file, { throwIfNoEntry: false }) !== undefined || listed(path.dirname(file), top).some((e) => e.name === path.basename(file));
+}
+
 // The project's folder of loops (loopsDir) that holds a loop's record with this id, looked for across the projects', for
-// the paths that know only a copy's name; undefined when none does. The id is compared with the folders' names, never
-// joined into a path, as it may be a name the user typed. `locks` holds the loops' locks and is no loop.
+// the paths that know only a copy's name; undefined when none does, and thrown as hasRecord does. A project's folder may be
+// a link. The id is compared with the folders' names before it is joined into a path, as it may be a name the user typed.
+// `locks` holds the loops' locks and is no loop.
 export function findRecord(id: string, data = dataDir()): string | undefined {
   if (id === "locks") return undefined;
-  const top = path.join(data, "loops");
-  return foldersIn(top)
-    .map((project) => path.join(top, project))
-    .find((loops) => foldersIn(loops).includes(id) && statSync(recordFile(path.join(loops, id)), { throwIfNoEntry: false }));
+  const all = path.join(data, "loops");
+  const top = path.dirname(all); // the data folder, spelled as in the paths below it
+  return listed(all, top)
+    .filter((project) => project.isDirectory() || project.isSymbolicLink())
+    .map((project) => path.join(all, project.name))
+    .find((loops) => listed(loops, top).some((e) => e.isDirectory() && e.name === id) && hasRecord(loops, id, top));
 }
 
 // The names of the folders in this one, links left out.

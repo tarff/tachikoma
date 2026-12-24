@@ -1055,6 +1055,25 @@ describe("counting a timer loop's round", () => {
         expect(look(id)).toEqual({ unreadable: expect.stringContaining("line 1: not a row of this record") });
       });
 
+      it("goes on past a round that is alive, keeping the other locks when asked to, but none on a fault", () => {
+        const id = loop();
+        const [running, second, last] = [make(id), make(id), make(id)];
+        const lock = makeAndTake(roundLockFolder(LOOPS, id, running));
+        if (lock === "busy") throw new Error("the lock is held");
+        locks.push(lock);
+        const got = look(id, true);
+        if ("unreadable" in got) throw new Error(got.unreadable);
+        locks.push(...got.locks);
+        expect(got).toMatchObject({ alive: [running], locks: [expect.anything(), expect.anything()] });
+        expect([running, second, last].map((round) => lockIs(id, round))).toEqual(["busy", "busy", "busy"]);
+        for (const one of got.locks) one.release();
+
+        const file = recordFile(roundFolder(LOOPS, id, last));
+        writeFileSync(file, "damaged\n");
+        expect(look(id, true)).toEqual({ unreadable: `${file}, line 1: not a row of this record` });
+        expect([running, second, last].map((round) => lockIs(id, round))).toEqual(["busy", "free", "free"]);
+      });
+
       it("neither reads a round counted already nor tries its lock", async () => {
         const id = loop();
         const round = await countedOnly(id);
