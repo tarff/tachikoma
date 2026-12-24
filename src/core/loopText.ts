@@ -119,6 +119,9 @@ export function roundLine(n: number, max: number | undefined, ended: "finished" 
 
 // As a timer loop's wait for round `n` begins; `when` is written as in W28's row (approved 2026-12-25, answers.md item 344).
 export const waitingLine = (n: number, when: string) => `Waiting: round ${n} starts at ${when}.`;
+// The same when the time limit ends no later than that round would start (approved 2026-12-25, answers.md item 357).
+export const waitingForLimit = (n: number, when: string) =>
+  `Waiting: the time limit runs out at ${when}, before round ${n} would start.`;
 
 // W24: a loop in the window has no name to carry on, so its line ends before that.
 export const noRequest = (n: number, name?: string) =>

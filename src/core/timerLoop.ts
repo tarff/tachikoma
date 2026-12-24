@@ -14,7 +14,8 @@ import {
 } from "./loopRecord.js";
 import { localUnderCostAlone, usedUp } from "./loopRules.js";
 import {
-  costAlone, loopFinished, noRequest, noResult, recordNotRead, recordNotWritten, type RoundEnded, roundEvent, roundLine, waitingLine,
+  costAlone, loopFinished, noRequest, noResult, recordNotRead, recordNotWritten, type RoundEnded, roundEvent, roundLine, waitingForLimit,
+  waitingLine,
 } from "./loopText.js";
 import { visible } from "./permissions.js";
 import { errorText } from "./types.js";
@@ -325,8 +326,11 @@ export function timerSchedule(
     // Waits for the next round's start; with no round begun yet that is now. `chosen`: the wait the last round's model
     // chose, null for none; `deadline`: a reading of the clock, null for none. The clock is read again at least every
     // LOOK_EVERY, so one set forward or back, or gone on while the computer slept, is gone by as it then stands.
-    // `waiting` is told the start once, as the wait begins: not when the wait ends at once, or the deadline comes no later.
-    wait(chosen: number | null, deadline: number | null, signal: AbortSignal, waiting?: (start: number) => void): Promise<Waited> {
+    // `waiting` is told once, as the wait begins, what will end it and when, the deadline when the start comes no sooner; not
+    // when the wait ends at once.
+    wait(
+      chosen: number | null, deadline: number | null, signal: AbortSignal, waiting?: (what: "start" | "deadline", time: number) => void,
+    ): Promise<Waited> {
       const start = next(chosen);
       return new Promise((resolve) => {
         let timer: unknown;
@@ -345,7 +349,8 @@ export function timerSchedule(
             if (first !== undefined) taken = start;
             return end("start");
           }
-          if (deadline === null || start < deadline) waiting?.(start);
+          if (deadline !== null && deadline <= start) waiting?.("deadline", deadline);
+          else waiting?.("start", start);
           waiting = undefined;
           timer = setTimer(look, Math.min(start - time, (deadline ?? Infinity) - time, LOOK_EVERY));
         };
@@ -552,10 +557,10 @@ async function timerRounds(o: TimerOptions, run: Running): Promise<"finished" | 
     const ends = endsNow(got.loop, clock.time()); // before any wait (C9)
     if (ends) return ending(ends);
     // Its answer is not needed: a stop ends the rounds, and at the deadline beforeRound finds that the time has run out.
-    await schedule.wait(got.counted.wait, clock.deadline, signal, (start) => {
-      const at = new Date(start);
+    await schedule.wait(got.counted.wait, clock.deadline, signal, (what, moment) => {
+      const at = new Date(moment);
       // A wait can be too long for any date; then nothing is said.
-      if (!Number.isNaN(at.getTime())) o.say(waitingLine(got.loop.nextRound, when(at.toISOString())));
+      if (!Number.isNaN(at.getTime())) o.say((what === "start" ? waitingLine : waitingForLimit)(got.loop.nextRound, when(at.toISOString())));
     });
   }
   return "stopped";

@@ -1627,6 +1627,19 @@ describe("a -p timer loop", { timeout: 60_000 }, () => {
     expect(lines(r.stderr())).toEqual([roundLine(1, 2, "finished"), waiting, roundLine(2, 2, "finished"), loopFinished(2, 2)]);
   });
 
+  // The time limit must outlast the first round, which took 5 s here; GitHub's machines have been 3.4 times slower: 17 s.
+  it("every: a wait that the time limit ends is said with when that is", async () => {
+    const h = await harness();
+    const runsOut = () => `Waiting: the time limit runs out at ${when(new Date(Date.now() + 30_000).toISOString())}, before round 2 would start.`;
+    const earliest = runsOut();
+    const r = h.tachi([...LEAD, "--sandbox", "off", "--every", "1h", "--max-time", "30s", "--max-rounds", "3", "-p", "look"]);
+    await h.until(() => expect(lines(r.stderr())).toEqual([roundLine(1, 3, "finished"), expect.stringMatching(/^Waiting: /)]));
+    const waiting = lines(r.stderr())[1]!;
+    expect([earliest, runsOut()]).toContain(waiting); // the minute can turn meanwhile
+    expect([await r.closed, r.stdout(), h.sent.length, records(h)]).toEqual([0, "done\n", 1, []]);
+    expect(lines(r.stderr())).toEqual([roundLine(1, 3, "finished"), waiting, "The time limit ran out: 30s of 30s (wall-clock time)."]);
+  });
+
   // Nothing but the wait's timer keeps the loop's process alive then: without it the process would end by itself, not with 130.
   it("every: Ctrl-C in the wait", async () => {
     const h = await harness();
