@@ -1,4 +1,5 @@
 import { hasPrice, PRICES, PRICES_BY_PROMPT, type Rates } from "../providers/pricing.js";
+import { loopNow } from "./loopContext.js";
 import type { Ledger } from "./loopLedger.js";
 import type { LimitsSet } from "./loopRules.js";
 import type { Usage } from "./types.js";
@@ -187,7 +188,7 @@ const sum = (a: { units: number }[]) => a.reduce((n, x) => n + x.units, 0);
 
 export class Budget {
   readonly counts: TimeCounts;
-  ledger?: Ledger; // a loop's, for every request meter (release 13a plan, step 5); the budget itself never asks it
+  #ledger: Ledger | undefined; // set outright, as -p does
   #limits: Partial<Record<LimitKind, number>>;
   #now: () => number;
   #setTimer: (fn: () => void, ms: number) => unknown;
@@ -240,6 +241,18 @@ export class Budget {
     this.#clearTimer = o.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
     this.#start = (o.start ?? this.#now()) - used.time; // wall-clock time then has the time already used in it
     this.#arm();
+  }
+
+  // A loop's ledger, for every request meter (release 13a plan, step 5); the budget itself never asks it. The one set
+  // outright, or else that of the loop the caller is in, when its context is on this budget (part 2c, D4).
+  get ledger(): Ledger | undefined {
+    if (this.#ledger) return this.#ledger;
+    const loop = loopNow();
+    return loop?.budget === this ? loop.ledger : undefined;
+  }
+
+  set ledger(ledger: Ledger | undefined) {
+    this.#ledger = ledger;
   }
 
   // Working time (A14): each says something has started working, or started to stop or pause the lead's or a
