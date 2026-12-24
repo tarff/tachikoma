@@ -1060,7 +1060,7 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
         sandboxLimits: { memory: "1g", cpus: null, pids: null },
       },
     });
-    const r = h.round(folder, ROUND);
+    const r = h.round(folder, [...ROUND, "--json"]);
     expect(await r.exited).toBe(3); // with the test never letting go of the channel
     await r.closed;
     expect([r.messages, h.sent.length]).toEqual([[], 1]);
@@ -1077,6 +1077,8 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
       requestsRanOut(5), "Time: 5m, no limit (wall-clock time)", "Requests: 5 of 5, 0 left",
       "Cost: $1.00 confirmed, no limit, and 2 requests whose charge was not reported",
     ]);
+    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: unknown });
+    expect(events.filter((e) => e.event === "limit")).toEqual([{ event: "limit", data: { limit: "requests", used: 5, max: 5 } }]);
     expect(state()).toMatchObject({ pid: r.child.pid, ended: { how: "requests" }, used: { requests: 1, unknown: 1 }, closed: false });
   });
 

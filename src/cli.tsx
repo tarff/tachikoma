@@ -677,8 +677,11 @@ if (round) {
   round.time = () => budget.snapshot().time.used;
   budget.ledger = round.owner.ledger;
 }
+// A timer loop's round tells the user its whole loop's figures, here and in -p's lines (release 13a; answers.md items 178 (b)
+// and 182 (a)).
+const figures = () => (round ? loopFigures(budget.snapshot(), round.handed.before) : budget.snapshot());
 budget.onHit((reason) => {
-  const s = budget.snapshot();
+  const s = figures();
   if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });
   else if (reason === "requests") bus.emit("limit", { limit: "requests", used: s.requests.used, max: s.requests.max! });
   else bus.emit("limit", { limit: "cost", used: s.cost.used / UNITS_PER_DOLLAR, max: s.cost.max! / UNITS_PER_DOLLAR });
@@ -1562,9 +1565,7 @@ if (parsed.print !== undefined) {
   });
   // The first limit that stopped or refused the run's work (release 12a plan, step 19): its line (W5 to W8) said once
   // on stderr, with --json too (A8), the totals (W9) at the run's end, and exit code 3 (A7).
-  // A timer loop's round says its whole loop's figures there (release 13a; answers.md item 178 (b)).
   let limited: Reason | undefined;
-  const figures = () => (round ? loopFigures(budget.snapshot(), round.handed.before) : budget.snapshot());
   budget.onHit((reason) => {
     if (limited !== undefined) return;
     limited = reason;
