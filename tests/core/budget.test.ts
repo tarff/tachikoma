@@ -987,6 +987,32 @@ describe("Budget: time", () => {
     expect(refusal(() => b.admit("tool"))).toMatchObject({ reason: "time" });
   });
 
+  // A timer loop's round (release 13a plan, part 2a, C2): its start is the deadline less the time it was handed.
+  it("ends a round's time at the deadline whatever the clock read when it was made, and goes by a clock set forward or back", () => {
+    const [deadline, left] = [10_000, 4000];
+    const made = (at: number) => {
+      const t = fakeTime();
+      t.advance(at);
+      const b = new Budget({ counts: "wall", start: deadline - left, limits: { time: left }, ...clock(t) });
+      return { t, b, blocked: () => b.snapshot().blocked };
+    };
+    for (const at of [6000, 9000, 9999]) {
+      const { t, b, blocked } = made(at);
+      t.advance(deadline - 1 - at);
+      expect([at, b.signal.aborted, blocked()]).toEqual([at, false, undefined]);
+      t.advance(1);
+      expect([at, b.signal.aborted, blocked()]).toEqual([at, true, "time"]);
+    }
+    const late = made(deadline + 5000);
+    expect(refusal(() => late.b.takeRequest())).toMatchObject({ reason: "time" });
+    let now = 7000;
+    const b = new Budget({ counts: "wall", start: deadline - left, limits: { time: left }, now: () => now, ...NO_TIMER });
+    now = deadline; // set forward
+    expect(b.snapshot().blocked).toBe("time");
+    now = 6500; // set back: it has time again (answers.md item 27)
+    expect([b.snapshot().blocked, b.snapshot().time.used]).toEqual([undefined, 500]);
+  });
+
   // Step 5's fixes-only re-check, point (a), handed to step 6 (answers.md item 26).
   it("keeps time in what blocks while a time stop is in force and the clock throws", () => {
     let now = 0;

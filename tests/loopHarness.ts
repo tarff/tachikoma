@@ -41,6 +41,9 @@ export const LEAD = ["--lead", "openai:lead", "--no-memory"];
 export interface Reply { text?: string; tools?: { name: string; args: unknown }[]; cost?: number; status?: number }
 export interface Request { tools?: { function: { name: string } }[]; messages: { role: string; content?: unknown }[] }
 export interface Run { child: ChildProcess; stdout(): string; stderr(): string; closed: Promise<number | null> }
+// A round, started with a channel, the test in the place of its loop's process: `exited` at its "exit", what it sent over the
+// channel, and letting go of the channel, as the end of the loop's process does.
+export interface RoundRun extends Run { exited: Promise<number | null>; messages: unknown[]; letGo(): void }
 
 // A test's own project, home, data folder, model and Docker. `reply` is asked for each request's answer, told the
 // request's number from 1 and what it holds; an answer given as a promise is held until it settles.
@@ -96,16 +99,28 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
 
   // Runs `tachi` with these words. `o.env`: more variables; `o.imports`: more modules loaded before the program.
   const children: ChildProcess[] = [];
-  const tachi = (args: string[], o: { env?: Record<string, string>; imports?: string[] } = {}): Run => {
+  interface How { env?: Record<string, string>; imports?: string[] }
+  const tachi = (args: string[], o: How & { channel?: boolean } = {}): Run => {
     const standins = ["register.mjs", "hold.mjs"].map((name) => pathToFileURL(path.resolve("tests/standin", name)).href);
     const imports = [...(o.imports ?? []), ...standins].flatMap((module) => ["--import", module]);
-    const child = spawn(process.execPath, [...imports, path.join(BUILD, "cli.js"), ...args], { cwd: proj, env: { ...env, ...o.env }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(process.execPath, [...imports, path.join(BUILD, "cli.js"), ...args], { cwd: proj, env: { ...env, ...o.env }, stdio: ["ignore", "pipe", "pipe", ...(o.channel ? ["ipc" as const] : [])], windowsHide: true });
     children.push(child);
     let [stdout, stderr] = ["", ""];
-    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
-    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    child.stdout!.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+    child.stderr!.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     const closed = new Promise<number | null>((resolve, reject) => child.on("error", reject).on("close", resolve));
     return { child, stdout: () => stdout, stderr: () => stderr, closed };
+  };
+  // The same with a channel, as the round whose record is in this folder.
+  const round = (folder: string, args: string[], o: How = {}): RoundRun => {
+    const run = tachi(args, { ...o, env: { ...o.env, TACHI_LOOP_ROUND: folder }, channel: true });
+    const messages: unknown[] = [];
+    run.child.on("message", (m) => messages.push(m));
+    const exited = new Promise<number | null>((resolve) => run.child.on("exit", resolve));
+    // Once its output has ended too; Node gives no "close" when this end let go of the channel first.
+    const output = [run.child.stdout!, run.child.stderr!].map((s) => new Promise((resolve) => s.on("end", resolve)));
+    const closed = Promise.all(output).then(() => exited);
+    return { ...run, closed, exited, messages, letGo: () => run.child.connected && run.child.disconnect() };
   };
   // However the test went, every process it caused is ended before its folder is removed: each command still running with
   // its tree, then whatever wrote its id down (hold.mjs), which a killed loop's round outlives. An id that is now another
@@ -131,7 +146,7 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
   });
 
   return {
-    top, proj, home, data, sent, pids, env, tachi,
+    top, proj, home, data, sent, pids, env, tachi, round,
     // A file that drives the stand-in Docker (tests/standin/docker.mjs, "Driven by files"): a switch, a scripted check's
     // answers, or what lets a held call go. Renamed into place, as a call may look between a file's making and its text.
     box: (name: string, text = "") => {

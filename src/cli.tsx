@@ -51,6 +51,9 @@ import {
   resolve,
   resumed,
   resumeArgs,
+  roundEnd,
+  roundLimits,
+  roundSettings,
   type Saved,
   sandboxReady,
   sandboxStart,
@@ -74,7 +77,7 @@ import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
 import { loopsDir } from "./core/loopLock.js";
-import { type NewLoop, ownNewLoop } from "./core/loopOwner.js";
+import { type NewLoop, ownNewLoop, ownRound, tellLoop } from "./core/loopOwner.js";
 import { addRow } from "./core/loopRecord.js";
 import {
   HELP_LOOP_DEFAULTS, HELP_MAX_ROUNDS, HELP_UNTIL, HELP_UNTIL_USAGE, inUse, loopNotStarted, recordNotWritten,
@@ -415,11 +418,49 @@ if (parsed.help) {
   process.exit(0);
 }
 
+// A round of a timer loop (release 13a plan, part 2a; its C4 and C5): its loop's process starts it with a channel to it, and
+// with the folder of the round's record in TACHI_LOOP_ROUND, which nothing this launch starts is given. A round whose loop's
+// process has gone, or that must not run, ends here, having made and printed nothing. When the channel closes later nothing
+// more is spent, what the launch has started is stopped (`close`), and the exit handlers write the ending and do what they do
+// at any exit. Undefined in every other launch, and each line for a round below asks that first.
+const startRound = async (folder: string) => {
+  await new Promise((resolve) => setImmediate(resolve)); // so a channel closed by now is known to be
+  if (!process.connected) process.exit(0);
+  const loopFolder = path.dirname(path.dirname(folder));
+  // `time`: the budget's time used, once there is one; `leaving`: the round's own end has come, which closes the channel itself.
+  const now = { time: () => 0, close: async () => {}, leaving: false };
+  let owner;
+  try {
+    const [loops, id] = [path.dirname(loopFolder), path.basename(loopFolder)];
+    owner = ownRound(loops, id, path.basename(folder), { time: () => now.time(), stop: () => {} });
+  } catch (err) {
+    const error = errorText(err);
+    console.error(visible(recordNotWritten(error)));
+    await tellLoop(error);
+    process.exit(1);
+  }
+  if (typeof owner === "string") process.exit(0);
+  const { ledger, ended, handed } = owner;
+  process.on("disconnect", () => {
+    if (now.leaving) return;
+    ledger.block("loopGone");
+    ended("loopGone");
+    void now.close().finally(() => process.exit(1));
+  });
+  // Its time limit ends at its loop's deadline, however late the round started (C2); with a deadline there is always a limit.
+  const start = handed.deadline === null ? undefined : handed.deadline - handed.limits.time!;
+  return Object.assign(now, { owner, handed, start, given: roundLimits(handed), lines: loopLines((line) => console.error(line)) });
+};
+const roundIn = process.env.TACHI_LOOP_ROUND;
+delete process.env.TACHI_LOOP_ROUND;
+const round = roundIn ? await startRound(roundIn) : undefined;
+
 // Release 6 design, "The settings file": a broken file stops the launch as a bad flag does; its warnings come first. Then
 // release 5's order: no lead, a blank -p, --raw, then the flags. What the file holds is escaped, so a value such as an
 // OSC 52 cannot act on the terminal (release 6 plan, choice 30).
 const loaded = loadSettings();
 if ("problem" in loaded) fail(visible(loaded.problem));
+if (round) loaded.settings = roundSettings(loaded.settings, round.handed.options);
 // A project's MCP servers are read with the settings (release 8c plan, Task 9), at the launch only (Task 2), their
 // warnings said with the settings', and shown with them in full screen (App.tsx).
 const projectServers = readProjectFile(process.cwd(), process.env, loaded.warnings);
@@ -434,6 +475,7 @@ if (parsed.raw) console.error("warning: --raw prints the answer exactly as the m
 let options;
 try {
   options = resolve(parsed, process.env, loaded.settings);
+  if (round) options.limits = round.given.limits;
 } catch (err) {
   fail(errorText(err));
 }
@@ -494,7 +536,11 @@ if (chosen !== undefined) {
 // become the `limit` event, in the plan's section 3.10 form: seconds, a count, or US dollars, the unknown path and money
 // set aside for a Claude Code task (release 12c plan, step 8) as "cost" with the confirmed dollars (a limit is only hit
 // while it is set). Its fault reporter says W44 on stderr with -p; the window says it red itself (App.tsx; step 20).
-const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: launched });
+const budget = new Budget({ limits: options.limits, counts: options.timeCounts, start: round?.start ?? launched });
+if (round) {
+  round.time = () => budget.snapshot().time.used;
+  budget.ledger = round.owner.ledger;
+}
 budget.onHit((reason) => {
   const s = budget.snapshot();
   if (reason === "time") bus.emit("limit", { limit: "time", used: s.time.used / 1000, max: s.time.max! / 1000 });
@@ -581,14 +627,18 @@ try {
 const noPrice = budget.unpriced([lead, fallback, worker, judgeProvider].flatMap((p) => (p ? [p.id] : [])));
 if (noPrice !== undefined) fail(visible(noPriceAtLaunch(noPrice)));
 // A loop with the cost limit alone, and a model taking part that costs nothing (release 13a plan, step 17; W16): asked now,
-// and again before each round (below).
+// and again before each round (below). A timer loop's round asks it once, here.
 const costRule = () => {
-  const line = costAloneRefusal(options.limits, options.maxRounds, [lead.id, fallback?.id, worker?.id, judgeProvider?.id]);
+  const rounds = round ? round.given.rounds : options.maxRounds;
+  const line = costAloneRefusal(options.limits, rounds, [lead.id, fallback?.id, worker?.id, judgeProvider?.id]);
   return line === undefined ? undefined : visible(line);
 };
-if (parsed.until !== undefined) {
+if (parsed.until !== undefined || round) {
   const line = costRule();
-  if (line !== undefined) fail(line);
+  if (line !== undefined) {
+    round?.owner.ended("local");
+    fail(line);
+  }
 }
 
 // Before the instruction files are read, so nothing is asked with no terminal to answer.
@@ -619,6 +669,7 @@ const stopServers = () => {
     .finally(() => memoryKilled?.());
 };
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
+if (round) round.close = stopServers;
 // A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`: its one stop, its own lines, and its owner
 // (core/loopOwner.ts), which takes the loop's lock and writes the first row of its record before the copy is listed, before
 // any other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the
@@ -1641,6 +1692,14 @@ if (parsed.print !== undefined) {
     // quiet ask carried out: no line then (answers.md items 40 and 42).
     const limitedRun = limited !== undefined || (!!ended && "limit" in ended);
     process.exitCode = headlessExit({ aborted, limited: limitedRun, failed: failed || ended !== undefined, declined });
+    // A round's end, the last thing its process does (release 13a plan, part 2a, C4). Its loop's process does not read the code.
+    if (round) {
+      await roundEnd({
+        pressed: aborted, limit: limited ?? (ended && "limit" in ended ? ended.limit : undefined),
+        failed: failed || ended !== undefined, stuck: undefined,
+        ledger: round.owner.ledger, owner: round.owner, lines: round.lines, leaving: () => (round.leaving = true),
+      });
+    }
   }
 } else {
   // Ctrl-C reaches the interface as a key, as raw mode is on, so a SIGINT here came from outside (`kill -INT`), or from

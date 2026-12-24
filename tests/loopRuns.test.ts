@@ -1,7 +1,7 @@
 // `tachi -p "<prompt>" --until "<command>"` as a user runs it (release 13a plan, step 17), through tests/loopHarness.ts: the
 // real command, a stand-in model, and either the sandbox off with a check command of the test's own, or the stand-in Docker's
 // scripted check.
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants } from "node:os";
@@ -11,15 +11,16 @@ import { exitSignals } from "../src/clilib.js";
 import type { BudgetSnapshot } from "../src/core/budget.js";
 import { limitLine } from "../src/core/budgetText.js";
 import { SETTINGS, settingsDir } from "../src/core/datadir.js";
-import { lockFolder, loopsDir, readHolder, recordFolder, take } from "../src/core/loopLock.js";
+import { lockFolder, loopsDir, readHolder, recordFolder, roundFolder, roundLockFolder, take } from "../src/core/loopLock.js";
 import { tidyLoop } from "../src/core/loopOwner.js";
-import { readLoop, recordFile } from "../src/core/loopRecord.js";
+import { addRow, createRecord, type HandedRow, readLoop, readRound, recordFile, type SafetyOptions } from "../src/core/loopRecord.js";
 import {
   checkFailedPrompt, checkLine, conversationNotSaved, COPY_IN_USE, copyInUse, costAlone, FREE_REQUEST, loopNotStarted, NEEDS_COMMAND, NEEDS_LIMIT,
   notFinished, ONLY_WITH_PRINT, recordNotWritten, roundsRanOut, sessionInUse, STARTS_NEW, STILL_FAILS, stuckLine,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
 import { sessionsDir } from "../src/core/sessions.js";
+import { closeRound, makeRound } from "../src/core/timerLoop.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
@@ -928,5 +929,157 @@ describe("a -p loop cut off, or met by other commands", { timeout: 60_000 }, () 
     expect(h.calls()).toEqual(calls); // none of them asked Docker anything
     h.box("stop");
     expect([await r.closed, records(h)]).toEqual([0, []]);
+  });
+});
+
+// A round of a timer loop as its launch runs it (part 2a). The test stands in the place of the loop's process: it makes the
+// record of a loop with one round, starts the round and holds the other end of its channel. Every limit and time is made up.
+const ROUND = [...LEAD, "--print=look"];
+const SAFE: SafetyOptions = {
+  mode: "ask", sandbox: "off", network: "off", allowedSites: [], sandboxLimits: null, dangerousCommands: null, timeCounts: "wall",
+};
+const ONE_MINUTE = 60_000;
+interface Given { deadline?: number; rounds?: boolean; limits?: Partial<HandedRow["limits"]>; options?: Partial<SafetyOptions> }
+function madeRound(h: Harness, given: Given) {
+  const id = "loop";
+  const options = { ...SAFE, ...given.options };
+  const limits = { time: null, requests: null, cost: null, ...given.limits };
+  createRecord(loops(h), id, {
+    row: "start", id, name: null, prompt: "look", repeat: { every: { shortest: ONE_MINUTE, longest: null }, typed: [] },
+    limits: { rounds: 3, ...limits },
+    options: {
+      ...options, lead: "openai:lead", fallback: null, worker: null, judge: null, workers: [], effort: null, maxTasks: 1, memory: "off", search: false,
+    },
+  });
+  addRow(recordFolder(loops(h), id), { row: "running", time: 0 });
+  const handed = { prompt: "look", range: null, rounds: false, deadline: null, note: null, ...given, limits, options };
+  const round = makeRound(loops(h), id, { n: 1, time: 0 }, handed);
+  const folder = roundFolder(loops(h), id, round);
+  const state = () => {
+    const read = readRound(folder);
+    if (read === "missing") throw new Error("no record of the round");
+    return read;
+  };
+  return { id, round, folder, state };
+}
+
+describe("a timer loop's round", { timeout: 60_000 }, () => {
+  it.each([
+    "no channel", "a channel closed before it starts", "a closed record", "a record handed to another round",
+  ])("round: must not run: %s", async (why) => {
+    const h = await harness();
+    const { id, round, folder } = madeRound(h, {});
+    const record = readFileSync(recordFile(folder), "utf8");
+    let [at, kept] = [folder, record];
+    const hold = path.join(h.top, "hold");
+    if (why === "a closed record") {
+      const got = await closeRound(loops(h), id, round, new AbortController().signal);
+      if (typeof got !== "object" || !("lock" in got)) throw new Error("not closed");
+      got.lock.release();
+      kept = `${record}${JSON.stringify({ row: "closed" })}\n`;
+    } else if (why === "a record handed to another round") {
+      at = roundFolder(loops(h), id, "other");
+      renameSync(folder, at);
+      mkdirSync(roundLockFolder(loops(h), id, "other"));
+    }
+    let r: Run;
+    if (why === "no channel") r = h.tachi(ROUND, { env: { TACHI_LOOP_ROUND: folder } });
+    else if (why === "a channel closed before it starts") {
+      const held = h.round(folder, ROUND, { env: { TACHI_TEST_HOLD: hold } });
+      await h.until(() => expect(existsSync(`${hold}.waiting`)).toBe(true));
+      held.letGo();
+      writeFileSync(hold, "");
+      r = held;
+    } else r = h.round(at, ROUND);
+    expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "", "", 0]);
+    expect([readFileSync(recordFile(at), "utf8"), readdirSync(h.data)]).toEqual([kept, ["loops"]]); // nor a session or a copy
+  });
+
+  it("round: runs with what it was handed, and ends by itself", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [{ name: "shell", args: { command: "echo hi" } }] } : { text: "done" }));
+    settings(h, { mode: "ask", sandbox: "off", network: "on", allowedSites: ["file.example"], sandboxLimits: { memory: "2g", cpus: 3, pids: 77 } });
+    const { folder, state } = madeRound(h, {
+      limits: { requests: 1 },
+      options: {
+        mode: "never", sandbox: "copy", network: "sites", allowedSites: [{ name: "loop.example", port: 443 }],
+        sandboxLimits: { memory: "1g", cpus: null, pids: null },
+      },
+    });
+    const r = h.round(folder, ROUND);
+    expect(await r.exited).toBe(3); // with the test never letting go of the channel
+    await r.closed;
+    expect([r.messages, h.sent.length]).toEqual([[], 1]);
+    const box = h.calls().find((c) => c[0] === "run" && c.some((a) => a.endsWith(":/work")))!;
+    const value = (flag: string) => box[box.indexOf(flag) + 1];
+    // The memory handed over; the other two as with no limits set, for the Docker the stand-in describes (executor.ts, BASE).
+    expect([value("--memory"), value("--cpus"), value("--pids-limit")]).toEqual([String(1024 ** 3), "4", "1024"]);
+    const system = JSON.stringify(h.sent[0]!.messages[0]);
+    expect([system.includes("loop.example"), system.includes("file.example")]).toEqual([true, false]);
+    expect(h.calls().filter((c) => c[0] === "exec" && c.at(-1) === "echo hi")).toHaveLength(1);
+    expect(r.stderr()).not.toContain("declined");
+    expect(lines(r.stderr()).filter((line) => line === requestsRanOut(1))).toHaveLength(1);
+    expect(state()).toMatchObject({ pid: r.child.pid, ended: { how: "requests" }, used: { requests: 1, unknown: 1 }, closed: false });
+  });
+
+  // Held before its program starts until the deadline has passed, though most of the time it was handed is still left.
+  it.each([["already behind", false], ["passed while it starts", true]])("round: the deadline, %s", async (_when, held) => {
+    const h = await harness();
+    const hold = path.join(h.top, "hold");
+    const deadline = Date.now() + (held ? 1000 : -1);
+    const { folder, state } = madeRound(h, { limits: { time: ONE_MINUTE }, deadline });
+    const r = h.round(folder, ROUND, held ? { env: { TACHI_TEST_HOLD: hold } } : {});
+    if (held) {
+      await h.until(() => expect(existsSync(`${hold}.waiting`)).toBe(true));
+      await h.until(() => expect(Date.now()).toBeGreaterThan(deadline));
+      writeFileSync(hold, "");
+    }
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([3, "", 0]);
+    expect(state()).toMatchObject({ ended: { how: "time" }, used: { requests: 0 } });
+    expect(state().used.time).toBeGreaterThan(ONE_MINUTE);
+  });
+
+  it("round: refused for a local model", async () => {
+    const h = await harness();
+    settings(h, { worker: "ollama:x" });
+    const { folder, state } = madeRound(h, { limits: { cost: 100 } });
+    const r = h.round(folder, ["--lead", "openrouter:lead", "--no-memory", "--print=look"]);
+    expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([1, "", `${costAlone("--max-cost", "ollama:x")}\n`, 0]);
+    expect(state()).toMatchObject({ ended: { how: "local" }, used: { requests: 0 } });
+  });
+
+  // The dollars alone are handed over, but the loop's rounds end it too.
+  it("round: a local model beside a rounds limit, and ends finished", async () => {
+    const h = await harness();
+    settings(h, { worker: "ollama:x" });
+    const { folder, state } = madeRound(h, { rounds: true, limits: { cost: 100 } });
+    const r = h.round(folder, ["--lead", "openrouter:lead", "--no-memory", "--print=look"]);
+    expect([await r.closed, r.stdout(), r.stderr(), r.messages]).toEqual([0, "done\n", "", []]);
+    expect(state()).toMatchObject({ ended: { how: "finished", reason: null }, used: { requests: 1, unknown: 1 } });
+  });
+
+  it("round: its loop goes away during the sandbox's start", async () => {
+    const h = await harness();
+    h.box("hold-start");
+    const { folder, state } = madeRound(h, { options: { mode: "never", sandbox: "copy" } });
+    const r = h.round(folder, ROUND);
+    await h.until(() => expect(h.calls()).toContainEqual(["start begun"]));
+    expect(copies(h)).toHaveLength(1);
+    r.letGo();
+    await r.closed;
+    expect(lines(r.stderr())).toEqual([`Copying ${h.proj} for the sandbox...`, "Starting the sandbox...", "Removing the copy (1 file)..."]);
+    expect([state().ended, h.sent.length, copies(h)]).toEqual([{ how: "loopGone", reason: null }, 0, []]);
+  });
+
+  it("round: its first row cannot be written", async () => {
+    const h = await harness();
+    const { folder, state } = madeRound(h, {});
+    const file = recordFile(folder);
+    chmodSync(file, 0o444);
+    onTestFinished(() => void (existsSync(file) && chmodSync(file, 0o666)));
+    const r = h.round(folder, ROUND);
+    expect([await r.closed, r.stdout(), h.sent.length, readdirSync(h.data)]).toEqual([1, "", 0, ["loops"]]);
+    const error = errorIn(r.stderr().trimEnd(), recordNotWritten);
+    expect(error).toContain(file);
+    expect([r.messages, state().pid]).toEqual([[{ notWritten: error }], null]);
   });
 });
