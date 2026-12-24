@@ -19,9 +19,9 @@ import { type Manifest, removeCopy } from "../../src/sandbox/snapshot.js";
 import type { Done, ReviewEnd } from "../../src/tui/Review.js";
 import { removeTree, shortName, tempDir } from "../helpers.js";
 
-// Told of each path statSync is asked about and each renameSync puts in place, before the real call; the tests of a
-// loop's copy use them. A throw comes out as the call's own.
-const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {} }));
+// Told of each path statSync is asked about, each renameSync puts in place and each folder readdirSync lists, before the
+// real call; the tests of a loop's copy use them. A throw comes out as the call's own.
+const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {}, list: (_: string) => {} }));
 vi.mock("node:fs", async (original) => {
   const real = await original<typeof import("node:fs")>();
   const statSync = (...args: Parameters<typeof real.statSync>) => {
@@ -32,7 +32,11 @@ vi.mock("node:fs", async (original) => {
     calls.rename(String(args[1]));
     return real.renameSync(...args);
   };
-  return { ...real, statSync, renameSync };
+  const readdirSync = (...args: Parameters<typeof real.readdirSync>) => {
+    calls.list(String(args[0]));
+    return real.readdirSync(...args);
+  };
+  return { ...real, statSync, renameSync, readdirSync };
 });
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -1547,5 +1551,64 @@ describe("whether a copy is this loop's", () => {
     cut(path.join(m.data, "copies"));
     writeFileSync(path.join(m.data, "copies"), "a file");
     expect(() => asked(m)).toThrow("ENOTDIR");
+  });
+
+  it("is not said to be none when the folder of copies is a link whose place is away, and is the loop's again once it is back", () => {
+    for (const name of ["copies", "Copies"]) {
+      const m = made();
+      const away = path.join(m.dir, "away");
+      renameSync(path.join(m.data, "copies"), path.join(m.dir, "elsewhere"));
+      link(away, path.join(m.data, name));
+      expect(() => asked(m)).toThrow("ENOENT");
+      if (name !== "copies" && !cased) continue; // two names here, so the copy is not found by this one
+      renameSync(path.join(m.dir, "elsewhere"), away);
+      expect(asked(m)).toEqual(its(m));
+    }
+  });
+
+  it("is none when there is no data folder", () => {
+    const m = made();
+    cut(m.data);
+    expect(asked(m)).toBe("none");
+  });
+
+  // What happens to the copy just before its own folder is listed, its name found in the folder of copies.
+  const atItsListing = (m: Made, act: () => void) => {
+    calls.list = (folder) => {
+      if (folder !== m.folder) return;
+      calls.list = () => {};
+      act();
+    };
+    onTestFinished(() => void (calls.list = () => {}));
+  };
+
+  it("is not said to be none when its own folder may not be listed: the error comes out", () => {
+    const m = made();
+    atItsListing(m, () => {
+      throw Object.assign(new Error("EPERM: made-up refusal"), { code: "EPERM" });
+    });
+    expect(() => asked(m)).toThrow("EPERM: made-up refusal");
+    expect(asked(m)).toEqual(its(m));
+  });
+
+  it("is none when its folder goes while it is looked at", () => {
+    const m = made();
+    atItsListing(m, () => cut(m.folder));
+    expect(copyOfLoop(m.data, m.loops, ID)).toBe("none");
+    expect(existsSync(m.folder)).toBe(false);
+  });
+
+  it.each<[string, (m: Made) => void]>([
+    ["its folder becomes a link that leads nowhere", (m) => {
+      renameSync(m.folder, path.join(m.dir, "moved"));
+      link(path.join(m.dir, "nowhere"), m.folder);
+    }],
+    ["the place a linked folder of copies leads to goes", (m) => renameSync(path.join(m.dir, "bigger place"), path.join(m.dir, "away"))],
+  ])("is not said to be none when %s while it is looked at", (_, change) => {
+    const m = made();
+    renameSync(path.join(m.data, "copies"), path.join(m.dir, "bigger place"));
+    link(path.join(m.dir, "bigger place"), path.join(m.data, "copies"));
+    atItsListing(m, () => change(m));
+    expect(() => copyOfLoop(m.data, m.loops, ID)).toThrow("ENOENT");
   });
 });
