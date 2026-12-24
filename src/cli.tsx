@@ -527,8 +527,9 @@ const loaded = loadSettings();
 if ("problem" in loaded) fail(visible(loaded.problem));
 // The loop `tachi loop resume` carries on (release 13a, part 2b, piece 18), taken over: what takeOver gives, with the models
 // a timer loop's next round will use, the launch's stop and its lines. `time`: the time the loop has used, which whoever runs
-// it sets before "running again" is written; it throws until then, as a 0 would wipe that time. A refusal ends the launch, as
-// the loop's lock is held until the process ends. Undefined in every other launch.
+// it sets before "running again" is written; it throws until then, as a 0 would wipe that time. `handled`: the launch's own
+// handlers of the signals that end it are on, which is set beside them. A refusal ends the launch, as the loop's lock is held
+// until the process ends. Undefined in every other launch.
 const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
   const loops = loopsDir(process.cwd());
   const now = {
@@ -536,6 +537,7 @@ const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
       throw new Error("time not set");
     },
     models: [] as (string | undefined)[],
+    handled: false,
   };
   const lines = loopLines((line) => console.error(line));
   let taken: TakenOver | undefined;
@@ -546,8 +548,8 @@ const takeLoop = async (asked: NonNullable<typeof resumeAsked>) => {
     taken?.owner.ended("stopped");
     quit();
   });
-  // In that wait, which can be long, the other signals end the launch here: their own handlers are set up later.
-  for (const sig of exitSignals(process.platform)) process.on(sig, () => taken || process.exit(128 + constants.signals[sig]));
+  // In that wait, which can be long, and after it, the other signals end the launch here until their own handlers are on.
+  for (const sig of exitSignals(process.platform)) process.on(sig, () => now.handled || process.exit(128 + constants.signals[sig]));
   const got = await takeOver(loops, asked, {
     owner: { time: () => now.time(), stop: stop.stop, say: lines.say },
     count: (loop, limit) => countRounds(loops, loop, limit, launched),
@@ -891,6 +893,7 @@ const stopServers = () => {
     .finally(() => memoryKilled?.());
 };
 for (const sig of exitSignals(process.platform)) process.on(sig, exitOn(sig, programRunning, stopServers));
+if (carried) carried.handled = true;
 if (round) round.close = stopServers;
 // A -p loop (release 13a plan, step 17), `tachi -p "<prompt>" --until "<command>"`, made before the copy is listed, before any
 // other lock is taken and before its session's file is made (R4). From here each of the loop's requests passes the owner's
@@ -1713,9 +1716,10 @@ if (parsed.print !== undefined) {
   opened.shown(); // before the load, which says a write that failed (release 9 plan, step 15)
   // The interrupted restore's clean-up (step 15's review). Ctrl-C during it calls quit, the handler Ctrl-C has above
   // from sandboxReady until sandboxStart returns: process.exit, so the exit handlers stop the box; -p's own Ctrl-C
-  // comes only below (step 15's re-check).
+  // comes only below (step 15's re-check). A loop carried on has a listener of its own (userStops), which tells its record of
+  // the stop while no other is on.
   if (leftovers) {
-    process.on("SIGINT", quit);
+    if (!carried) process.on("SIGINT", quit);
     await leftovers.ended;
     process.off("SIGINT", quit);
   }

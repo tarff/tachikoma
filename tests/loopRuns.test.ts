@@ -23,11 +23,13 @@ import {
   STILL_FAILS, stuckLine, UNTIL_AND_EVERY, waitSet,
 } from "../src/core/loopText.js";
 import { visible } from "../src/core/permissions.js";
-import { openSession, sessionsDir } from "../src/core/sessions.js";
+import { openSession, sessionPaths, sessionsDir } from "../src/core/sessions.js";
 import { closeRound, countRound, makeRound } from "../src/core/timerLoop.js";
+import { mergeUnderWay } from "../src/core/writerText.js";
 import type { OsLock } from "../src/memory/oslock.js";
 import { when } from "../src/sandbox/copies.js";
 import { alive } from "../src/sandbox/executor.js";
+import { inMergeLock } from "../src/sandbox/mergeLock.js";
 import { MANIFEST } from "../src/sandbox/snapshot.js";
 import { harness, LEAD, type Reply, type Request, type Run } from "./loopHarness.js";
 
@@ -2010,6 +2012,55 @@ describe("tachi loop resume", { timeout: 60_000 }, () => {
     expect(await r.closed).toBe(128 + constants.signals[sig]);
     expect(added(h, id, before).at(-1)).toMatchObject({ row: "ended", how: "stopped" });
     expect([h.sent.length, checksRun(h)]).toEqual([2, 1]);
+  });
+
+  // The wait for the skills, which a prompt of /loop has, comes between the take-over and the launch's own listeners.
+  it("resume: a signal before the loop runs again", async () => {
+    const h = await harness();
+    const skill = path.join(settingsDir(h.home), "skills", "loop");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(path.join(skill, "SKILL.md"), "---\nname: loop\ndescription: Loop\n---\nCount the red kites.\n");
+    const { id, files } = await outOfRounds(h, [1], "-p", "/loop");
+    const before = files();
+    for (const sig of [...exitSignals(process.platform), "SIGINT"] as const) {
+      const module = imported(`const { Registry } = await import(process.env.TACHI_TEST_BUILD + "skills/registry.js");
+        const { open } = Registry;
+        Registry.open = async (...given) => {
+          const opened = await open.apply(Registry, given);
+          process.emit("${sig}", "${sig}");
+          return opened;
+        };`);
+      expect(await answer(h.resume([id, "--max-rounds", "2"], { imports: [module] })), sig).toEqual([128 + constants.signals[sig], "", ""]);
+      expect([files(), h.sent.length], sig).toEqual([before, 1]);
+    }
+  });
+
+  // A window's Restore code in the loop's conversation was cut off by a crash. Its clean-up waits here for the project's merge lock,
+  // which this test holds, and Ctrl-C comes once the launch waits for the clean-up.
+  it("resume: Ctrl-C while an interrupted restore is cleaned up", async () => {
+    const h = await harness();
+    const { id, conversation } = await outOfRounds(h);
+    const folder = path.join(path.dirname(sessionPaths(sessionsDir(h.proj, h.data), id).pictures), "restores", "r1");
+    const restoring = { t: "restoring", at: new Date().toISOString(), id: "r1", n: 1, files: [path.join(h.proj, "notes.txt")], folder };
+    appendFileSync(conversation, `${JSON.stringify(restoring)}\n`);
+    const before = rowsOf(h, id);
+    let letGo!: () => void;
+    const holding = inMergeLock(h.proj, () => new Promise<void>((resolve) => (letGo = resolve)), { data: h.data });
+    await h.until(() => expect(letGo).toBeDefined());
+    onTestFinished(() => letGo()); // also when it fails
+    const press = imported(`const { Servers } = await import(process.env.TACHI_TEST_BUILD + "mcp/servers.js");
+      const { startAll } = Servers.prototype;
+      Servers.prototype.startAll = function () {
+        setImmediate(() => process.emit("SIGINT", "SIGINT")); // no wait comes before the clean-up's
+        return startAll.call(this);
+      };`);
+    const r = h.resume([id, "--max-rounds", "2"], { imports: [press] });
+    expect([await r.closed, r.stdout()]).toEqual([CTRL_C, ""]);
+    expect(r.stderr()).toContain(mergeUnderWay(h.proj));
+    expect(added(h, id, before).at(-1)).toMatchObject({ row: "ended", how: "stopped" });
+    expect([left(h).state.ended, h.sent.length]).toEqual(["stopped", 1]);
+    letGo();
+    await holding;
   });
 
   it("resume: a saved /loop whose skill is gone", async () => {
