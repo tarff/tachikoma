@@ -10,10 +10,12 @@ import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
 import type { ClaudeBox } from "../sandbox/claudeBox.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
+import type { Skill } from "../skills/load.js";
 import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
 import type { Place } from "../tools/files.js";
 import { reportStuckTool } from "../tools/loop.js";
+import type { RoundSkill } from "../tools/skill.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type AuthStatusRun, checkSignIn } from "../workers/claudeAuth.js";
 import { workerEnv } from "../workers/claudeEnv.js";
@@ -56,6 +58,9 @@ export interface LoopRound {
   nextWait?: Tool;
   // Sent after its prompt, in the same message: the note of the round before, marked as Tachikoma's (W45).
   after?: Part[];
+  // Its prompt is a typed skill, read just before by the loop, the task then the line as typed (D16): the round runs it in
+  // its own copy (TasksOptions.roundSkill), and one that did not run is told in RoundEnd.skillNotRun.
+  skill?: { skill: Skill; args: string };
 }
 
 // How a loop's round ended (release 13a plan-stage2c, D10), each kept apart from the others and from the task's state and
@@ -69,7 +74,7 @@ export interface RoundEnd {
   // included, though its model had answered by then.
   limit?: Reason;
   stuck?: string; // the reason its model gave, a stop after it included
-  skillNotRun?: true; // its prompt was a skill that did not run (set from piece 5b-i on)
+  skillNotRun?: true; // its prompt was a skill that did not run, the reason said to the user already (D16)
 }
 
 // One subagent, as the panel and /tasks show it.
@@ -183,6 +188,9 @@ export interface TasksOptions {
   // its own is made from (workerEnv), read at each task's start; claudeProgram and Tachikoma's own unless given.
   claudeProgram?: (env: NodeJS.ProcessEnv) => Program | undefined;
   env?: NodeJS.ProcessEnv;
+  // How a loop's round runs a skill its prompt is (release 13a plan-stage2c, D16; tools/skill.ts, roundSkills); a launch
+  // whose loops start rounds gives it.
+  roundSkill?: RoundSkill;
 }
 
 // A Claude Code worker's name as listed, from names.ts's reading of it (release 12c plan, step 9).
@@ -1188,7 +1196,13 @@ export class Tasks {
         }
       }
       if (signal.aborted) return null;
-      ended = await session.send(round?.after?.length ? [{ type: "text", text: t.task }, ...round.after] : t.task, signal);
+      // A round's skill runs in the round's own place, and is never handed the lead's command runner (D16): with the
+      // sandbox off, `ctx` holds that one, and the round has none.
+      const skill = round?.skill && this.opts.roundSkill!(round.skill.skill, round.skill.args, {
+        root: at!, gate, model: provider, ...(hooks ? { hooks } : {}), ...(boxed ? { executor: boxed.executor } : {}),
+      });
+      const parts = round?.after?.length ? [{ type: "text" as const, text: t.task }, ...round.after] : t.task;
+      ended = await session.send(parts, signal, undefined, undefined, skill);
     } finally {
       working?.();
       if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
@@ -1200,6 +1214,12 @@ export class Tasks {
       if (seen) seen.limited = true; // a writer's W71 says it was stopped (#writer; step 21's review)
       if (t.round) t.round.limit ??= ended.limit;
       return { state: "failed", text: subagentStopped(t.id, ended.limit) };
+    }
+    // A round's skill that did not run, nothing sent: the reason is said once, in the round's name (D16).
+    if (ended && "unexpanded" in ended) {
+      if (t.round) t.round.skillNotRun = true;
+      this.opts.bus.emit("note", `${t.id}: ${ended.unexpanded}`);
+      return { state: "failed", text: ended.unexpanded };
     }
     // Its model reported it was stuck: never done, so a writer's edits are not merged (release 13a plan, step 9).
     if (ended && "stuck" in ended) {

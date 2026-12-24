@@ -136,6 +136,34 @@ describe("invoke", () => {
 // Release 10 plan, step 17 (Q10, A5, A6): a fork skill runs in a read-only subagent, its filled text, the commands'
 // output in place, its whole task; its `disallowed-tools` go from the subagent for its whole run, and its `model` is
 // the subagent's, however the skill was started, compared with the model that would otherwise run it.
+// Release 13a plan-stage2c, piece 5b-i (its D16): a loop's round with the sandbox off gives no executor.
+describe("invoke, with nothing to run commands in", () => {
+  const without = (text: string) => {
+    const s = setup(skillOf(text));
+    const { executor: _, ...i } = s.i;
+    return { log: s.log, i };
+  };
+  const line = "/deploy was not run: it has commands, and this loop's rounds cannot run commands, as the sandbox is off.";
+
+  it("refuses a skill that has a command, inline or a block, a fork skill too, before its model is chosen", async () => {
+    for (const front of ["model: other:x\n", "model: other:x\ncontext: fork\n"])
+      for (const command of ["Now !`git status`", "```!\ngit status\n```"]) {
+        const { log, i } = without(`---\nname: deploy\ndescription: Deploys\n${front}---\n${command}\n`);
+        const made = (what: string) => () => (log.push(what), Promise.reject(new Error("not used")));
+        const models = { lead: new FakeProvider("a", []), make: made("make") as never };
+        expect(await invoke({ ...i, invokedBy: "user", models, ask: made("question") })).toEqual({ refused: line });
+        expect(log).toEqual([]);
+      }
+  });
+
+  it("runs one whose text only shows a command, in an ordinary code block or its arguments", async () => {
+    const { log, i } = without("---\nname: deploy\ndescription: Deploys\n---\n```\n!`git status`\n```\n$ARGUMENTS\n");
+    const r = await invoke({ ...i, invokedBy: "user", args: "!`git push`" });
+    expect(r).toEqual({ text: `${FOLDER}\`\`\`\n!\`git status\`\n\`\`\`\n!\`git push\`\n`, taken: [], notes: [] });
+    expect(log).toEqual([]);
+  });
+});
+
 describe("invoke, a fork skill", () => {
   const FORKED =
     "---\nname: deploy\ndescription: Deploys\ncontext: fork\ndisallowed-tools: [Write]\n---\n" +

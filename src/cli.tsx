@@ -159,7 +159,7 @@ import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "./tools/index.js";
 import { nextWaitTool, reportStuckTool } from "./tools/loop.js";
 import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
-import { skillTool } from "./tools/skill.js";
+import { roundSkills, skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
 import { MEMORY_WORDS, NAMES } from "./tui/app/constants.js";
 import { Clipboard, runTool, systemTool } from "./tui/clipboard.js";
@@ -1403,6 +1403,8 @@ const tasks = new Tasks({
   // the same the lead's delegate looks with before a hand-off.
   claudeProgram,
   env: process.env,
+  // A window loop's round whose prompt is a skill (release 13a plan-stage2c, D16).
+  roundSkill: roundSkills(() => ({ sessionId: session.id, budget })),
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until

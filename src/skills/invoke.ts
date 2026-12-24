@@ -2,7 +2,8 @@ import { visible } from "../core/permissions.js";
 import { truncateLeaving } from "../core/session.js";
 import type { Result, Tasks } from "../core/tasks.js";
 import type { Provider } from "../core/types.js";
-import { type Expanded, type Expanding, expand } from "./commands.js";
+import type { Executor } from "../exec/executor.js";
+import { type Expanded, type Expanding, expand, hasCommands } from "./commands.js";
 import { toolsTaken } from "./disallowed.js";
 import { type Skill, writes } from "./load.js";
 import { type Chosen, type Choosing, turnModel } from "./models.js";
@@ -13,9 +14,11 @@ import { type Chosen, type Choosing, turnModel } from "./models.js";
 // its turn needs (step 16; models.ts), none where no model is chosen; `ask`: the caller's way to ask the user, none
 // with -p. `fork`: what a fork skill's subagent needs (step 17). `waiting`: the caller's way to say that, from now until
 // the call it returns is made, it only waits for a subagent, the tool call's when the model started the skill and the
-// turn's when the user typed it (release 12a plan, step 16; A14).
-export type Invoking = Omit<Expanding, "skill"> & {
+// turn's when the user typed it (release 12a plan, step 16; A14). No `executor`: no command may run, as in a loop's round
+// with the sandbox off, and a skill that has any is refused (release 13a plan-stage2c, D16).
+export type Invoking = Omit<Expanding, "skill" | "executor"> & {
   skill: Skill;
+  executor?: Executor;
   models?: Choosing;
   ask?: (question: string) => Promise<boolean>;
   fork?: Forking;
@@ -42,7 +45,12 @@ export type Invoked =
   | { text: string; taken: string[]; notes: string[]; model?: Provider; followsEffort?: true; started?: string }
   | { refused: string; notes?: string[]; declined?: true };
 
+// Said before the skill's model is chosen, so no question comes first (the user's wording).
+const noCommands = (name: string) =>
+  `/${visible(name)} was not run: it has commands, and this loop's rounds cannot run commands, as the sandbox is off.`;
+
 export async function invoke(i: Invoking): Promise<Invoked> {
+  if (!i.executor && hasCommands(i.skill)) return { refused: noCommands(i.skill.name) };
   if (i.skill.context === "fork") return forked(i);
   // A skill the user typed has its turn's model chosen first, so a question about it comes before its commands run, and
   // a stop there runs none of them. The model's own call keeps the session's model, as in Claude Code.
@@ -72,7 +80,7 @@ const effortOf = (chosen: Chosen, otherwise: string) => (chosen.model ? (chosen.
 // task; none before a file read with `file` (tools/skill.ts), which does not come here. In the sandbox the host's
 // folder is not there (sandbox/mounts.ts), so no line: `where` is "box" exactly when the sandbox is on (cli.tsx).
 async function expanded(i: Invoking): Promise<Expanded> {
-  const r = await expand(i);
+  const r = await expand({ ...i, executor: i.executor! }); // none only for a skill without commands (invoke)
   if ("refused" in r || i.where === "box") return r;
   return { ...r, text: `Base directory for this skill: ${visible(i.skill.folder)}\n\n${r.text}` };
 }
