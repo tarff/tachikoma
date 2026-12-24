@@ -9630,7 +9630,7 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
     const lines = () => (existsSync(out) ? readFileSync(out, "utf8").split("\n").filter(Boolean) : []);
     const inputs = () => lines().map((l) => JSON.parse(l) as Record<string, unknown>);
     // The prompt `line`, typing `skill` with `args`, the user asked through `ask` when given.
-    const typed = (line: string, skill: Skill, args: string, ask?: (question: string) => Promise<boolean>) =>
+    const typed = (line: string | Part[], skill: Skill, args: string, ask?: (question: string) => Promise<boolean>) =>
       session.send(line, undefined, undefined, undefined, tool.typed(skill, args, ask));
     return { session, lead, tool, ran, notes, inputs, typed, bus };
   }
@@ -9680,6 +9680,21 @@ process.stdin.setEncoding("utf8").on("data", (d) => (text += d)).on("end", () =>
       // What was typed is the prompt, by the rules rewind and memory already have.
       expect(s.session.prompts).toEqual(["/alpha now"]);
     });
+
+  // A timer loop's round sends its prompt with the note of the round before (clilib.ts, roundPrompt; answers.md item 170): the
+  // skill's text between them, so it cannot be read as part of the note. Without a skill the parts go as they were given.
+  it("sends the skill's text before a note given with the typed line, and without a skill keeps the order given", async () => {
+    const says: Says[] = [{ event: "UserPromptExpansion", stdout: answer({ additionalContext: "mind the tests" }) }];
+    const s = await setup({ says, turns: [reply("ok"), reply("ok")] });
+    const [line, note]: Part[] = [{ type: "text", text: "/alpha now" }, { type: "text", text: "b fails", from: "note" }];
+    await s.typed([line!, note!], skillOf("alpha"), "now");
+    expect(s.lead.seen[0]!.at(-1)!.parts).toEqual([
+      line, expect.objectContaining({ from: "skill" }), note, hookText("UserPromptExpansion", "mind the tests"),
+    ]);
+    expect(s.session.prompts).toEqual(["/alpha now"]);
+    await s.session.send([note!, line!]);
+    expect(s.lead.seen[1]!.at(-1)!.parts).toEqual([note, line]);
+  });
 
   it.each([
     ["a block", JSON.stringify({ decision: "block", reason: "not today" }), 0, { blocked: "not today" },

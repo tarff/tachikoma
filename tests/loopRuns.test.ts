@@ -1197,6 +1197,7 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     expect([await r.closed, r.stdout(), r.stderr(), h.sent.length]).toEqual([0, "done\n", "", 2]);
     const asked = lastText(h.sent[0]!);
     for (const text of ["/alpha the plan", "Look at the plan.", noteBefore(note)]) expect(asked.split(text), text).toHaveLength(2);
+    expect(asked.indexOf(noteBefore(note))).toBeGreaterThan(asked.indexOf("Look at the plan.")); // after the skill's own text
     expect(lines(readFileSync(seen, "utf8")).map((l) => JSON.parse(l) as unknown)).toEqual([["/alpha the plan", false]]);
     expect(h.sent[0]!.tools!.map((t) => t.function.name)).toEqual(expect.arrayContaining(["report_stuck", "next_wait"]));
     expect(lastText(h.sent[1]!)).toContain(waitSet(2 * ONE_MINUTE));
