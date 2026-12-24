@@ -1266,6 +1266,12 @@ describe("a loop taken over to be carried on", () => {
     exits();
     expect(all(m.dir)).toEqual(was);
   }
+  // Refused, its lock is still held until the process ends.
+  async function staysHeld(loops: string, id: string) {
+    expect(await over(loops, id)).toHaveProperty("refused");
+    expect(inUse(loops, id)).toBe(true);
+    exits();
+  }
 
   it("has its lock held, its limits, its round and the line to say, and nothing written before it runs again", async () => {
     const m = made({ name: "nightly" }, [RUNNING, { row: "time", time: 4000 }]);
@@ -1338,6 +1344,7 @@ describe("a loop taken over to be carried on", () => {
     const count = vi.fn<Count>();
     await refused(m, m.id, [W79(m.id, why)], { count });
     expect(count).not.toHaveBeenCalled();
+    await staysHeld(m.loops, m.id);
   });
 
   it.each<[string, (folder: string, id: string) => void]>([
@@ -1402,8 +1409,10 @@ describe("a loop taken over to be carried on", () => {
     ]);
     renameSync(m.file, `${m.file}.away`);
     await refused(m, m.id, [W37(m.id)]);
+    await staysHeld(m.loops, m.id);
     renameSync(`${m.file}.away`, m.file);
     await refused(m, m.id, [W35(m.id, "rounds left (1 of 1)", "--max-rounds 2")]);
+    await staysHeld(m.loops, m.id);
     expect(await taken(m.loops, m.id, { rounds: 2 })).toMatchObject({ limits: { rounds: 2 }, round: 2, line: W36(m.id, "2 of 2") });
   });
 
