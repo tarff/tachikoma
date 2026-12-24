@@ -1693,6 +1693,15 @@ describe("a loop's owner:", { timeout: 60_000 }, () => {
     expect(await w.lines()).toStrictEqual({ lines: [], loop: { kind: "unknown", error: lock } });
   });
 
+  it("a merge log that cannot be read, in another session's folder whose record names the copy, is no held lock either", async () => {
+    const w = await owned();
+    const log = path.join((await w.cutShort("t1", { session: "s9" })).folder, "merge-1.jsonl");
+    writeFileSync(log, `not a row\n${readFileSync(log, "utf8")}`);
+    const error = `${log} has a line that is not a merge log row`;
+    expect(await w.lines()).toStrictEqual({ lines: [error], loop: { kind: "unknown", error } });
+    expect(w.texts()).toEqual(HALF("t1"));
+  });
+
   it("of an ordinary error and a held lock the first is what is said, and only a held lock that comes first is said to be held", async () => {
     for (const heldFirst of [false, true]) {
       const w = await owned();
