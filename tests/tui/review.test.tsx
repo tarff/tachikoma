@@ -21,8 +21,9 @@ import { tryLock } from "../../src/auth/lock.js";
 import type { Protection } from "../../src/core/permissions.js";
 import { onPath } from "../../src/exec/env.js";
 import { readKeybindings } from "../../src/keybindings.js";
-import { type ApplyOptions, applyChange } from "../../src/sandbox/apply.js";
-import { changes } from "../../src/sandbox/changes.js";
+import { type ApplyOptions, applyChange, toReview } from "../../src/sandbox/apply.js";
+import { type Change, changes } from "../../src/sandbox/changes.js";
+import { fileDiff } from "../../src/sandbox/diff.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { Bindings, DEFAULTS, tableOf } from "../../src/tui/bindings.js";
@@ -296,10 +297,15 @@ describe("Review of a copy whose files changed after they were applied", SLOW, (
     expect(rowWith(app, "a.txt")).toMatch(/^changed +a\.txt +keep$/);
     expect(rowWith(app, "b.txt")).toBe("");
     expect(rowWith(app, "new.txt")).toMatch(/^deleted +new\.txt +keep$/);
-    // The snapshot never had this one, so there is nothing to show of it.
+    // Each diff is what applying changes in the project, which holds what the first apply put there.
+    await press(app, "\r");
+    await until(app, "changed a.txt");
+    expect(rowsOf(app).slice(0, 4)).toEqual(["changed a.txt", "@@ -1 +1 @@", "-one", "+two"]);
+    await press(app, ESC);
+    await until(app, TOP);
     await press(app, DOWN, "\r");
     await until(app, "deleted new.txt");
-    expect(rowsOf(app).slice(0, 2)).toEqual(["deleted new.txt", "no lines to show"]);
+    expect(rowsOf(app).slice(0, 3)).toEqual(["deleted new.txt", "@@ -1 +0,0 @@", "-one"]);
     await press(app, ESC);
     await until(app, TOP);
     await press(app, "a");
@@ -377,12 +383,109 @@ describe("Review's diff", SLOW, () => {
     w.box("a.txt", "one\ntwo\n");
     w.save();
     const c = (await changes(w.manifest, w.work)).changes[0]!;
-    expect(await diffOf(c, w.folder, 4)).toEqual([{ text: "too large to show: 4 bytes before, 8 after" }]);
-    expect(await diffOf(c, w.folder, 8)).toEqual([
+    expect(await diffOf(c, w, 4)).toEqual([{ text: "too large to show: 4 bytes before, 8 after" }]);
+    expect(await diffOf(c, w, 8)).toEqual([
       { text: "@@ -1 +1,2 @@", color: "accent" },
       { text: " one" },
       { text: "+two", color: "success" },
     ]);
+  });
+});
+
+// Release 13a, piece 2b-36: a file applied before and listed again is compared with the project's file as it is now, not
+// with the snapshot's, so its diff is what applying it changes.
+describe("The diff of a change listed again after it was applied", SLOW, () => {
+  const ctxOf = (w: World) => ({ root: w.root, base: path.join(w.folder, "base"), work: w.work, manifest: w.manifest, session: "s1" });
+  const review = async (w: World) => (await toReview(w.manifest, w.folder, "s1")).changes;
+  const bytes = (file: string) => (existsSync(file) ? readFileSync(file) : Buffer.alloc(0));
+  const gone = (w: World, rel: string) => unlinkSync(path.join(w.work, rel));
+  // `first` in the copy, all of it applied, then `then`: the one change the review now lists.
+  async function again(w: World, first: () => void, then: () => void): Promise<Change> {
+    first();
+    w.save();
+    for (const c of await review(w)) expect(await applyChange(c, ctxOf(w))).toEqual({ path: c.path, result: "applied" });
+    then();
+    const listed = await review(w);
+    expect(listed.length).toBe(1);
+    expect(listed[0]!.applied).toBeDefined();
+    return listed[0]!;
+  }
+  const texts = (lines: { text: string }[]) => lines.map((l) => l.text);
+
+  it("is the very difference applying makes in the project's file", async () => {
+    const rows: [string, (w: World) => void, (w: World) => void, string[]][] = [
+      ["a.txt", (w) => w.box("a.txt", "1\n2\n"), (w) => w.box("a.txt", "1\n3\n"), ["@@ -1,2 +1,2 @@", " 1", "-2", "+3"]],
+      ["a.txt", (w) => w.box("a.txt", "1\n2\n"), (w) => w.box("a.txt", "a\n"), ["@@ -1,2 +1 @@", "-1", "-2", "+a"]], // as the snapshot had it
+      ["a.txt", (w) => w.box("a.txt", "1\n"), (w) => gone(w, "a.txt"), ["@@ -1 +0,0 @@", "-1"]],
+      ["a.txt", (w) => gone(w, "a.txt"), (w) => w.box("a.txt", "a\n"), ["@@ -0,0 +1 @@", "+a"]],
+      ["new.txt", (w) => w.box("new.txt", "1\n"), (w) => w.box("new.txt", "2\n"), ["@@ -1 +1 @@", "-1", "+2"]],
+      ["new.txt", (w) => w.box("new.txt", "1\n"), (w) => gone(w, "new.txt"), ["@@ -1 +0,0 @@", "-1"]], // in neither copy
+      ["a.txt", (w) => w.box("a.txt", `${ZERO}1`), (w) => w.box("a.txt", "1\n"), ["binary file: 2 bytes before, 2 after"]],
+      ["a.txt", (w) => w.box("a.txt", "1\n"), (w) => w.box("a.txt", `${ZERO}123`), ["binary file: 2 bytes before, 4 after"]],
+    ];
+    for (const [rel, first, then, said] of rows) {
+      const w = world({ "a.txt": "a\n" });
+      const c = await again(w, () => first(w), () => then(w));
+      const before = bytes(w.at(rel));
+      const diff = await diffOf(c, w);
+      expect(texts(diff)).toEqual(said);
+      expect(await applyChange(c, ctxOf(w))).toEqual({ path: rel, result: "applied" });
+      expect(diff).toEqual(fileDiff(before, bytes(w.at(rel))));
+    }
+  });
+
+  it("shows the project's file as the user left it: edited, deleted, or not text", async () => {
+    const rows: [(w: World) => void, string[]][] = [
+      [(w) => w.user("a.txt", "1\nmine\n"), ["@@ -1,2 +1 @@", "-1", "-mine", "+2"]],
+      [(w) => unlinkSync(w.at("a.txt")), ["@@ -0,0 +1 @@", "+2"]],
+      [(w) => w.user("a.txt", `${ZERO}mine`), ["binary file: 5 bytes before, 2 after"]],
+    ];
+    for (const [edit, said] of rows) {
+      const w = world({ "a.txt": "a\n" });
+      const c = await again(w, () => w.box("a.txt", "1\n"), () => w.box("a.txt", "2\n"));
+      edit(w);
+      expect(texts(await diffOf(c, w))).toEqual(said);
+    }
+    const w = world({ "d/a.txt": "a\n" });
+    const c = await again(w, () => w.box("d/a.txt", "1\n"), () => gone(w, "d/a.txt"));
+    await removeTree(w.at("d")); // its folder with it
+    expect(texts(await diffOf(c, w))).toEqual(["no lines to show"]);
+  });
+
+  it("says why nothing can be applied, and reads nothing, where the project has a link or a folder now", async () => {
+    const link = (part: string) => `${part} is a link, and apply never writes through one`;
+    const rows: [(w: World) => void | Promise<void>, string][] = [
+      [(w) => (unlinkSync(w.at("d/kept.txt")), mkdirSync(w.at("d/kept.txt"))), "deleted on one side, or no longer a file; resolve it by hand"],
+      [async (w) => (await removeTree(w.at("d")), w.user("d", "a file\n")), "deleted on one side, or no longer a file; resolve it by hand"],
+      [(w) => (unlinkSync(w.at("d/kept.txt")), symlinkSync(w.outside, w.at("d/kept.txt"), "junction")), link("d/kept.txt")],
+      [async (w) => (await removeTree(w.at("d")), symlinkSync(w.outside, w.at("d"), "junction")), link("d")], // a kept.txt is in there
+    ];
+    for (const [edit, said] of rows) {
+      const w = world({ "d/kept.txt": "a\n" });
+      const c = await again(w, () => w.box("d/kept.txt", "1\n"), () => w.box("d/kept.txt", "2\n"));
+      await edit(w);
+      expect(await diffOf(c, w)).toEqual([{ text: said }]);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("says a changed executable flag as the project's file has it (not on Windows, which has none)", async () => {
+    const make = (w: World, text: string, mode: number) => (existsSync(path.join(w.work, "run.sh")) && gone(w, "run.sh"), writeFileSync(path.join(w.work, "run.sh"), text, { mode }));
+    for (const [had, now, said] of [
+      [0o755, 0o755, ["@@ -1 +1 @@", "-1", "+2"]], // the first apply set it already
+      [0o755, 0o644, ["executable: yes before, no after", "@@ -1 +1 @@", "-1", "+2"]],
+    ] as const) {
+      const w = world({ "run.sh": "a\n" });
+      const c = await again(w, () => make(w, "1\n", had), () => make(w, "2\n", now));
+      expect(texts(await diffOf(c, w))).toEqual(said);
+    }
+  });
+
+  it("leaves any other change compared with the snapshot, also when the user edited the file", async () => {
+    const w = world({ "a.txt": "a\n" });
+    w.box("a.txt", "1\n");
+    w.user("a.txt", "mine\n");
+    w.save();
+    expect(texts(await diffOf((await review(w))[0]!, w))).toEqual(["@@ -1 +1 @@", "-a", "+1"]);
   });
 });
 
