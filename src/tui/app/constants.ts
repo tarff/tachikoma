@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import type { Key } from "ink";
 import { BUDGET_COMMAND } from "../../core/budgetText.js";
+import { LOOP_COMMAND } from "../../core/loopText.js";
 import type { MergeChanges, Owner } from "../../core/permissions.js";
 import type { Task } from "../../core/tasks.js";
 import { SETTINGS } from "../../settings.js";
@@ -61,11 +62,11 @@ export const isFile = (file: string) => {
   }
 };
 
-// /budget's entry is W36 (release 12a plan, step 20), after /tasks.
+// /budget's entry is W36 (release 12a plan, step 20), after /tasks; /loop's is W59 (release 13a plan, part 2c, piece 8).
 export const COMMANDS =
   "/lead <provider:model>, /model, /login chatgpt, /logout chatgpt, /clear, /resume, /branch [name], /rename <name>, " +
-  `/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, ${BUDGET_COMMAND}, /hooks, /mcp, /memory, ` +
-  "/lesson <text>, /index, /new-skill [words], /errors, /screen, /settings, /keybindings, /vim, /exit";
+  `/export [file], /compact [words], /autocompact <tokens>, /rewind, /tasks, ${BUDGET_COMMAND}, ${LOOP_COMMAND}, ` +
+  "/hooks, /mcp, /memory, /lesson <text>, /index, /new-skill [words], /errors, /screen, /settings, /keybindings, /vim, /exit";
 // Release 8a plan, Task 7's words, approved by the user on 2026-11-06: the `/` menu's notes; /resume with no other
 // session saved; /branch before any prompt, or once saving has stopped (session.ts, "Saving fails"), and /rename then, as
 // nothing they wrote would be saved; and the in-window list's hint, whose Esc closes the list where `tachi -r`'s quits.

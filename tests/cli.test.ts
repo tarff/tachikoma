@@ -24,6 +24,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, v
 import { boxProtection, dropOnExit, keptForReview, type Network, sandboxReady, sandboxStart } from "../src/clilib.js";
 import { HELP_BUDGET, HELP_FLAGS, noPriceAtLaunch } from "../src/core/budgetText.js";
 import { projectFile } from "../src/core/datadir.js";
+import { HELP_LOOP } from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { openSession, sessionsDir } from "../src/core/sessions.js";
 import { localDate } from "../src/core/setup.js";
@@ -2316,11 +2317,12 @@ setInterval(() => {}, 1000);`,
   // Release 8c plan, Task 10: /mcp after the /hooks part, in the plan's words.
   // Background commands plan, Task 9: /tasks lists both kinds, in the plan's words.
   // Release 12a plan, step 8: /budget now sits between the /tasks part and /hooks (W35).
+  // Release 13a plan, part 2c, piece 8: and /loop between /budget and /hooks (W8).
   it("lists /hooks in the help, after /tasks, and /mcp after it", () => {
     expect(tachi("--help").stdout).toContain(
       "/tasks lists\nsubagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows\n" +
         "the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;\n" +
-        "/budget cost off removes it), /hooks lists\n" +
+        `/budget cost off removes it),\n${HELP_LOOP} /hooks lists\n` +
         "the hooks in force, /mcp lists the MCP servers, /memory",
     );
   });
@@ -2328,7 +2330,7 @@ setInterval(() => {}, 1000);`,
   // Release 12a plan, step 8: W35 in the "In a session" paragraph, after the /tasks part, word for word as approved.
   it("lists /budget in the help, after /tasks", () => {
     const help = tachi("--help").stdout.replace(/\s+/g, " ");
-    expect(help).toContain(`/tasks stop stops them), ${HELP_BUDGET} /hooks lists`);
+    expect(help).toContain(`/tasks stop stops them), ${HELP_BUDGET} ${HELP_LOOP.replace(/\s+/g, " ")} /hooks lists`);
   });
 
   // Release 12a plan, step 8: W34, after the --no-memory line, as approved.

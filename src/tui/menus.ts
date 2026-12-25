@@ -2,6 +2,7 @@ import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import type { Prompt } from "@modelcontextprotocol/client";
 import { BUDGET_MENU } from "../core/budgetText.js";
+import { LOOP_MENU } from "../core/loopText.js";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import type { Servers } from "../mcp/servers.js";
@@ -47,6 +48,7 @@ const COMMANDS: { label: string; run: string; note: string }[] = [
   // Background commands plan, "Lines this plan adds".
   { label: "/tasks", run: "/tasks", note: "List subagents and background commands; /tasks t1 shows one, /tasks stop stops them" },
   { ...BUDGET_MENU, run: "/budget" }, // release 12a plan, step 20 (W37, approved by the user 2026-12-09)
+  { ...LOOP_MENU, run: "/loop" }, // release 13a plan, part 2c, piece 8 (W59)
   { label: "/hooks", run: "/hooks", note: "List the hooks in force" }, // the user's words, 2026-11-10 (release 8b plan, Task 12)
   { label: "/mcp", run: "/mcp", note: "List the MCP servers" }, // release 8c plan, "Lines this plan adds"
   { label: "/memory", run: "/memory", note: MEMORY_WORDS.memoryNote }, // 8d plan, step 28
