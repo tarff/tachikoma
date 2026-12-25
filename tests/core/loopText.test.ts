@@ -589,7 +589,16 @@ describe("loopText: the window (W46 to W59)", () => {
         `${head}the model reported it was stuck: no network. Nothing was merged; /tasks t3 shows what was kept.`,
       );
       expect(T.windowRound(2, max, "t3", "stopped")).toBe(`${head}stopped.`);
+      expect(T.windowRound(2, max, "t3", "merged")).toBe(`${head}stopped, but its changes had already been merged. /tasks t3 shows them.`);
+      expect(T.windowRound(2, max, "t3", "noAnswer")).toBe(`${head}ended without an answer. /tasks t3 shows it.`);
     }
+  });
+
+  it("ends the reason a timer round's model gave with a full stop, unless it ends a sentence already", () => {
+    for (const [reason, said] of [["no way on", "no way on."], ["no way on.", "no way on."], ["why?", "why?"], ["no!", "no!"]])
+      expect(T.windowRound(2, 5, "t3", { stuck: reason! })).toBe(
+        `Loop round 2 of 5 (t3): the model reported it was stuck: ${said} Nothing was merged; /tasks t3 shows what was kept.`,
+      );
   });
 
   it("shows the running loop, with and without a rounds limit", () => {

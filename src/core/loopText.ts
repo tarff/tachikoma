@@ -319,10 +319,16 @@ export const ALREADY_RUNNING = "A loop is already running; /loop stop ends it.";
 export const NOT_RUNNING = "No loop is running.";
 
 // W48: how a timer round in the window ended; `id` is its task's.
-export function windowRound(n: number, max: number | undefined, id: string, ended: "finished" | "failed" | "stopped" | { stuck: string }): string {
+export function windowRound(n: number, max: number | undefined, id: string, ended: "finished" | "failed" | "noAnswer" | "stopped" | "merged" | { stuck: string }): string {
   const how = typeof ended === "object"
-    ? `the model reported it was stuck: ${ended.stuck} Nothing was merged; /tasks ${id} shows what was kept.`
-    : { finished: `finished. /tasks ${id} shows its answer.`, failed: `a request failed. /tasks ${id} shows it.`, stopped: "stopped." }[ended];
+    ? `the model reported it was stuck: ${ended.stuck}${/[.!?]$/.test(ended.stuck) ? "" : "."} Nothing was merged; /tasks ${id} shows what was kept.`
+    : {
+        finished: `finished. /tasks ${id} shows its answer.`,
+        failed: `a request failed. /tasks ${id} shows it.`,
+        noAnswer: `ended without an answer. /tasks ${id} shows it.`,
+        stopped: "stopped.",
+        merged: `stopped, but its changes had already been merged. /tasks ${id} shows them.`, // stopped, all of them merged by then
+      }[ended];
   return `Loop round ${ofMax(n, max)} (${id}): ${how}`;
 }
 
