@@ -162,8 +162,8 @@ Start-Tachi @haiku --sandbox off --mode ask --max-cost 0.50
 2. [ ] In the wait the row is ticked, and the last minute counts down each second without the screen flickering or jumping.
 3. [ ] `/loop --until "sleep 5" --max-rounds 0 hi`, in red: `--max-rounds must be a whole number from 1 (got "0")`. The
    loop's own lines are grey. Say so if either is hard to read in your colours.
-4. [ ] `/exit` in the wait. The window closes at once. `The loop ended: the window is closing.` is **not** seen here, as it goes
-   with the full screen: a known limit.
+4. [ ] `/exit` in the wait. The window closes at once, and `The loop ended: the window is closing.` is then the last line in
+   PowerShell.
 
 **That is what the merge waits for.** If every step of parts 1 and 2 was right, say so. If one was not, its part, its number and what you
 saw are enough.

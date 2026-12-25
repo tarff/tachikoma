@@ -2001,7 +2001,7 @@ if (parsed.print !== undefined) {
   // protection worked out on the host when it opens, never the gate's view of the box; without it, no review.
   const reviewed: string[] = [];
   // SessionEnd's lines as the user left in full screen or copy mode, escaped, printed to stderr after the review's
-  // (queue.ts, leave; approved by the user, 2026-11-09), and before them a loop's in copy mode (App.tsx, windowLoops).
+  // (queue.ts, leave; approved by the user, 2026-11-09), and before them a loop's (App.tsx, windowLoops).
   const left: string[] = [];
   const copied = box?.copy;
   const copy = box && copied && {

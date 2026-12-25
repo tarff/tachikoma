@@ -24169,9 +24169,14 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
         await expectExited(app);
       });
 
-      // Copy mode's leaving draws a line of its own, then the review, in place of the conversation. The copy's box is never
-      // gone here, so no review opens.
-      it.each([["copy mode", true], ["plain classic", false]])("loop: /exit during its check in %s says its last line where it is seen, once", async (_name, copied) => {
+      // Full screen takes what it drew away with it, and copy mode's leaving draws a line of its own, then the review, in place
+      // of the conversation. The copy's box is never gone here, so no review opens.
+      it.each([
+        ["classic, in copy mode", false, true],
+        ["full screen", true, false],
+        ["full screen, in copy mode", true, true],
+        ["plain classic", false, false],
+      ])("loop: /exit during its check in %s says its last line where it is seen, once", async (_name, full, copied) => {
         const left: string[][] = [];
         const order: string[] = [];
         const copy: AppProps["copy"] = {
@@ -24180,13 +24185,15 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
           protection: async () => ({ hooks: [], files: [] }),
           ended: () => order.push("ended"),
         };
-        const { app, started, closed } = await looping("check", { leftLines: (l) => (order.push("line"), left.push(l)), ...(copied ? { copy } : {}) });
+        const { app, started, closed } = await looping("check", { full, leftLines: (l) => (order.push("line"), left.push(l)), ...(copied ? { copy } : {}) });
         await press(app, "/exit", "\r");
         await settled();
         expect([started[0]!.stopped, order]).toEqual([true, []]);
         started[0]!.run.stop();
         await waitFor(() => closed.mock.calls.length === 1);
-        expect([left, order, said(app, CLOSING)]).toEqual(copied ? [[[CLOSING]], ["line", "box", "ended"], 0] : [[], [], 1]);
+        expect(left).toEqual(full || copied ? [[CLOSING]] : []);
+        expect(order).toEqual([...(full || copied ? ["line"] : []), ...(copied ? ["box", "ended"] : [])]);
+        expect(said(app, CLOSING)).toBe(copied ? 0 : 1); // as the window drew it
         await expectExited(app);
       });
 
