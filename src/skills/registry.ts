@@ -73,7 +73,7 @@ async function readKept(
   kept: Kept,
   shown: string,
   source: Skill["source"],
-): Promise<{ skills: Skill[]; lines: string[] }> {
+): ReturnType<typeof readPlace> {
   if ("refused" in kept) return { skills: [], lines: [kept.refused] };
   try {
     const w = await walk(kept.real, kept.missing.join("/"));
@@ -85,7 +85,7 @@ async function readKept(
     if (w.entry !== "folder") return { skills: [], lines: [refused(shown, w.at, w.entry)] };
     return await readPlace(w.at, source);
   } catch (err) {
-    return { skills: [], lines: [unreadable(shown, err)] };
+    return { skills: [], lines: [unreadable(shown, err)], unread: true };
   }
 }
 
@@ -102,7 +102,8 @@ export class Registry {
   private reserved = new Set<string>();
   // The last reading started, done or failed.
   private last: Promise<unknown> = Promise.resolve();
-  // The lines said already: the last taken reading's, and those of readings since that were not taken.
+  // The lines said already: the last taken reading's, and those of readings since that were not taken. A reading that
+  // could not read a skills folder adds its own too, as it says nothing of what was there (the review of piece 2c-16).
   private told = new Set<string>();
 
   private constructor(
@@ -133,10 +134,12 @@ export class Registry {
     const lines: string[] = [];
     const builtIn: Skill[] = [];
     const ours = new Set<string>();
+    let unread = false;
     for (const [i, dir] of (this.places.builtIn ?? [SUPERPOWERS, TACHIKOMA]).entries()) {
       const r = await readPlace(dir, "builtin");
       builtIn.push(...r.skills);
       lines.push(...r.lines);
+      if (r.unread) unread = true;
       if (i === 0) for (const s of r.skills) for (const n of [s.name, s.alias]) if (n !== undefined) ours.add(n);
     }
     const user = await readKept(this.kept.user, path.join(this.places.home, SETTINGS_DIR, SKILLS), "userSettings");
@@ -192,7 +195,7 @@ export class Registry {
     this.superpowers = ours;
     this.reserved = taken;
     const said = fresh();
-    this.told = new Set(lines);
+    this.told = new Set(unread || user.unread || project.unread ? [...this.told, ...lines] : lines);
     return said;
   }
 

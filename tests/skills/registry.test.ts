@@ -408,6 +408,28 @@ describe("Registry", () => {
     expect([await r.read(), r.lookup("one"), r.lines.length]).toEqual([[], undefined, 3]);
   });
 
+  // The review of piece 2c-16: a round's reading, or a save's, is taken also when a skills folder could not be read.
+  it.each(["listed", "reached"] as const)("says no line again after readings, every second one, that find the skills folder not to be %s for a moment", async (how) => {
+    const m = await machine();
+    for (const name of ["one", "two"]) await mkdir(m.at(`home/.tachikoma/skills/${name}`), { recursive: true });
+    const r = await m.open();
+    expect(r.lines).toHaveLength(2);
+    const original = vi.mocked(readPlace).getMockImplementation()!;
+    onTestFinished(() => void vi.mocked(readPlace).mockImplementation(original));
+    const away: typeof readPlace = async (dir, source) => {
+      if (source !== "userSettings") return original(dir, source);
+      if (how === "reached") throw new Error("EBUSY");
+      return original(path.join(dir, "nowhere"), source);
+    };
+    const AWAY = expect.stringMatching(/^Could not read the skills folder /);
+    for (let i = 0; i < 2; i++) {
+      vi.mocked(readPlace).mockImplementation(away);
+      expect([await r.read(), await r.read()]).toEqual([[AWAY], []]);
+      vi.mocked(readPlace).mockImplementation(original);
+      expect([await r.read(), r.lines.length]).toEqual([[], 2]);
+    }
+  });
+
   it("loads the 19 built-in skills, the superpowers copy's 15 and Tachikoma's four, with no warning", async () => {
     const dir = tempDir("tachi-registry-");
     await mkdir(path.join(dir, "home"));
