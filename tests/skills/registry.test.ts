@@ -333,6 +333,43 @@ describe("Registry", () => {
     expect(r.lookup("one")?.description).toBe("d");
   });
 
+  // The review of piece 15a-2: a reading made as a skill's folder was refused is taken only when it finds that skill.
+  it("takes a reading for a refused skill only when it finds a skill in that folder, and never puts an older list back", async () => {
+    for (const newer of ["before", "after"] as const) {
+      const m = await machine();
+      await m.put("home/.tachikoma/skills/one/SKILL.md", "description: before");
+      const r = await m.open();
+      const one = r.lookup("one")!;
+      const names = () => r.skills.map((s) => s.name);
+      await rm(m.at("home/.tachikoma/skills/one/SKILL.md"));
+      await m.put("home/.tachikoma/skills/fresh/SKILL.md", "description: new");
+      await r.read(one);
+      expect([names(), r.lines, r.lookup("one"), r.menu().map((e) => e.name)]).toEqual([["one"], [], one, ["one"]]);
+      // An ordinary reading, as after /new-skill saved, is taken as it is, whichever of the two is started first.
+      await Promise.all(newer === "before" ? [r.read(), r.read(one)] : [r.read(one), r.read()]);
+      expect([names(), r.lines.length]).toEqual([["fresh"], 1]);
+      await m.put("home/.tachikoma/skills/one/SKILL.md", "name: renamed\ndescription: after");
+      await r.read(one);
+      expect(names()).toEqual(["fresh", "renamed"]);
+    }
+  });
+
+  it("takes a reading for a refused skill found in its folder though another skill now has its name, or the folder's " +
+    "letters are in another case", async () => {
+    const m = await machine();
+    await m.put("builtin/one/SKILL.md", "description: built in");
+    await m.put("home/.tachikoma/skills/two/SKILL.md", "description: before");
+    const r = await m.open();
+    const [one, two] = [r.lookup("one")!, r.lookup("two")!];
+    await m.put("home/.tachikoma/skills/one/SKILL.md", "description: the user's");
+    await r.read(one);
+    expect(r.lookup("one")?.description).toBe("the user's");
+    await rm(m.at("home/.tachikoma/skills/two"), { recursive: true });
+    await m.put("home/.tachikoma/skills/TWO/SKILL.md", "description: after");
+    await r.read(two);
+    expect(r.skills.map((s) => s.description)).toEqual(["after", "the user's"]);
+  });
+
   it("loads the 19 built-in skills, the superpowers copy's 15 and Tachikoma's four, with no warning", async () => {
     const dir = tempDir("tachi-registry-");
     await mkdir(path.join(dir, "home"));

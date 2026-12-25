@@ -167,8 +167,9 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       if (file !== undefined) {
         const f = await fileOf(skill, file, o.registry.kept);
         // Another folder in the place of the skill's: this call stays refused, and the skills are read again for the next
-        // one (release 13a plan-stage2c, piece 15a-2); when that fails, the next refusal tries it anew.
-        if ("refused" in f && f.replaced) await o.registry.read?.().catch(() => {});
+        // one (release 13a plan-stage2c, piece 15a-2); when that fails or does not find this one, the next refusal tries it
+        // anew.
+        if ("refused" in f && f.replaced) await o.registry.read?.(skill).catch(() => {});
         if ("refused" in f) throw new Error(f.refused);
         return f.text;
       }
