@@ -85,11 +85,12 @@ import {
 } from "./clilib.js";
 import { Budget, type Reason, UNITS_PER_DOLLAR, unpricedUnderCostAlone } from "./core/budget.js";
 import { budgetLines, HELP_FLAGS, limitLine, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
-import { Bus } from "./core/bus.js";
+import { Bus, failsRun } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
 import { countRounds, listLoops, loopArgs, repairRefusal, type TakenOver, takeOver } from "./core/loopCommand.js";
+import { offeredInWindow } from "./core/loopContext.js";
 import { copyStep, expireLoops } from "./core/loopExpiry.js";
 import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
@@ -162,6 +163,7 @@ import { searchCodeTool } from "./tools/searchCode.js";
 import { roundSkills, skillFileTool, skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
 import { MEMORY_WORDS, NAMES } from "./tui/app/constants.js";
+import type { LoopParts } from "./tui/app/loop.js";
 import { Clipboard, runTool, systemTool } from "./tui/clipboard.js";
 import { asBlock } from "./tui/describe.js";
 import { historyFile } from "./tui/history.js";
@@ -603,7 +605,11 @@ if (refusal !== undefined) fail(refusal);
 // `/loop` is the window's: with -p it is refused before anything is sent or made, in a loop too, unless the user may type a
 // skill of that name (release 13a plan, part 2a, piece 16). The registry opened to know that, which only reads, is the one
 // the launch goes on with.
-const openSkills = () => Registry.open({ home: os.homedir(), root: process.cwd(), commands: NAMES });
+// So with -p `/loop` is not one of the commands that win over a skill of their name (plan-stage2c, D12).
+const openSkills = () => Registry.open({
+  home: os.homedir(), root: process.cwd(),
+  commands: parsed.print === undefined ? NAMES : NAMES.filter((name) => name !== "/loop"),
+});
 const loopSkills = parsed.print !== undefined && typesLoop(parsed.print) ? await openSkills() : undefined;
 if (loopSkills && !typedInPrint(parsed.print!, (spelling) => loopSkills.find(spelling))) fail(LOOP_IN_PRINT);
 const { mode, effort, maxTasks, segments, speed, sandbox } = options;
@@ -1516,17 +1522,20 @@ const tools = [
   ...(remembering ? [remembering.search, remembering.save, remembering.lesson] : []), // last, on at the launch (Q1)
   // SearchCode whenever the setting is on, the lead's alone (release 11 plan, step 16; 2b item 11).
   ...(options.search ? [searchCodeTool({ search, copy: copyMode })] : []),
-  ...(looped ? [reportStuckTool] : []), // release 13a plan, step 17
+  // The model's way out of a loop (release 13a plan, step 17): a -p loop's always, the window's as offeredNow says.
+  ...(looped || interactive ? [reportStuckTool] : []),
   // And the wait before the next round, where a timer loop's model may choose it (part 2a).
   ...(round?.handed.range
     ? [nextWaitTool(round.handed.range.shortest, round.handed.range.longest, storeWait(round.owner.ledger, (row) => addRow(round.owner.folder, row)))]
     : []),
 ];
 // Whether one of Tachikoma's own tools is offered now (release 11 plan, step 15; 2b item 12): SearchCode as the service
-// says once it has decided at its start, and as the launch decided until then.
+// says once it has decided at its start, and as the launch decided until then; and the window's report_stuck only inside
+// an until-done loop's own turn (release 13a plan-stage2c, D5).
 let searchDecided = false;
 const offeredNow = (name: string) =>
-  name !== "SearchCode" || (searchDecided ? search.offered() : searchYes || searchAtLaunch.offered);
+  (!interactive || offeredInWindow(name)) &&
+  (name !== "SearchCode" || (searchDecided ? search.offered() : searchYes || searchAtLaunch.offered));
 // The service started where memory is, or approved on the launch's yes (a later start() then does nothing). A service
 // not started has nothing to decide: it offers nothing, as the launch said, and from then on its own answer counts, so
 // that once /index approves it the next request offers SearchCode (release 11 plan, step 19).
@@ -1703,17 +1712,21 @@ session.autoCompact = loaded.settings.autoCompactWindow ?? null;
 // The open session's id at each error, so after a switch its rows carry the new one's (release 8a plan, Task 7).
 attachErrorLog(bus, errorFile, () => session.id);
 
+// What starts an until-done loop's check, -p's and the window's (release 13a plan, step 17, and plan-stage2c, D2): it may
+// have changed files, as any command that ended (commandEnded, above); not the project's in copy mode.
+const checks: LoopParts["executor"] = {
+  start(command, cwd) {
+    const run = executor.start(command, cwd);
+    const told = () => session.filesMayHaveChanged();
+    if (!copyMode) run.done.then(told, told);
+    return run;
+  },
+};
+
 if (parsed.print !== undefined) {
   let failed = false;
   bus.on("error", (e) => {
-    // A judge that cannot be reached refuses one action, as a no does, and fails no run (release 7 plan, choice 65); nor
-    // does a transcript that cannot be saved (release 8a plan, Task 5), nor a shortening's line after which the request was
-    // sent as it is (Task 13): a later line that ends the turn has no mark, and still fails it. Nor does a hook that failed
-    // (release 8b design, "What the user sees"), nor an MCP server, nor the project's answers (release 8c plan, choice 26).
-    // Nor long-term memory: work never stops for memory (8d plan, Q15). Nor search, which is off rather than
-    // half-working (release 11 design).
-    const harmless = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
-    if (!harmless.includes(e.kind) && !(e.kind === "shortening" && e.sent)) failed = true;
+    if (failsRun(e)) failed = true;
   });
   // The first limit that stopped or refused the run's work (release 12a plan, step 19): its line (W5 to W8) said once
   // on stderr, with --json too (A8), the totals (W9) at the run's end, and exit code 3 (A7).
@@ -1848,15 +1861,7 @@ if (parsed.print !== undefined) {
   // shutdown below can still spend, and loopEnd decides at the very last.
   const untilDone = ({ until, lines, owner }: NonNullable<typeof loop>): Promise<LoopResult> =>
     runUntil({
-      executor: {
-        // The check may have changed files, as any command that ended (above); not the project's in copy mode.
-        start(command, cwd) {
-          const run = executor.start(command, cwd);
-          const told = () => session.filesMayHaveChanged();
-          if (!copyMode) run.done.then(told, told);
-          return run;
-        },
-      },
+      executor: checks,
       cwd: where.root,
       command: until,
       budget,
@@ -2153,6 +2158,7 @@ if (parsed.print !== undefined) {
       // The launch's budget controller (release 12a plan, step 20): /budget, the limit's line, W44, the waiting answers'
       // check and the close's wait; with the judge, which the dollar-limit check counts (A18).
       budget: { controller: budget, judge: judgeProvider?.id, stopping: () => budgetStopping },
+      loop: { executor: checks, cwd: where.root, sandbox }, // for a loop in the window (release 13a plan-stage2c, D2)
     },
     // The kitty keyboard protocol, where the terminal has it, tells Shift+Enter from Enter. 60 frames a second, not Ink's
     // 30: at 30 the wheel felt jumpy beside Claude Code, at 60 as smooth, in the user's terminal check (2026-10-28; drawing
