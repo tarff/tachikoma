@@ -291,7 +291,7 @@ describe("Registry", () => {
   });
 
   // Release 13a plan-stage2c, piece 15a-2: the lead's `skill` tool reads the places again too, so two readings can meet.
-  it("keeps the later of two readings started one after the other, though the first is held up", async () => {
+  it.each(["an ordinary one", "one for a refused skill"] as const)("keeps the later of two readings started one after the other, though the first is held up: the later %s", async (later) => {
     const m = await machine();
     await m.put("home/.tachikoma/skills/one/SKILL.md", "description: before");
     const r = await m.open();
@@ -314,7 +314,7 @@ describe("Registry", () => {
     const first = r.read();
     await found;
     await m.put("home/.tachikoma/skills/one/SKILL.md", "description: after");
-    const second = r.read();
+    const second = later === "an ordinary one" ? r.read() : r.read(r.lookup("one"));
     // Time enough for the second to end, were it not kept waiting: another registry's opening, begun after it, reads the
     // same places and more.
     expect((await m.open()).lookup("one")?.description).toBe("after");
