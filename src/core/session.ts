@@ -183,6 +183,14 @@ const unlessStopped = <T>(p: Promise<T>, signal?: AbortSignal) =>
     });
   });
 
+// Whether the names a skill took away take this tool.
+// A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
+// step 11's review).
+export function takes(taken: Iterable<string>, name: string): boolean {
+  for (const t of taken) if (t === name || (t.endsWith("*") && name.startsWith(t.slice(0, -1)))) return true;
+  return false;
+}
+
 // How a turn ended, when a hook ended it (Session.send); `unsupplied`, when what the MCP servers supply for the prompt was
 // not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13);
 // `unexpanded`, when a typed skill did not run, with the one line saying why, and `declined` when it was refused rather
@@ -199,7 +207,10 @@ export type Ended =
   // A request of the turn's the budget refused: the lead's, the --fallback retry, the retry without pictures or a
   // shortening's summary. The turn ends with no provider error, no StopFailure and no pictures question (release 12a
   // plan, step 14).
-  | { limit: Reason; unsent?: true };
+  | { limit: Reason; unsent?: true }
+  // A tool's call that ends the turn (tools/tool.ts, endsTurn): the model's reason for reporting it was stuck, every call's
+  // result saved (release 13a plan, step 9). A stop, the user's or a hook's, that came before the turn ended wins.
+  | { stuck: string };
 
 // UserPromptExpansion's fields for a typed command that becomes a prompt, but `prompt`, which the session gives as the
 // line typed (release 10 plan, step 15; A2 and the checks' answer 3).
@@ -1272,11 +1283,17 @@ export class Session {
     // The budget controller is asked before anything else (release 12a plan, step 15): a turn it would refuse ends with
     // the limit's ending, unsent, and a prompt of the user's is reported as a refusal of something the user asked for, so
     // the limit's line is said each time (A9). A turn of background answers alone reports nothing: its caller checks
-    // first (steps 19 and 20).
+    // first (steps 19 and 20). A subagent's is work of the run's own, so its refusal is said once, as its request's is.
     const budget = this.opts.budget;
     const refused = budget?.turnRefusal();
     if (refused !== undefined) {
-      if (typed.length && !this.opts.subagent) budget!.userRefused(refused);
+      if (this.opts.subagent) {
+        try {
+          budget!.admit("subagent");
+        } catch (err) {
+          if (!(err instanceof BudgetRefusal)) throw err;
+        }
+      } else if (typed.length) budget!.userRefused(refused);
       return { limit: refused, unsent: true };
     }
     this.#running = true;
@@ -1576,11 +1593,12 @@ export class Session {
     // UserPromptExpansion, for a typed command that becomes a prompt, after UserPromptSubmit and before anything the
     // command sets going: a typed skill's commands, or an MCP prompt's fetch, which `supply` makes only once this has
     // let it through (release 10 plan, step 15). Its text for the model goes beside the expanded prompt; a block or a
-    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved.
+    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved. In a subagent, only for the skill a loop's round
+    // was handed (release 13a plan-stage2c, D16).
     const expansion: Part[] = [];
     let unexpanded: Ended | undefined;
     const expanding: Expanding = async (fields) => {
-      if (!words || this.opts.subagent || !hooks) return true;
+      if (!words || (this.opts.subagent && !skill) || !hooks) return true;
       const e = await this.#userPromptExpansion(hooks, { ...fields, prompt: words }, signal);
       if (Array.isArray(e)) expansion.push(...e);
       else unexpanded = e ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)
@@ -1677,7 +1695,10 @@ export class Session {
     }
     // A typed turn, under its prompt's number (Q4), for the saver (8d plan, step 22).
     if (prompt && this.opts.memory) this.#turnNow = { n: prompt.n, typed: words, texts: [] };
-    const own: Part[] = [...typed, ...expanded, ...(supplied ?? []), ...prompted, ...expansion, ...this.#waiting()];
+    // A typed skill's text goes right after the typed line, its last part that is no note, so a loop's notes before and
+    // after the line do not run into it (release 13a plan, parts 2a and 2b; the user's choice).
+    const lineEnd = typed.findLastIndex((p) => !(p.type === "text" && p.from === "note")) + 1;
+    const own: Part[] = [...typed.slice(0, lineEnd), ...expanded, ...typed.slice(lineEnd), ...(supplied ?? []), ...prompted, ...expansion, ...this.#waiting()];
     if (!own.length) return;
     // The text waiting for the next request goes first (Task 8), taken so it goes into exactly one message, a switch's
     // after it (release 8e plan, step 14); the note from long-term memory goes in front of the prompt (8d plan, step 24).
@@ -1975,10 +1996,14 @@ export class Session {
       // A batch that ends the turn leaves what waits for the lead waiting, so a background answer that came meanwhile
       // still starts a turn of its own (Codex review 5 of 8e, point 1).
       const ends = batch !== undefined && (batch.stop ?? batch.block) !== undefined;
+      // The reason of the first call that ends the turn (endsTurn); what waits stays waiting then too (release 13a plan,
+      // step 9). A stop returns below before it.
+      const stuck = calls
+        .flatMap((c, i) => (called[i]!.outcome === "ok" ? (this.#tool(c.name)?.endsTurn?.(entries[i]!.input) ?? []) : []))[0];
       // The model's limits last, only when the turn goes on to a request: not after a round the user or a hook stopped,
       // nor a batch that ends the turn (release 12a plan, step 25; A19).
-      const goesOn = !round.stopped && !signal?.aborted && !ends;
-      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends ? [] : this.#waiting()), ...this.#notes(), ...(goesOn ? this.#limits("results") : [])];
+      const goesOn = !round.stopped && !signal?.aborted && !ends && stuck === undefined;
+      const rest = [...this.#hookParts(), ...this.#switchParts(), ...(ends || stuck !== undefined ? [] : this.#waiting()), ...this.#notes(), ...(goesOn ? this.#limits("results") : [])];
       if (!hooked) {
         this.#push({ ...message, parts: [...message.parts, ...rest] });
         grown();
@@ -2004,6 +2029,7 @@ export class Session {
         if (!this.opts.subagent) this.#nextText.push({ event: "PostToolBatch", text: ended || line });
         return { stopped: ended };
       }
+      if (stuck !== undefined) return { stuck };
       when = "during";
       shortened = false;
     }
@@ -2172,15 +2198,9 @@ export class Session {
 
   // Whether a tool is taken away, and for how long: for the session's whole run, or for the turn by a skill (release 10
   // plan, step 11).
-  // A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
-  // step 11's review).
   #gone(name: string): "session" | "turn" | undefined {
-    const takes = (taken: Iterable<string>) => {
-      for (const t of taken) if (t === name || (t.endsWith("*") && name.startsWith(t.slice(0, -1)))) return true;
-      return false;
-    };
-    if (this.opts.takenAway && takes(this.opts.takenAway)) return "session";
-    return takes(this.#away) ? "turn" : undefined;
+    if (this.opts.takenAway && takes(this.opts.takenAway, name)) return "session";
+    return takes(this.#away, name) ? "turn" : undefined;
   }
 
   // A turn's tools taken away end with it,

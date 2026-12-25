@@ -44,7 +44,8 @@ export function specOf(model: string, lead: string): string | undefined {
 // prompt_cache_warm, context_tokens and estimated_cache_write_usd, as /lead sends them (step 16's review).
 // `effortNow`: the effort set live in the window since the launch, if it was (Session.effortNow). `unpriced`: the
 // launch's dollar-limit check with `spec` taking part beside everyone taking part now, the model with no price when a
-// dollar limit would stand alone (release 12a plan, step 21; A18); none, no check.
+// dollar limit would stand alone (release 12a plan, step 21; A18); none, no check. `picked`: told the model as it is
+// chosen, right after that check's last look (release 13a plan-stage2c, D16).
 export interface Choosing {
   lead: Provider;
   make: (spec: string) => Provider;
@@ -52,6 +53,7 @@ export interface Choosing {
   contextTokens?: number;
   effortNow?: () => { effort: Effort | undefined } | undefined;
   unpriced?: (spec: string) => string | undefined;
+  picked?: (model: Provider) => void;
 }
 
 // `ask`: the caller's way to ask the user, a yes or no; none with -p. `fork`: the model is a fork skill's subagent's
@@ -124,6 +126,7 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
   const live = () => {
     const now = i.effortNow?.();
     if (chosen.followsEffort && now) model.setEffort?.(now.effort);
+    i.picked?.(model);
     return chosen;
   };
   if (spec === lead.id) return live();
@@ -166,5 +169,9 @@ export async function turnModel(i: TurnModelInput): Promise<Chosen | undefined> 
       if (!yes) return stays(`you said no to ${shown}.`);
     }
   }
+  // The limits may have changed while the user or a hook was asked, so the check is made once more, with nothing waited for
+  // between it and the choice (release 13a plan-stage2c, D16).
+  const now = i.unpriced?.(spec);
+  if (now !== undefined) return stays(noPriceStays(visible(now)));
   return live();
 }

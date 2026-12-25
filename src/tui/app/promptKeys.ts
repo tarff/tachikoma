@@ -63,11 +63,27 @@ export const promptKeys = (ui: UI, fns: Fns) => {
     else fns.send(e);
   };
 
+  // Whether what is typed waits in the queue: during a turn, and as long as a loop holds the foreground, between its turns
+  // too (release 13a plan, part 2c, its D18), which it wakes.
+  const waits = () => ui.working.current || ui.foreground.held;
+  const wait = (d: Draft) => {
+    ui.queue.current.push(d);
+    ui.foreground.wake();
+  };
+  // What a loop has the window read at once (queue.ts, readAtOnce) goes past the queue, under whatever is said by then, at
+  // the bottom, where it is seen.
+  const atOnce = (d: Draft): boolean => {
+    if (!fns.readAtOnce(d.text)) return false;
+    ui.view.current = FOLLOWING;
+    fns.endRun();
+    void fns.submit(d);
+    return true;
+  };
   // A key bound to command:<name>, and Alt+P's /model, run the command as if typed then, the prompt's text left as it
   // is: during a turn it waits in the queue (choice 21). As typed, it brings the hint row's "?" (TUI design pass, Task 14).
   const command = (text: string) => {
     ui.typed.current = true;
-    if (ui.working.current) return void ui.queue.current.push({ text, spans: [] });
+    if (waits()) return void (atOnce({ text, spans: [] }) || wait({ text, spans: [] }));
     ui.view.current = FOLLOWING;
     void fns.submit({ text, spans: [] });
   };
@@ -77,8 +93,8 @@ export const promptKeys = (ui: UI, fns: Fns) => {
     fns.keep(e.text);
     ui.editor.current = load(e, "");
     fns.freshText();
-    if (!ui.working.current) void fns.submit(e);
-    else if (e.text.trim()) ui.queue.current.push(trimmed(e));
+    if (!waits()) void fns.submit(e);
+    else if (e.text.trim() && !atOnce(e)) wait(trimmed(e));
   };
   // Ctrl-C during a turn, or Up on an empty prompt: the queue comes back into the prompt, one entry a
   // line, after what is there, to edit or send, with its pictures' spans.

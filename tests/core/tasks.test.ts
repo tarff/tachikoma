@@ -1,9 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { Budget, BudgetRefusal } from "../../src/core/budget.js";
 import { limitsText } from "../../src/core/budgetText.js";
+import { Ledger } from "../../src/core/loopLedger.js";
+import { conversationNotSaved } from "../../src/core/loopText.js";
 import { type Ask, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
 import { Stats } from "../../src/core/stats.js";
@@ -17,11 +20,15 @@ import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import type { ServerConfig } from "../../src/mcp/config.js";
 import { Servers } from "../../src/mcp/servers.js";
+import { Meter } from "../../src/providers/metered.js";
 import { OpenAIProvider } from "../../src/providers/openai.js";
 import { BoxState } from "../../src/sandbox/executor.js";
 import { firstLine } from "../../src/tools/commands.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { readFileTool } from "../../src/tools/files.js";
+import { reportStuckTool } from "../../src/tools/loop.js";
+import type { Tool } from "../../src/tools/tool.js";
+import type { Program } from "../../src/workers/claudeProgram.js";
 import { Bus, FakeProvider, Held, callTool, collectErrors, fileTempDir, reply, tempContext, tempDir, texts, usage } from "../helpers.js";
 import { fakeServer, readLog } from "../mcp/fake.js";
 
@@ -32,6 +39,7 @@ async function setup(
     limits?: { started: number; moved: number; most: number };
     commandEnded?: () => void;
     budget?: Budget; fallback?: Provider; interactive?: boolean; kit?: Kit;
+    claudeProgram?: () => Program; env?: NodeJS.ProcessEnv; tools?: Tool[];
   } = {},
 ) {
   const bus = new Bus();
@@ -42,7 +50,7 @@ async function setup(
     max: opts.max ?? 8,
     worker: typeof worker === "function" ? worker : () => worker,
     system: "sub",
-    tools: [readFileTool],
+    tools: opts.tools ?? [readFileTool],
     ctx: { ...ctx, gate },
     ...(opts.transcript ? { transcript: opts.transcript } : {}),
     ...(opts.limits ? { limits: opts.limits } : {}),
@@ -51,6 +59,8 @@ async function setup(
     ...(opts.fallback && { fallback: opts.fallback }),
     ...(opts.interactive !== undefined && { interactive: opts.interactive }),
     ...(opts.kit && { kit: opts.kit }),
+    ...(opts.claudeProgram && { claudeProgram: opts.claudeProgram }),
+    ...(opts.env && { env: opts.env }),
   });
   return { bus, tasks, ctx, errors: collectErrors(bus) };
 }
@@ -164,6 +174,29 @@ describe("Tasks", () => {
     expect(tasks.wakes()).toBe(true);
     expect(tasks.take()).toEqual(["Background task t1 (find x) failed: rate limited"]);
     expect(errors.map((e) => [e.kind, e.attempted, e.message])).toEqual([["provider", "t1: request to fake:w", "rate limited"]]);
+  });
+
+  // Release 13a plan, step 9: not done, so a writer's edits are never merged (writers.test.ts), a loop's round with W74.
+  it("ends a subagent that reports it is stuck as failed, never done, its result carrying the reason", async () => {
+    const worker = new FakeProvider("w", [callTool("c1", "report_stuck", { reason: "no such file" }), reply("never")]);
+    const { tasks, errors } = await setup(worker, { tools: [reportStuckTool] });
+    const t = tasks.start("find x", { background: true });
+    expect(await t.done).toEqual({ state: "failed", text: "no such file", stuck: "no such file" });
+    expect([t.state, worker.seen.length, errors]).toEqual(["failed", 1, []]);
+    expect(tasks.take()).toEqual(["Background task t1 (find x) failed: no such file"]);
+  });
+
+  // Release 13a plan-stage2c, piece 5a: what a loop's round is given, no other subagent is (tests/core/writers.test.ts).
+  it("loop round: an ordinary subagent is not marked, and is offered neither report_stuck nor next_wait", async () => {
+    const worker = new Held();
+    const { tasks } = await setup(worker);
+    const both = [true, false].map((background) => tasks.start("find x", { background }));
+    await settle();
+    expect(worker.asked.map((r) => r.tools.map((s) => s.name))).toEqual([["read_file"], ["read_file"]]);
+    expect(both.map((t) => t.round)).toEqual([undefined, undefined]);
+    tasks.stop();
+    expect((await both[0]!.done).state).toBe("stopped");
+    expect(both.map((t) => t.round)).toEqual([undefined, undefined]);
   });
 
   it("does not wake the lead for a subagent the user stopped, but tells it with the next message", async () => {
@@ -1281,6 +1314,30 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     expect(tasks.take()).toEqual([`Background task t1 (find x) failed: t1 was stopped: ${REQUESTS}.`]);
   });
 
+  // Release 13a (answers.md item 95): a SubagentStart hook holds each subagent but the first back, so their turns begin once
+  // the last request is used. `lead`: whether the lead's own request is refused after them, as in an ordinary run.
+  it.each([["and says no more when the lead's own request is refused after them", true], ["though nothing of the lead's is refused", false]] as const)(
+    "says the limit once when several subagents are refused as their turns begin, %s", async (_name, lead) => {
+      const delegate = (n: number) => ({ id: `c${n}`, type: "function", function: { name: "delegate", arguments: JSON.stringify({ description: "look", task: "look" }) } });
+      const sent = stubbed(...(lead ? [chat({ tool_calls: [delegate(1), delegate(2), delegate(3)] }, "tool_calls")] : []), answer("found"));
+      const budget = new Budget({ limits: { requests: lead ? 2 : 1 } });
+      const hits: string[] = [];
+      budget.onHit((reason) => hits.push(reason));
+      const provider = new OpenAIProvider("ollama", "m", budget);
+      const [bus, ctx] = [new Bus(), await tempContext()];
+      let used!: () => void;
+      const usedUp = new Promise<void>((r) => (used = r));
+      budget.onChange(() => void (budget.turnRefusal() && used()));
+      const fire = async (id: string) => (id !== "t1" && (await usedUp), { context: [] });
+      const hooks = { for: ({ id }: { id: string }) => ({ fire: () => fire(id), agentType: "Explore" }) } as unknown as Hooks;
+      const tasks = new Tasks({ bus, max: 8, worker: () => provider, system: "sub", tools: [], ctx, budget, hooks });
+      const session = new Session({ lead: provider, tools: [delegateTool(tasks, { headless: true })], system: "t", ctx, bus, budget });
+      if (lead) expect(await session.send("go")).toEqual({ limit: "requests" });
+      else await Promise.all([1, 2, 3].map(() => tasks.start("look", { background: true }).done));
+      expect([sent.length, hits]).toEqual([lead ? 2 : 1, ["requests"]]);
+      expect(tasks.all.map((t) => (t as SubagentTask).answer)).toEqual(["found", `t2 was stopped: ${REQUESTS}.`, `t3 was stopped: ${REQUESTS}.`]);
+    });
+
   it("gives each subagent's session the controller: a call it asks for on the unknown path is not run", async () => {
     const budget = new Budget({ limits: { cost: 1_000_000 } });
     const answers = [() => (budget.settle("unknown"), callTool("c1", "read_file", { path: "a.txt" })), () => reply("done")];
@@ -1343,6 +1400,71 @@ describe("Tasks and the budget (release 12a plan, step 16)", () => {
     second.answer("y");
     await b.done;
     expect(tasks.takingPart()).toEqual([]);
+  });
+});
+
+// Release 13a plan, step 6: with a loop's ledger, no subagent or Claude Code task starts spending once the lead's
+// conversation has stopped being saved. The subagent's provider is a real metered one over a stand-in fetch, as a fake
+// provider never passes the meter; the Claude Code program is the stand-in, answering the sign-in check for the form it was
+// started as.
+describe("Tasks and a loop's ledger (release 13a plan, step 6)", () => {
+  // `file`: the lead's saved session, whose first line is the task manager's, naming the subagent or task it starts.
+  async function inLoop(file: string) {
+    const dir = fileTempDir("tachi-tasks-ledger-");
+    const lead = new Transcript(path.join(dir, file), path.join(dir, "pictures"), { inherits: true });
+    const budget = new Budget();
+    const rows: string[] = [];
+    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.saveFailed = () => lead.failed;
+    ledger.ready();
+    budget.ledger = ledger;
+    const sent: string[] = [];
+    const meter = new Meter(budget, "openrouter:some/model", (async (url: string) => (sent.push(url), new Response("{}"))) as unknown as typeof fetch);
+    const worker: Provider = {
+      id: meter.provider,
+      complete: (req) => meter.run(req, async (r) => (await meter.fetch("https://api.test/v1", { signal: r.signal! }), reply("found it"))),
+    };
+    const program = path.join(dir, "claude.mjs");
+    const standin = pathToFileURL(path.resolve("tests/standin/claude.mjs")).href;
+    writeFileSync(program, `if (process.argv[2] === "auth" && process.env.ANTHROPIC_API_KEY) process.env.TACHI_TEST_STANDIN_CLAUDE_AUTH = "auth-api-key";\nawait import(${JSON.stringify(standin)});\n`);
+    const log = path.join(dir, "log.jsonl");
+    const { tasks } = await setup(worker, {
+      transcript: () => lead,
+      budget,
+      claudeProgram: () => ({ file: process.execPath, args: [program] }),
+      env: { ...process.env, ANTHROPIC_API_KEY: "made-up-key-for-the-claude-stand-in", TACHI_TEST_STANDIN_CLAUDE_LOG: log },
+    });
+    const programs = () => (existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n").length : 0);
+    return { tasks, lead, rows, sent, programs, dir };
+  }
+  const key = { worker: { form: "key" as const } };
+  const plan = { worker: { form: "plan" as const } };
+
+  it("loop ledger: a subagent sends no request, and fails, when the line naming it cannot be saved", async () => {
+    const l = await inLoop("."); // the saved session's path is a folder, so its first line fails
+    expect(l.lead.failed).toBeNull();
+    const r = await l.tasks.start("find x", { background: false }).done;
+    expect(l.lead.failed).not.toBeNull();
+    expect(r).toEqual({ state: "failed", text: conversationNotSaved(l.lead.failed!) });
+    expect([l.sent, l.rows]).toEqual([[], []]);
+  });
+
+  it("loop ledger: a Claude Code key task and a plan task run no program when the line naming them cannot be saved", async () => {
+    for (const form of [key, plan]) {
+      const l = await inLoop(".");
+      const r = await l.tasks.start("find x", { background: false, ...form }).done;
+      expect(r).toEqual({ state: "failed", text: conversationNotSaved(l.lead.failed!), notStarted: true });
+      expect([l.programs(), l.rows]).toEqual([0, []]);
+    }
+  });
+
+  it("loop ledger: a subagent, a key task and a plan task run as before while the conversation is saved", async () => {
+    const l = await inLoop("s1.jsonl");
+    expect(await l.tasks.start("find x", { background: false }).done).toEqual({ state: "done", text: "found it" });
+    expect((await l.tasks.start("find x", { background: false, ...key }).done).state).toBe("done");
+    expect((await l.tasks.start("find x", { background: false, ...plan }).done).state).toBe("done");
+    expect([l.sent.length, l.programs(), l.lead.failed]).toEqual([1, 4, null]); // each program: its sign-in check and its run
+    expect(l.rows).toEqual(["sent", "settled", "aside", "outcome"]);
   });
 });
 

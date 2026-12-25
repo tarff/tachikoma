@@ -29,7 +29,7 @@ import {
 import type { Program } from "../../src/memory/install.js";
 import { load, tryLock } from "../../src/memory/oslock.js";
 import { makeMemoryFolder, type MemoryPaths, memoryPaths } from "../../src/memory/paths.js";
-import { tempDir } from "../helpers.js";
+import { NO_PID, tempDir } from "../helpers.js";
 
 // The hub's supervisor (8d plan, step 20) against step 18's stand-in MemPalace (tests/memory/standin.mjs), never a real
 // hub (the real one is step 20's proof, scripts/8d/hub-proof.mjs, and step 29). The environment's Python is a script
@@ -430,7 +430,7 @@ describe("the hub's supervisor", () => {
   // has gone may have left its port to another program, which answers the health check (it needs no token); that
   // program is never sent the token, and a hub is started.
   it.each([
-    { name: "whose process is gone", pid: 2_147_000_000 },
+    { name: "whose process is gone", pid: NO_PID },
     { name: "whose process id is another program's", pid: process.pid },
   ])("never reuses a record $name, and sends what holds its port no token", async ({ pid }) => {
     const s = await setup();
@@ -471,7 +471,7 @@ describe("the hub's supervisor", () => {
     s.control({ key: "a-made-up-folder" });
     const dead = await freePort();
     staleInfo(s, "another-palace", { pid: process.pid, port: dead, palace_path: path.join(s.top, "elsewhere") });
-    staleInfo(s, "this-palace-stale", { pid: 2_147_000_000, port: dead, palace_path: s.paths.palace });
+    staleInfo(s, "this-palace-stale", { pid: NO_PID, port: dead, palace_path: s.paths.palace });
     const joined = await s.hub().join();
     expect(joined.is).toBe("on");
     expect(existsSync(path.join(s.paths.home, ".mempalace", "server", "a-made-up-folder", "serverinfo.json")))
@@ -585,7 +585,7 @@ describe("the hub's supervisor", () => {
     const a = s.hub();
     expect((await a.join()).is).toBe("on");
     // A marker for an earlier hub, left before this record was written under the lock.
-    writeFileSync(stoppingFile(s.paths), JSON.stringify({ pid: 2_147_000_000, start: "an earlier hub's start" }));
+    writeFileSync(stoppingFile(s.paths), JSON.stringify({ pid: NO_PID, start: "an earlier hub's start" }));
     const record = readFileSync(hubRecord(s.paths), "utf8");
     const b = s.hub();
     expect(await b.join()).toEqual(await a.join());
@@ -597,7 +597,7 @@ describe("the hub's supervisor", () => {
   it("removes a stale stopping marker when there is no record", async () => {
     const s = await setup();
     mkdirSync(s.paths.home, { recursive: true });
-    writeFileSync(stoppingFile(s.paths), JSON.stringify({ pid: 2_147_000_000, start: "a hub long gone" }));
+    writeFileSync(stoppingFile(s.paths), JSON.stringify({ pid: NO_PID, start: "a hub long gone" }));
     expect((await s.hub().join()).is).toBe("on");
     expect(existsSync(stoppingFile(s.paths))).toBe(false);
   });

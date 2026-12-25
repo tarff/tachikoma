@@ -4,22 +4,39 @@ import { existsSync, readFileSync, realpathSync, renameSync, statSync } from "no
 import { constants } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { withLock } from "./auth/lock.js";
 import { privateDir } from "./auth/private.js";
-import type { Budget, LimitKind } from "./core/budget.js";
-import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts } from "./core/budgetText.js";
+import type { Budget, BudgetSnapshot, BudgetUsed, LimitKind, Reason } from "./core/budget.js";
+import { FLAG_NAMES, parseCost, parseRequests, parseTime, parseTimeCounts, timeText } from "./core/budgetText.js";
 import type { Bus } from "./core/bus.js";
 import { Checkpoints } from "./core/checkpoints.js";
+import { dataDir } from "./core/datadir.js";
 import { type InstructionFile, type Instructions, type Reached, readInstructions, type Where } from "./core/instructions.js";
+import { readById } from "./core/loopCommand.js";
+import type { BlockedFor, Ledger } from "./core/loopLedger.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "./core/loopLock.js";
+import type { LoopEnd, LoopOwner, Round } from "./core/loopOwner.js";
+import type {
+  HandedRow, LoopHow, LoopLimits, LoopOptions, ReadAfresh, RoundHow, Row as LoopRow, SafetyOptions, StartRow,
+} from "./core/loopRecord.js";
+import { hasLimit, type LimitsSet, localUnderCostAlone } from "./core/loopRules.js";
+import {
+  containerStays, copyDiscarded, costAlone, endEvent, keptCopyNotUsed, keptCopyOf, type LoopEnded, NEEDS_COMMAND, NEEDS_LIMIT, noteBefore,
+  notFinished, ONLY_WITH_PRINT, parseEvery, parseRounds, recordNotWritten, ROUNDS_WITHOUT_LOOP, sessionInUse, sessionOpen, STARTS_NEW,
+  UNTIL_AND_EVERY,
+} from "./core/loopText.js";
 import { MODES, type Mode, OFFERED, type Protection, visible } from "./core/permissions.js";
 import { MEMORY_LINE, subagentPrompt, UNATTENDED_LINE } from "./core/prompt.js";
 import { REWIND_WORDS } from "./core/rewindWords.js";
 import { type Conversation, type Ended, Session, type SessionOptions } from "./core/session.js";
-import { copySession, entryOf, findSession, listSessions, openSession, removeSession, type Row, sessionPaths, Unreadable } from "./core/sessions.js";
+import {
+  copySession, entryOf, findSession, hasLoop, listSessions, loopsBeside, openSession, removeSession, type Row, sessionPaths, Unreadable,
+} from "./core/sessions.js";
 import { type Known, sameSetup } from "./core/setup.js";
 import type { CommandTask, Tasks } from "./core/tasks.js";
 import { clearLeftovers } from "./core/restore.js";
 import { type Line, pathsOf, type Read, readTranscript, Transcript } from "./core/transcript.js";
-import { errorText, madeUnder, type Message, type Setup, type ToolSpec } from "./core/types.js";
+import { errorText, madeUnder, type Message, type Part, type Setup, type ToolSpec } from "./core/types.js";
 import { gitBash } from "./exec/env.js";
 import type { Executor } from "./exec/executor.js";
 import { headCommand } from "./exec/log.js";
@@ -37,23 +54,26 @@ import { NO_RULES, type UserRules } from "./safety/rules.js";
 import { type Shell, shellOf } from "./safety/split.js";
 import { BoxWorkspace } from "./sandbox/boxWorkspace.js";
 import type { ClaudeBoxInfo } from "./sandbox/claudeBox.js";
-import { docker } from "./sandbox/docker.js";
+import { boxCheck, copyOfLoop, dropIfNothing } from "./sandbox/copies.js";
+import { docker, type DockerRun } from "./sandbox/docker.js";
 import {
   BOX_HOME, boxLimits, boxUser, CHECK_LIMIT_MS, DockerExecutor, dockerRoom, memoryText, NO_DOCKER, type Room,
   SETUP_LIMIT_MS, type SitesNet, sweepBoxes, unlimitedLine,
 } from "./sandbox/executor.js";
-import { heldLine, type ImageIo, prepareImage } from "./sandbox/image.js";
+import { heldLine, type ImageIo, prepareImage, sayLine } from "./sandbox/image.js";
 import { inMergeLock } from "./sandbox/mergeLock.js";
 import { CASE_REFUSED, ignoresCase, liveMounts, type Mount, sessionSettings } from "./sandbox/mounts.js";
 import type { Site } from "./sandbox/sites.js";
 import { checkSites, holdLine, leftLine, removeSitesNet, startSitesNet } from "./sandbox/sitesNet.js";
-import { MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
+import { copyLock, MANIFEST, type Manifest, PENDING, removeCopySync, snapshot } from "./sandbox/snapshot.js";
 import type { SandboxLimits, Settings } from "./settings.js";
 import type { Skill } from "./skills/load.js";
 import type { ToolContext } from "./tools/tool.js";
+import { NOT_GONE } from "./tui/app/constants.js";
 import { screen } from "./tui/describe.js";
 import { gitBranch } from "./tui/git.js";
 import { Pictures } from "./tui/pictures.js";
+import type { ReviewCopy } from "./tui/Review.js";
 import { leftOut, notRemoved, removing } from "./tui/reviewWords.js";
 import { SEGMENTS } from "./tui/segments.js";
 import type { Segment } from "./tui/StatusLine.js";
@@ -95,11 +115,247 @@ export function headlessDeclined(summary: string, owner?: string, warnings: stri
 // Stopped wins: an aborted request reports no error, and the shell reads 128 + n as "stopped by signal n".
 // Then a spending limit that stopped the run before it finished, 3 (release 12a plan, step 19; A7).
 // A declined action fails the run, or a script would take a run that did nothing for success.
-export function headlessExit(run: { aborted: boolean; limited?: boolean; failed: boolean; declined: boolean }): number {
-  if (run.aborted) return 128 + constants.signals.SIGINT;
+// `loop`: how a loop ended (loopResult); only its failed request goes by the rules above. A timer loop that finished fails
+// the run if a round of its own did, `failed`.
+export function headlessExit(run: { aborted: boolean; limited?: boolean; failed: boolean; declined: boolean; loop?: LoopResult }): number {
+  const { loop } = run;
+  if (run.aborted || loop === "stopped") return 128 + constants.signals.SIGINT;
+  if (loop === "finished") return run.failed ? 1 : 0;
+  if (loop !== undefined && loop !== "failed") return LOOP_EXIT[loop];
   if (run.limited) return 3;
-  return run.failed || run.declined ? 1 : 0;
+  return run.failed || run.declined || loop === "failed" ? 1 : 0;
 }
+
+// How a loop's rounds ended (runUntil, core/untilLoop.ts), and its exit code (release 13a design, section 1): a passed
+// check whatever was declined, any limit, stuck, and what could not be written, saved or read. "finished" is a timer loop's
+// alone: its rounds are used up, or another limit ran out between two of them.
+export type LoopResult = "passed" | "finished" | LoopHow;
+const LOOP_EXIT: Record<Exclude<LoopResult, "stopped" | "failed" | "finished">, number> = {
+  passed: 0,
+  rounds: 3, time: 3, requests: 3, cost: 3, unknown: 3, free: 3, local: 3,
+  stuck: 4,
+  notWritten: 1, notSaved: 1, notRead: 1, noResult: 1, noRequest: 1,
+};
+
+// What the loop's record says is over already, so nothing that fails later undoes it.
+const over = (how: LoopResult) => how === "passed" || how === "finished";
+// The limits W20 names a flag for.
+const RAISABLE = ["rounds", "time", "requests", "cost"] as const;
+
+// How a loop ended, once the shutdown has spent its last (release 13a plan, step 13; its R6), and whether it is left to be
+// carried on (W20). `candidate`: the rounds' own result; `stopped`: Ctrl-C, not the ledger's stop; `blocked`: the
+// ledger's reason; `end`: what the owner's finish() gave, left out before it. A passed check has finished the record, so
+// no later failure undoes it, and a Ctrl-C changes the exit code alone; so has a timer loop that is "finished" already. A
+// `timer` loop's limit makes it finished too when finish() finds that it ran out between rounds (part 2a, C6).
+export function loopResult(o: {
+  candidate: LoopResult;
+  stopped: boolean;
+  blocked: BlockedFor | undefined;
+  end?: LoopEnd;
+  timer?: boolean;
+}): { how: LoopResult; unfinished: boolean } {
+  const { candidate, blocked, end } = o;
+  const how = (): LoopResult => {
+    if (o.stopped || candidate === "stopped") return "stopped";
+    if (over(candidate)) return candidate;
+    if (blocked === "notWritten" || end === "notWritten") return "notWritten";
+    if (blocked === "notSaved" || blocked === "free") return blocked;
+    return o.timer && end === "finished" && RAISABLE.some((kind) => kind === candidate) ? "finished" : candidate;
+  };
+  return { how: how(), unfinished: !over(candidate) && end !== "finished" && end !== "neverRan" };
+}
+
+// What stops a -p loop (release 13a plan, step 17b): one signal for the whole run, which the ledger's own stop aborts too,
+// and beside it whether the user pressed Ctrl-C, which the signal's state cannot say. `stopped` tells the loop's owner so;
+// `quit` ends the process at once.
+export interface LoopStop {
+  signal: AbortSignal;
+  // Whether the user stopped the run: a Ctrl-C that came while `counting`.
+  readonly pressed: boolean;
+  // Whether a Ctrl-C still stops the run: until its result is read, and again in the wait for hooks after it.
+  counting: boolean;
+  stop: () => void; // the ledger's
+  press: () => void; // Ctrl-C's
+}
+export function loopStop(o: { stopped: () => void; quit: () => void }): LoopStop {
+  const controller = new AbortController();
+  let presses = 0;
+  let pressed = false;
+  const run: LoopStop = {
+    signal: controller.signal,
+    get pressed() {
+      return pressed;
+    },
+    counting: true,
+    stop: () => controller.abort(),
+    // The owner is told now, whether or not anything listens to the signal, and again at a second press, as the rounds may
+    // have told it the ledger's reason since: the process then ends with the record reading "stopped" (answers.md item 41).
+    press() {
+      presses++;
+      if (run.counting) pressed = true;
+      controller.abort();
+      if (pressed) {
+        try {
+          o.stopped();
+        } catch {
+          // no owner to tell: the run stops all the same
+        }
+      }
+      if (presses > 1) o.quit();
+    },
+  };
+  return run;
+}
+
+// A loop's own lines on stderr, each printed once (release 13a plan, step 17b): not again when it was said before, nor when
+// it was in the message of an error printed already, as a request or a task the ledger refused has its line (answers.md
+// items 30 and 33). A line is escaped here; one escaped already stays as it is.
+export interface LoopLines {
+  say: (line: string) => void;
+  heard: (message: string) => void; // an error's message, unescaped, that was printed on stderr
+  hushed: boolean; // while true, nothing is said
+}
+export function loopLines(print: (line: string) => void): LoopLines {
+  const said = new Set<string>();
+  const errors: string[] = [];
+  const lines: LoopLines = {
+    hushed: false,
+    heard: (message) => void errors.push(visible(message)),
+    say(line) {
+      const shown = visible(line);
+      if (lines.hushed || said.has(shown) || errors.some((e) => e.includes(shown))) return;
+      try {
+        print(shown);
+        said.add(shown);
+      } catch {
+        // stderr is gone
+      }
+    },
+  };
+  return lines;
+}
+
+// W26's word for each ending.
+const ENDED: Record<LoopResult, LoopEnded> = {
+  passed: "passed", finished: "finished",
+  rounds: "rounds",
+  time: "limit", requests: "limit", cost: "limit", unknown: "limit", free: "limit", local: "limit",
+  stuck: "stuck", failed: "failed", stopped: "stopped",
+  notSaved: "not saved", notWritten: "record", notRead: "record", noResult: "no result",
+  noRequest: "no request",
+};
+
+// The end of a -p loop, the last thing its launch does (release 13a plan, step 17b; its R6): finishes the owner, says what
+// is left to say with W20 after it, gives the last W26 event, and gives back the exit code, for the caller to set, as
+// finish() sets one of its own. Nothing is waited for, and nothing here throws.
+export function loopEnd(o: {
+  candidate: LoopResult; // the rounds' own (runUntil, or a timer loop's)
+  pressed: boolean; // the stop's: Ctrl-C or a signal that ends the process, never the ledger's stop
+  ledger: Pick<Ledger, "blocked" | "mayStart">;
+  limit: Reason | undefined; // the limit announced, if one was
+  owner: Pick<LoopOwner, "ended" | "finish">;
+  id: string; // the loop's
+  lines: LoopLines; // the owner's `say` goes through it too
+  timer?: { failed: boolean }; // for a timer loop: whether any round counted failed or was stuck, earlier launches' too
+  emit: (data: ReturnType<typeof endEvent>) => void;
+}): number {
+  const { limit, ledger, owner, lines, timer } = o;
+  const { blocked } = ledger;
+  // An announced limit goes before a failed request, as in headlessExit; money set aside is the cost limit's (item 28).
+  const candidate = o.candidate === "failed" && limit !== undefined ? (limit === "aside" ? "cost" : limit) : o.candidate;
+  const known = { candidate, stopped: o.pressed, blocked, timer: timer !== undefined };
+  const before = loopResult(known).how;
+  // finish() says W21 itself. It is not true after a passed check, or of a finished loop (item 40), and once the ledger is
+  // blocked for the record its own W21, said below, has the first error.
+  lines.hushed = over(candidate) || blocked === "notWritten";
+  let end: LoopEnd;
+  try {
+    if (before !== "passed" && before !== "finished") owner.ended(before);
+  } catch {
+    // the ending is still written, as far as the owner knows it
+  }
+  try {
+    end = owner.finish();
+  } catch (err) {
+    end = "notWritten";
+    lines.say(recordNotWritten(errorText(err)));
+  }
+  lines.hushed = over(candidate);
+  const { how, unfinished } = loopResult({ ...known, end });
+  // A record that failed is said whatever decided the result, Ctrl-C too, as a row is missing from it.
+  if (how === blocked || blocked === "notWritten") {
+    try {
+      ledger.mayStart(); // refuses with the line of what blocked it
+    } catch (err) {
+      lines.say(errorText(err));
+    }
+  }
+  // The line of a round that sent no request (W24) has W20's advice already, which is given once (item 108).
+  if (unfinished && candidate !== "noRequest") lines.say(notFinished(o.id, RAISABLE.find((kind) => kind === how)));
+  try {
+    o.emit(endEvent(ENDED[how], unfinished ? o.id : undefined));
+  } catch {
+    // stdout is gone; the exit code still says it
+  }
+  const failed = how === "failed" || (timer?.failed ?? false);
+  return headlessExit({ aborted: o.pressed, failed, declined: false, loop: how });
+}
+
+// How a timer loop's round ended, the first that applies (release 13a plan, part 2a; its C4), once everything that can
+// spend has closed. `limit`: one that stopped or refused something, never one that only stands at nothing; money set
+// aside is the cost limit's (answers.md item 28). A round's own refusal of a local model is not known here.
+export function roundEnding(o: {
+  blocked: BlockedFor | undefined; // the round's ledger's reason
+  pressed: boolean; // the stop's, as loopEnd's
+  limit: Reason | undefined;
+  failed: boolean; // whether a request failed
+  stuck: string | undefined; // the model's reason
+}): { how: RoundHow; reason?: string } {
+  const { blocked, limit } = o;
+  if (blocked === "notWritten" || blocked === "loopGone") return { how: blocked };
+  if (o.pressed) return { how: "stopped" };
+  if (limit !== undefined) return { how: limit === "aside" ? "cost" : limit };
+  if (blocked === "free") return { how: "free" };
+  if (o.failed) return { how: "failed" };
+  return o.stuck === undefined ? { how: "finished" } : { how: "stuck", reason: o.stuck };
+}
+
+// The end of a timer loop's round, the last thing its launch does (part 2a, C4 and C5): gives the owner the ending, says
+// the ledger's line where that is the ending, and finishes the owner. A record that failed is said once, with the first
+// error.
+export async function roundEnd(o: Omit<Parameters<typeof roundEnding>[0], "blocked"> & {
+  ledger: Pick<Ledger, "blocked" | "mayStart">;
+  owner: Pick<Round, "ended" | "finish">;
+  lines: LoopLines;
+  leaving: () => void; // from here the channel closing is the round's own letting go, not its loop's process ending
+}): Promise<void> {
+  const { ledger, owner, lines } = o;
+  const { blocked } = ledger;
+  const { how, reason } = roundEnding({ ...o, blocked });
+  owner.ended(how, reason);
+  if (how === blocked) {
+    try {
+      ledger.mayStart(); // refuses with the line of what blocked it
+    } catch (err) {
+      lines.say(errorText(err));
+    }
+  }
+  o.leaving();
+  const end = await owner.finish();
+  if (end !== "written" && blocked !== "notWritten") lines.say(recordNotWritten(end.notWritten));
+}
+
+// Stores the wait a round's model chose, for nextWaitTool (part 2a, C5). `add` writes one row to the round's record and
+// flushes it, or throws; the ledger is then blocked, as for a row of its own, and the tool is told nothing.
+export const storeWait =
+  (ledger: Pick<Ledger, "block" | "time">, add: (row: Extract<LoopRow, { row: "wait" }>) => void) =>
+  ({ wait, note }: { wait: number; note: string | null }): void => {
+    try {
+      add({ row: "wait", wait, note, time: ledger.time() });
+    } catch (err) {
+      ledger.block("notWritten", errorText(err));
+    }
+  };
 
 // Eight Claude Haiku 5.5 subagents ran at once on the user's account with none refused; eight was the
 // most tried (release 4 design, "Before the build", 2026-10-26).
@@ -188,6 +444,10 @@ export interface Flags {
   "max-requests"?: string;
   "max-cost"?: string;
   "time-counts"?: string;
+  // A loop's (release 13a plan, step 13).
+  until?: string;
+  every?: string;
+  "max-rounds"?: string;
 }
 
 // Where commands run, and whether the box reaches the internet (release 7 design, "Launching"): both off unless asked for.
@@ -203,16 +463,21 @@ export type Network = (typeof NETWORKS)[number];
 // before. The screen is screenMode's, which also asks the terminal; createProvider checks the lead, fallback, worker and
 // judge at use. The sandbox, the network and the judge have no TACHI_ variable (release 7 plan, Task 7).
 // The flags are checked in release 5's order. The lead is leadOf's.
+// A -p loop has defaults of its own (release 13a plan, step 13): copy mode, `never` in it, and a timer loop's time by the
+// clock.
 export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings) {
+  const timer = flags.print !== undefined && flags.every !== undefined;
+  const loop = timer || (flags.print !== undefined && flags.until !== undefined);
+  const loopCopy = loop && (flags.sandbox ?? settings.sandbox ?? "copy") === "copy";
   return {
-    mode: oneOf<Mode>("--mode", flags.mode, MODES, OFFERED) ?? settings.mode ?? "ask", // the safest mode is the default
+    mode: oneOf<Mode>("--mode", flags.mode, MODES, OFFERED) ?? settings.mode ?? (loopCopy ? "never" : "ask"), // the safest mode is the default
     effort: oneOf<Effort>("--effort", flags.effort, EFFORTS) ?? settings.effort,
     fallback: flags.fallback ?? settings.fallback,
     worker: flags.worker ?? (env.TACHI_WORKER || undefined) ?? settings.worker,
     // Release 12c plan, step 2 (Q5 answer 1): the Claude Code workers from --workers, then the file, then none; there is
     // no TACHI_WORKERS variable. Kept for the hand-off, which nothing reads yet.
     workers: flags.workers === undefined ? (settings.workers ?? []) : workerList(flags.workers.split(","), "--workers"),
-    sandbox: oneOf<Sandbox>("--sandbox", flags.sandbox, SANDBOXES) ?? settings.sandbox ?? "off",
+    sandbox: oneOf<Sandbox>("--sandbox", flags.sandbox, SANDBOXES) ?? settings.sandbox ?? (loop ? "copy" : "off"),
     network: oneOf<Network>("--network", flags.network, NETWORKS) ?? settings.network ?? "off",
     judge: flags.judge ?? settings.judge, // unset, the lead's model judges (release 7 design, "The modes")
     maxTasks: flags["max-tasks"] === undefined ? (settings.maxTasks ?? MAX_TASKS) : taskCount(flags["max-tasks"], "--max-tasks"),
@@ -233,7 +498,9 @@ export function resolve(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings
       ...(flags["max-requests"] === undefined ? {} : { requests: parseRequests(flags["max-requests"], FLAG_NAMES.requests) }),
       ...(flags["max-cost"] === undefined ? {} : { cost: parseCost(flags["max-cost"], FLAG_NAMES.cost) }),
     } as Partial<Record<LimitKind, number>>,
-    timeCounts: parseTimeCounts(flags["time-counts"], "--time-counts") ?? settings.timeLimitCounts ?? "working",
+    timeCounts: parseTimeCounts(flags["time-counts"], "--time-counts") ?? settings.timeLimitCounts ?? (timer ? "wall" : "working"),
+    maxRounds: flags["max-rounds"] === undefined ? undefined : parseRounds(flags["max-rounds"]),
+    every: flags.every === undefined ? undefined : parseEvery(flags.every),
   };
 }
 
@@ -270,6 +537,187 @@ export function leadOf(flags: Flags, env: NodeJS.ProcessEnv, settings: Settings)
   return flags.lead ?? (env.TACHI_LEAD || undefined) ?? settings.lead;
 }
 
+// The options a loop's start row saves (release 13a plan, step 17; its R9), from resolve's, leadOf's lead and the three
+// settings the launch reads beside them. Null where nothing was chosen, an empty --fallback, --worker or --judge included.
+export function savedOptions(options: ReturnType<typeof resolve>, lead: string, settings: Settings): LoopOptions {
+  const { workers, mode, sandbox, network, maxTasks, memory, search, timeCounts } = options;
+  const limits = settings.sandboxLimits;
+  return {
+    lead,
+    fallback: options.fallback || null,
+    worker: options.worker || null,
+    judge: options.judge || null,
+    workers,
+    effort: options.effort ?? null,
+    mode,
+    sandbox,
+    network,
+    allowedSites: settings.allowedSites ?? [],
+    sandboxLimits: limits ? { memory: limits.memory ?? null, cpus: limits.cpus ?? null, pids: limits.pids ?? null } : null,
+    dangerousCommands: settings.dangerousCommands ?? null,
+    maxTasks,
+    memory,
+    search,
+    timeCounts,
+  };
+}
+
+// The way back, for a loop carried on (release 13a plan, part 2b, piece 10; its D5): from its start row and the limits now in
+// force, the object resolve gives, the lead, and the few flags the launch still reads. A null stays none, whatever the settings
+// file says now; only what is for the screen comes from the file. roundSettings lays the sites, the sandbox's limits and the
+// dangerous-command rules over it. A timer loop's rounds read the models that were not typed afresh instead (roundModels).
+export function savedLaunch(
+  { prompt, repeat, options: saved }: StartRow,
+  limits: LoopLimits,
+  settings: Settings,
+): { flags: Flags; lead: string; options: ReturnType<typeof resolve> } {
+  const { segments, speed } = resolve({ print: prompt }, {}, settings);
+  const { mode, sandbox, network, workers, maxTasks, memory, search, timeCounts } = saved;
+  const flags: Flags = { print: prompt };
+  let every: ReturnType<typeof resolve>["every"];
+  if ("until" in repeat) flags.until = repeat.until;
+  else {
+    const { shortest, longest } = repeat.every;
+    every = longest === null ? { shortest } : { shortest, longest };
+    flags.every = longest === null ? timeText(shortest) : `${timeText(shortest)}-${timeText(longest)}`;
+  }
+  return {
+    flags,
+    lead: saved.lead,
+    options: {
+      mode,
+      effort: saved.effort ?? undefined,
+      fallback: saved.fallback ?? undefined,
+      worker: saved.worker ?? undefined,
+      workers,
+      sandbox,
+      network,
+      judge: saved.judge ?? undefined,
+      maxTasks,
+      segments,
+      speed,
+      memory,
+      search,
+      limits: roundLimits({ limits, rounds: false }).limits,
+      timeCounts,
+      maxRounds: limits.rounds ?? undefined,
+      every,
+    },
+  };
+}
+
+// The options a timer loop's rounds read afresh, each with the flag that gives it (release 13a plan, part 2a; its C1).
+const AFRESH = {
+  lead: "lead", fallback: "fallback", worker: "worker", judge: "judge", workers: "workers", effort: "effort", maxTasks: "max-tasks",
+  memory: "no-memory",
+} as const satisfies Record<ReadAfresh, keyof Flags>;
+// Those of them that were typed, for the start row: a value from a variable or the settings file is not in the list.
+export const typedOptions = (flags: Flags): ReadAfresh[] =>
+  (Object.keys(AFRESH) as ReadAfresh[]).filter((name) => flags[AFRESH[name]] !== undefined);
+type Typed = Extract<StartRow["repeat"], { typed: unknown }>; // a timer loop's part of its start row
+
+// A round's command line, from its loop's start row and the --json and --raw of the launch that runs the loop. Each value is
+// joined to its flag, so a prompt that begins with a dash is never read as an option; one typed empty stays so.
+export function roundArgs({ prompt, repeat, options }: StartRow, launch: { json?: boolean; raw?: boolean }): string[] {
+  const typed = (repeat as Typed).typed.map((name) =>
+    name === "memory" ? "--no-memory" : `--${AFRESH[name]}=${options[name] ?? ""}`, // a list's names with a comma between
+  );
+  return [`--print=${prompt}`, ...typed, ...(launch.json ? ["--json"] : []), ...(launch.raw ? ["--raw"] : [])];
+}
+
+// The lead, fallback, worker and judge the next round will use, undefined for none, by the rules it reads its launch's with:
+// a typed one is the start row's, any other the variable's or the file's as they are now (its C7).
+export function roundModels({ prompt, repeat, options }: StartRow, env: NodeJS.ProcessEnv, settings: Settings): (string | undefined)[] {
+  const { typed } = repeat as Typed;
+  const given = (name: "lead" | "fallback" | "worker" | "judge") => (typed.includes(name) ? options[name] ?? "" : undefined);
+  const flags = { print: prompt, lead: given("lead"), fallback: given("fallback"), worker: given("worker"), judge: given("judge") };
+  const { fallback, worker, judge } = resolve(flags, env, settings);
+  return [leadOf(flags, env, settings), fallback, worker, judge].map((model) => model || undefined);
+}
+
+// Why a launch with --until, --every or --max-rounds does not start, the first that applies, or nothing (release 13a plan,
+// step 17, point 2, and part 2a, piece 13; the order is answers.md item 67's and that part's choice 5). -r alone is given an
+// empty value (resumeArgs), so it counts. A loop's /new-skill is refused here, before the loop's record is made.
+export function loopRefusal(
+  flags: Flags & { continue?: boolean; resume?: string },
+  options: Pick<ReturnType<typeof resolve>, "limits" | "maxRounds">,
+): string | undefined {
+  const { until, every } = flags;
+  if (until === undefined && every === undefined && flags["max-rounds"] === undefined) return undefined;
+  if (flags.print === undefined) return ONLY_WITH_PRINT;
+  if (until === undefined && every === undefined) return ROUNDS_WITHOUT_LOOP;
+  if (until !== undefined && every !== undefined) return UNTIL_AND_EVERY;
+  if (flags.continue || flags.resume !== undefined) return STARTS_NEW;
+  if (until !== undefined && !until.trim()) return NEEDS_COMMAND;
+  if (!hasLimit({ ...options.limits, rounds: options.maxRounds })) return NEEDS_LIMIT;
+  return typedInPrint(flags.print, () => undefined) === "new-skill" ? NEW_SKILL_IN_PRINT : undefined;
+}
+
+// W16 where the cost limit is a -p loop's only one and a model taking part runs on this computer, naming the first of
+// `models`: the lead, fallback, worker and judge, in that order (release 13a plan, step 17, point 4; its R7, rule 2). A
+// round knows only whether its loop has a rounds limit (roundLimits).
+export function costAloneRefusal(
+  limits: LimitsSet,
+  maxRounds: LimitsSet["rounds"],
+  models: readonly (string | undefined)[],
+): string | undefined {
+  const model = localUnderCostAlone({ ...limits, rounds: maxRounds }, models);
+  return model === undefined ? undefined : costAlone("--max-cost", model);
+}
+
+// The settings a timer loop's round runs under (release 13a plan, part 2a; its C2 and R9): the file's as they are now, with
+// the seven safety options handed over laid over them, so all that reads the settings gets the loop's. A null, also one of
+// the sandbox's three limits, takes the file's entry away. savedOptions wrote them; savedLaunch reads the four that are options.
+export function roundSettings(settings: Settings, options: SafetyOptions): Settings {
+  const { mode, sandbox, network, allowedSites, sandboxLimits: limits, dangerousCommands, timeCounts } = options;
+  const { sandboxLimits: _limits, dangerousCommands: _rules, ...rest } = settings;
+  return {
+    ...rest,
+    mode, sandbox, network, allowedSites,
+    ...(limits && {
+      sandboxLimits: {
+        ...(limits.memory !== null && { memory: limits.memory }),
+        ...(limits.cpus !== null && { cpus: limits.cpus }),
+        ...(limits.pids !== null && { pids: limits.pids }),
+      },
+    }),
+    ...(dangerousCommands && { dangerousCommands }),
+    timeLimitCounts: timeCounts,
+  };
+}
+
+// The limits a round is handed, in the budget's units, a null left out; and `rounds`, for costAloneRefusal: there or not, as
+// a "no" given as a value would count as a limit (C7).
+export function roundLimits(
+  { limits: { time, requests, cost }, rounds }: Pick<HandedRow, "limits" | "rounds">,
+): { limits: Partial<Record<LimitKind, number>>; rounds: true | undefined } {
+  return {
+    limits: { ...(time !== null && { time }), ...(requests !== null && { requests }), ...(cost !== null && { cost }) },
+    rounds: rounds || undefined,
+  };
+}
+
+// A round's figures as its lines show them (answers.md item 178 (b)): the whole loop's, with what the loop had used before
+// the round. The round's limits are what that left, so each of the loop's own is the two together. Its budget is unchanged.
+export function loopFigures(s: BudgetSnapshot, before: BudgetUsed): BudgetSnapshot {
+  const whole = ({ used, max }: BudgetSnapshot["time"], had: number) => ({ used: had + used, max: max === undefined ? max : had + max });
+  return {
+    ...s,
+    time: whole(s.time, before.time),
+    requests: whole(s.requests, before.requests),
+    cost: whole(s.cost, before.units),
+    unknown: before.unknown + s.unknown,
+    counted: [...before.counted, ...(s.counted ?? [])],
+  };
+}
+
+// A round's prompt: the user's as it is, and after it the note of the round before, when there is one, as a part marked as
+// Tachikoma's, never as the user's words (answers.md item 57; W45).
+export function roundPrompt(prompt: string, note: string | null): string | Part[] {
+  if (note === null) return prompt;
+  return [{ type: "text", text: prompt }, { type: "text", text: noteBefore(visible(note)), from: "note" }];
+}
+
 // The signals that end Tachikoma through process.exit, so `exit` handlers run: the executor's, which stops running
 // commands, and the one that puts the terminal back (release 5 design, "When something goes wrong"). Ctrl+Break and
 // SIGQUIT were added at Task 6's review (the user's choice, 2026-10-27): Windows sends SIGBREAK for Ctrl+Break even in
@@ -294,6 +742,30 @@ export function exitOn(sig: NodeJS.Signals, programRunning: () => boolean, befor
   };
 }
 
+// How a timer loop's process ends on a signal that ends it, or on a second Ctrl-C (release 13a, the user's choice, answers.md item
+// 178): at once with no round running, else as soon as the round has exited, however long that takes, as Windows ends a round
+// left without its loop's process before it has stopped its commands and its box. Asked once more while it waits, it ends at
+// once. The code is the first one given. A round is told to stop by the loop's own stop, not here.
+export function endAfterRound(exit: (code: number) => void) {
+  let running = false;
+  let code: number | undefined;
+  return {
+    began: () => void (running = true), // a round's process has started
+    // It has exited. Where the end was waiting for it, nothing after this runs: the round is left for the next process to count.
+    ended() {
+      running = false;
+      if (code !== undefined) exit(code);
+    },
+    get waiting() {
+      return code !== undefined;
+    },
+    end(now: number) {
+      if (code !== undefined || !running) return exit(code ?? now);
+      code = now;
+    },
+  };
+}
+
 // The MCP servers stopped for a signal's exit, waiting at most choice 3's wait, so a hung one cannot hold the exit; the
 // exit's kill then takes any local one left (exec/local.ts, running), as a remote one has nothing left to run (release 8c
 // plan, Task 9's spec review).
@@ -315,16 +787,20 @@ export function turnAnswer(before: Message | undefined, messages: Message[]): st
 // the user may type, found as the window finds it (`find`, the registry's), the rest of the text its arguments and the
 // trimmed text its typed line; or nothing, and the text is sent as it is, a `/word` that names no skill included.
 export const NEW_SKILL_IN_PRINT = "/new-skill does not run with -p: there is no one to ask before a skill is saved.";
+const firstWord = (text: string) => text.trim().split(/\s+/)[0]!;
 export function typedInPrint(
   text: string,
   find: (spelling: string) => Skill | undefined,
 ): "new-skill" | { skill: Skill; args: string; line: string } | undefined {
   const line = text.trim();
-  const [first = ""] = line.split(/\s+/);
+  const first = firstWord(line);
   if (first.toLowerCase() === "/new-skill") return "new-skill";
   const skill = first.startsWith("/") ? find(first.slice(1)) : undefined;
   return skill && { skill, args: line.slice(first.length).trim(), line };
 }
+// Whether -p's first word is /loop, in any letter case (release 13a plan, part 2a, piece 16): the launch refuses it unless
+// typedInPrint finds a skill of that name.
+export const typesLoop = (text: string) => firstWord(text).toLowerCase() === "/loop";
 
 // Claude Code's headless page, "Background tasks at exit": -p's waiting line after 5 s (background commands plan, "Numbers
 // in this plan").
@@ -343,6 +819,10 @@ const WAITING_LINE_MS = 5_000;
 // needed was refused (a turn's limit ending, the first's included, or a turn for an ending the budget would refuse,
 // which is not started and is reported as a refusal of the run's own work, A9), no turn starts: the commands still
 // running are waited for until they end by themselves, their endings starting none, and the limit's ending returned.
+// A loop (release 13a plan, step 11) waits once per round, with one or both of two options. `keepOpen`: what is left is
+// not stopped here, and the loop calls closeBackground once, at its end. `drainOnly`: no turn starts, whatever `first` is,
+// a stuck turn's result too, which is returned; the running commands are waited for, until Ctrl-C, a failed call or a hard
+// stop as ever, one that never ends until its time limit; the endings stay with the tasks, for the next turn if any.
 export async function waitForBackground(
   first: Ended | void,
   session: Session,
@@ -355,10 +835,12 @@ export async function waitForBackground(
     waitingLine?: (line: string) => void;
     budget?: Budget;
     budgetStopped?: () => Promise<void> | undefined;
+    keepOpen?: boolean;
+    drainOnly?: boolean;
   },
 ): Promise<Ended | void> {
   const running = () => tasks.all.filter((t): t is CommandTask => t.kind === "command" && t.state === "running");
-  const { waitingLine, budget } = opts;
+  const { waitingLine, budget, drainOnly } = opts;
   const hardStop = () => budget?.signal.aborted === true;
   let limit = first && "limit" in first ? first : undefined;
   let said = false;
@@ -380,9 +862,9 @@ export async function waitForBackground(
       signal.addEventListener("abort", done);
     });
   try {
-    if (first && !limit) return first;
-    while (!signal.aborted && !opts.failed() && !hardStop() && (running().length || (!limit && tasks.wakes()))) {
-      if (limit || !tasks.wakes()) {
+    if (first && !limit && !drainOnly) return first;
+    while (!signal.aborted && !opts.failed() && !hardStop() && (running().length || (!limit && !drainOnly && tasks.wakes()))) {
+      if (limit || drainOnly || !tasks.wakes()) {
         await change();
         continue;
       }
@@ -399,17 +881,22 @@ export async function waitForBackground(
       if (ended && "limit" in ended) limit = ended;
       else if (ended) return ended;
     }
-    return limit;
+    return limit ?? first;
   } finally {
-    // A writer's merge (release 12b plan, step 21), as the window's close has it (queue.ts, leave): one still deciding,
-    // waiting for its lock or checking is cancelled first, as a spending stop cancels none and the budget's stop waits for
-    // each; once the tasks are closed, every writer still ending is waited for, one writing its merge said with W77.
-    tasks.cancelMerges();
-    // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
-    await opts.budgetStopped?.()?.catch(() => {});
-    tasks.close();
-    await tasks.finishing();
+    if (!opts.keepOpen) await closeBackground(tasks, opts.budgetStopped);
   }
+}
+
+// The end of -p's wait, or of a loop's last one: what is left stops.
+export async function closeBackground(tasks: Tasks, budgetStopped?: () => Promise<void> | undefined): Promise<void> {
+  // A writer's merge (release 12b plan, step 21), as the window's close has it (queue.ts, leave): one still deciding,
+  // waiting for its lock or checking is cancelled first, as a spending stop cancels none and the budget's stop waits for
+  // each; once the tasks are closed, every writer still ending is waited for, one writing its merge said with W77.
+  tasks.cancelMerges();
+  // A failure of the budget's stop is the fault reporter's to say (W44); the close comes all the same.
+  await budgetStopped?.()?.catch(() => {});
+  tasks.close();
+  await tasks.finishing();
 }
 
 // A reader such as `head` that stops early is a normal end, not a crash.
@@ -437,6 +924,35 @@ export const gitUnread = (err: unknown) => visible(`git's settings could not be 
 
 // Headless copy mode's line on stderr after the answer (choice 29): the copy is kept, for `tachi review`.
 export const keptForReview = (name: string) => `Changes kept for review: tachi review ${name}`;
+
+// Nobody can review at a -p run's end, so the copy is kept (choice 29), unless it has nothing to review: then, as at the
+// session's end in the interface (queue.ts, leave), once the box is gone and under the copy's lock, it is removed (choice
+// 121). Gives the line to say last. Release 13a plan, step 16 (R4): `loop`, for a loop's copy, whose loop's lock the
+// caller holds. An unfinished loop's is always kept, as the loop goes on in it. A finished loop's is counted and removed
+// only once the box's own stop says it is known gone, as a list of Docker's that fails would read as gone (boxCheck), and
+// inside the merge lock of its work/, waited for with W78, as a merge into it is written.
+export async function copyEnd(
+  box: { stop(): Promise<boolean> },
+  copy: ReviewCopy,
+  io: { err: (line: string) => void; run?: DockerRun; data?: string },
+  loop?: "finished" | "unfinished",
+): Promise<string> {
+  let line: string | undefined;
+  try {
+    const gone = await box.stop();
+    const drop = () => dropIfNothing(copy, io.err);
+    const locked = () => inMergeLock(path.join(copy.folder, "work"), drop, { data: io.data, say: (l) => io.err(visible(l)) });
+    if (loop !== "unfinished") {
+      if (loop ? gone : (await boxCheck(copy.manifest, io.run)) === "free") {
+        const read = await withLock(copyLock(copy.folder), loop ? locked : drop);
+        if (typeof read === "string") line = read;
+      } else io.err(NOT_GONE); // as leave() says it
+    }
+  } catch (err) {
+    io.err(visible(errorText(err)));
+  }
+  return line ?? keptForReview(copy.session);
+}
 
 // The network setting acts only in the sandbox (release 7 design, "Launching"), so a --network typed for this launch
 // without it is said, and the session starts (release 7 plan, choice 22): at launch, and again in full screen (App.tsx).
@@ -485,20 +1001,28 @@ export type Ready = {
   gitLine?: string;
 };
 // The copy's folder (`copies/<session>/` in the data folder), its manifest, how long the copy took, and the host's branch
-// for the box's repository, if it has one the box can take (boxBranch).
-export interface Copied { folder: string; manifest: Manifest; ms: number; branch?: string }
+// for the box's repository, if it has one the box can take (boxBranch). A loop's kept copy, `kept`, took no time now, and
+// has its repository already (release 13a, the plan of its part 2b, D4).
+export type Copied = { folder: string; manifest: Manifest } & ({ ms: number; branch?: string } | { kept: true });
 
 // With `copy`, copy mode's launch (Task 21): Task 16's order, with the snapshot (Task 17) in the mounts' place. It is not
 // refused on a folder that ignores letter case, which is live link's alone (choice 104), and it goes on when git's
 // settings cannot be read, which only add to the gate's protected paths. A copy the launch stops after is removed at
 // exit (dropOnExit), as nothing has run in it.
-export async function sandboxReady(root: string, io: SandboxIo, copy?: { session: string }): Promise<Ready | { exit: number }> {
-  const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
+// With `loop`, a loop's id, in place of a session, the copy that loop left is used as it is, once the steps before the
+// snapshot are done; `loops` is the folder its record is in (loopLock.ts, loopsDir). A copy that is gone or not the loop's
+// refuses the launch as discarded; one that cannot be looked for refuses it with the system's own words.
+export async function sandboxReady(
+  root: string,
+  io: SandboxIo,
+  copy?: { session: string } | { loop: string; loops: string },
+): Promise<Ready | { exit: number }> {
+  const refuse = (line: string, advises = false) => (sayLine(io, visible(line), advises), { exit: 1 }); // live link's advise --sandbox copy
   const held = heldLine(root);
   if (held) return refuse(held);
   // The letter-case check right after, before Docker is asked anything, so Windows and macOS users are not asked to build
   // the image only to be refused (choice 108). The mounts below then take it as passed.
-  if (!copy && (io.ignoresCase ?? ignoresCase)(root)) return refuse(CASE_REFUSED);
+  if (!copy && (io.ignoresCase ?? ignoresCase)(root)) return refuse(CASE_REFUSED, true);
   const image = await prepareImage(root, io);
   if ("exit" in image) return image;
   let git: GitSettings | undefined;
@@ -517,6 +1041,18 @@ export async function sandboxReady(root: string, io: SandboxIo, copy?: { session
   if (copy) {
     const gitLine = failed === undefined ? undefined : gitUnread(failed);
     if (gitLine) io.err(gitLine);
+    // safe.directory, as live link's mounts give it (mounts.ts): the copy's folder is not the box's user's either.
+    const env = sessionSettings({ "safe.directory": BOX_ROOT });
+    const readyWith = (copied: Copied): Ready => ({ tag: image.tag, git, mounts: [], env, gitOutside: false, copy: copied, ...(gitLine ? { gitLine } : {}) });
+    if ("loop" in copy) {
+      let its: ReturnType<typeof copyOfLoop>;
+      try {
+        its = copyOfLoop(dataDir(), copy.loops, copy.loop);
+      } catch (err) {
+        return refuse(errorText(err));
+      }
+      return typeof its === "string" ? refuse(copyDiscarded(copy.loop)) : readyWith({ ...its, kept: true });
+    }
     (io.note ?? io.err)(visible(`Copying ${root} for the sandbox...`)); // the user's choice and words
     const from = performance.now();
     let got: Awaited<ReturnType<typeof snapshot>>;
@@ -531,14 +1067,12 @@ export async function sandboxReady(root: string, io: SandboxIo, copy?: { session
     const copied = { folder: path.dirname(got.work), manifest: got.manifest, ms: performance.now() - from, ...(branch ? { branch } : {}) };
     // A Ctrl-C after the copy's last entry.
     if (io.signal.aborted) return { exit: 128 + constants.signals.SIGINT };
-    // safe.directory, as live link's mounts give it (mounts.ts): the copy's folder is not the box's user's either.
-    const env = sessionSettings({ "safe.directory": BOX_ROOT });
-    return { tag: image.tag, git, mounts: [], env, gitOutside: false, copy: copied, ...(gitLine ? { gitLine } : {}) };
+    return readyWith(copied);
   }
   // Without them the mounts cannot be worked out, so live link is refused, as for Task 5's problems.
-  if (failed) return refuse(`Live link is refused: git's settings could not be read (${errorText(failed)}). Launch with --sandbox copy instead.`);
+  if (failed) return refuse(`Live link is refused: git's settings could not be read (${errorText(failed)}). Launch with --sandbox copy instead.`, true);
   const live = liveMounts(root, git, { ignoresCase: () => false, submodules });
-  if ("refused" in live) return refuse(live.refused);
+  if ("refused" in live) return refuse(live.refused, true);
   return { tag: image.tag, git, ...live, gitOutside: gitFolderOutside(root) };
 }
 
@@ -660,14 +1194,22 @@ export async function sandboxStart(
     waits?: { setup: number; check: number };
     // Whether memory is on at the launch, which names memory_search in the subagents' line (8d plan, steps 23, 27).
     memory?: boolean;
+    // The box's own name, for a loop's copy (executor.ts, BoxOptions). Over a kept one no box starts without it.
+    name?: string;
     // The data folder the folder's merge lock is kept in (a test's own; release 12b plan, step 31).
     data?: string;
   },
-  io: Pick<SandboxIo, "err" | "run" | "note">,
+  io: Pick<SandboxIo, "err" | "run" | "note" | "stays">,
 ): Promise<Started | { exit: number }> {
   const run = io.run ?? docker;
   const { copy } = ready;
-  const refuse = (line: string) => (io.err(visible(line)), { exit: 1 });
+  const refuse = (line: string, advises = false) => (sayLine(io, visible(line), advises), { exit: 1 });
+  // Docker's words when a command does not succeed, undefined when it does.
+  const failing = async (args: string[]) => {
+    const got = await run(args).catch((err: Error) => err);
+    if (got !== "missing" && !(got instanceof Error) && got.code === 0) return undefined;
+    return got === "missing" ? NO_DOCKER : got instanceof Error ? errorText(got) : got.err.trim() || `exit code ${got.code}`;
+  };
   const waits = opts.waits ?? { setup: SETUP_LIMIT_MS, check: CHECK_LIMIT_MS };
   await sweepBoxes(run, waits.setup);
   let box: DockerExecutor;
@@ -675,17 +1217,17 @@ export async function sandboxStart(
   // A sites launch's network and proxy (8c-2b plan, Step 6 and decision 10): made before the box; a failure after them
   // removes the box, the proxy, the network and the folder (decision 10a), then says what was left (W15).
   let net: SitesNet | undefined;
-  const dropSites = async (line: string, made: SitesNet, boxId?: string) => {
+  const dropSites = async (line: string, made: SitesNet, boxId?: string, advises = false) => {
     const { proxy, network, folder } = made;
     const left = await removeSitesNet({ box: boxId, proxy, network, folder }, run, waits.setup);
-    io.err(visible(line));
+    sayLine(io, visible(line), advises);
     if (left.length) io.err(visible(leftLine(left)));
     return { exit: 1 };
   };
   try {
     room = await dockerRoom(run);
     const got = boxLimits(opts.limits, room);
-    if ("problem" in got) return refuse(got.problem);
+    if ("problem" in got) return refuse(got.problem, got.advises);
     const { mounts, env } = ready;
     const { session } = opts;
     const labels = opts.labels ? { labels: opts.labels } : {};
@@ -700,7 +1242,7 @@ export async function sandboxStart(
         waits.setup,
       );
       if ("line" in made) {
-        io.err(visible(made.line));
+        sayLine(io, visible(made.line), made.advises);
         if (made.left.length) io.err(visible(leftLine(made.left)));
         return { exit: 1 };
       }
@@ -711,8 +1253,22 @@ export async function sandboxStart(
     // under way there finishes first, and one that starts afterwards sees the box's label (boxOver). W78 is said, as a
     // note, while another process holds it.
     const lock = { ...(opts.data !== undefined && { data: opts.data }), ...(io.note && { say: io.note }) };
-    const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels };
-    box = await inMergeLock(folder, () => DockerExecutor.start(spec, run), lock);
+    const spec = { image: ready.tag, folder, network, limits: got.limits, unlimited, mounts, env, session, user, ...labels, ...(opts.name !== undefined && { name: opts.name }) };
+    const start = () => DockerExecutor.start(spec, run);
+    // Over a loop's kept copy, under the copy's own lock too, taken first (release 13a plan, R4): asked again whether it is
+    // still the loop's, then any container an earlier run left over it is removed by the name both have. Only Docker's
+    // success, which it also gives when there is none, lets the box start.
+    const again = async (id: string) => {
+      const data = opts.data ?? dataDir();
+      if (typeof copyOfLoop(data, loopsDir(root, data), id) === "string") throw new Error(copyDiscarded(id));
+      if (opts.name === undefined) throw new Error("A box over a loop's kept copy needs a name.");
+      const words = await failing(["rm", "-f", opts.name]);
+      if (words !== undefined) throw new Error(containerStays(id, words));
+      return start();
+    };
+    box = copy && "kept" in copy
+      ? await withLock(copyLock(copy.folder), () => inMergeLock(folder, () => again(copy.manifest.session), lock))
+      : await inMergeLock(folder, start, lock);
   } catch (err) {
     return net ? dropSites(errorText(err), net) : refuse(errorText(err));
   }
@@ -746,13 +1302,13 @@ export async function sandboxStart(
     const ending = await checkSites(net, box.id, run, waits.check).catch(
       (e: unknown) => `the check could not run (${errorText(e)})`,
     );
-    if (ending) return dropSites(holdLine(ending), net, box.id);
+    if (ending) return dropSites(holdLine(ending), net, box.id, true);
   }
-  if (copy) {
+  // A kept copy has its repository already.
+  if (copy && !("kept" in copy)) {
     for (const args of commitArgs(copy.branch)) {
-      const made = await run(["exec", "-w", BOX_ROOT, box.id, "git", ...args]).catch((err: Error) => err);
-      if (made !== "missing" && !(made instanceof Error) && made.code === 0) continue;
-      const words = made === "missing" ? NO_DOCKER : made instanceof Error ? errorText(made) : made.err.trim() || `exit code ${made.code}`;
+      const words = await failing(["exec", "-w", BOX_ROOT, box.id, "git", ...args]);
+      if (words === undefined) continue;
       const line = `The sandbox could not make the copy a git repository in the box (${words}).`;
       if (net) return dropSites(line, net, box.id);
       await box.stop();
@@ -764,10 +1320,12 @@ export async function sandboxStart(
   const shownNetwork = net ? `sites (${count})` : opts.network; // W12
   const tail =
     `network ${shownNetwork}, limits ${memoryText(limits.memory)}, ${limits.cpus} CPUs, ${limits.pids} processes.`;
-  const line = copy
-    ? `Sandbox: copy of ${root} (${files(Object.values(copy.manifest.entries).filter((e) => e.type === "file").length)}, ` +
-      `${(copy.ms / 1000).toFixed(1)} s), ${tail} Your folder is not touched until you review the changes.`
-    : `Sandbox: live link on ${root}, ${tail}`;
+  const what = !copy
+    ? `Sandbox: live link on ${root}`
+    : "kept" in copy
+      ? keptCopyOf(root)
+      : `Sandbox: copy of ${root} (${files(Object.values(copy.manifest.entries).filter((e) => e.type === "file").length)}, ${(copy.ms / 1000).toFixed(1)} s)`;
+  const line = `${what}, ${tail}${copy ? " Your folder is not touched until you review the changes." : ""}`;
   return {
     box,
     root: BOX_ROOT,
@@ -927,8 +1485,8 @@ export async function askServers(
 // The launch's MCP lines, said once the bus has its listeners (release 8c plan, Task 9; "Lines this plan adds"): with the
 // box's network off, once, that the host and remote servers are off (8c-2a plan, Task 6, choice 3); then in -p, each
 // project server without a yes in the window, one answered no included, which is skipped (design, "A project's
-// servers"; Task 9's spec review).
-export function mcpLines(servers: Servers, opts: { print: boolean }): string[] {
+// servers"; Task 9's spec review). `stays`: a loop carried on's line, after the one that advises --network.
+export function mcpLines(servers: Servers, opts: { print: boolean; stays?: string }): string[] {
   const list = servers.list();
   const line =
     'MCP servers marked "host" and remote servers are off: the sandbox\'s network is off, and outside the box ' +
@@ -937,7 +1495,7 @@ export function mcpLines(servers: Servers, opts: { print: boolean }): string[] {
   // Step 9). The network off's line is its off state with no reason.
   const sites = 'MCP servers marked "host" are off: the sandbox\'s network is limited to its allowed sites.';
   const off = list.some((s) => s.state.is === "off" && s.state.reason === undefined)
-    ? [line]
+    ? [line, ...(opts.stays === undefined ? [] : [opts.stays])]
     : list.some((s) => s.state.is === "off" && s.state.reason === HOST_OFF)
       ? [sites]
       : [];
@@ -1022,7 +1580,8 @@ export interface Opened {
 // The start line makes the sessions folder private, so the folder is there before the lock's file is made in it. When it
 // cannot be written, the session goes on unsaved and takes no lock; Session.load says so in the "Saving fails" line.
 // It records the launch's date and setup, `box` too, so an older Tachikoma still reads the sandbox setting, and the
-// conversation starts having told the model them (system prompt plan, Task 6; decision 4).
+// conversation starts having told the model them (system prompt plan, Task 6; decision 4). `locked`: whether its lock was
+// taken, which a loop does not start without (release 13a plan, step 14).
 export function newSaved(
   dir: string,
   start: Omit<Extract<Line, { t: "start" }>, "t" | "at" | "v" | "box" | "date" | "setup"> & {
@@ -1030,7 +1589,7 @@ export function newSaved(
     setup: Setup;
   },
   name?: string,
-): Opened {
+): Opened & { locked: boolean } {
   const { file, pictures } = sessionPaths(dir, start.id);
   const transcript = new Transcript(file, pictures);
   transcript.write({ t: "start", v: 1, ...start, box: start.setup.sandbox !== "off" });
@@ -1049,7 +1608,10 @@ export function newSaved(
     tools: start.tools,
     told: { date: start.date, setup: start.setup },
   };
-  return { conversation, lines: [], lost: [], reported: () => {}, interrupted: [], shown: () => {}, release: () => lock?.release(), built: true };
+  return {
+    conversation, lines: [], lost: [], reported: () => {}, interrupted: [], shown: () => {}, release: () => lock?.release(), built: true,
+    locked: lock !== null,
+  };
 }
 
 // The reason a copy is not made when its new id's lock is held. Approved by the user, 2026-11-06.
@@ -1057,12 +1619,33 @@ const LOCK_HELD = "its lock could not be taken";
 
 // A saved session opened and read, before anything of the launch starts, so one that cannot be read starts nothing
 // (release 8a design, "When something goes wrong"; plan, Task 6). `copied`: a copy was opened as another window holds it.
+// `keptCopy`: the line about its loop's kept copy, when there is one to say (keptCopyLine).
 export interface Saved {
   id: string;
   transcript: Transcript;
   read: Read;
   copied: boolean;
+  keptCopy: string | undefined;
   release: () => void;
+}
+
+// The lock of the loop a session belongs to, tried once and before the session's own (release 13a plan, R4): undefined
+// when it belongs to none, and then nothing of a loop's is made.
+const takeLoop = (dir: string, id: string) => (hasLoop(dir, id) ? makeAndTake(lockFolder(loopsBeside(dir), id)) : undefined);
+
+// The line for a loop's own conversation, no copy of it, the loop's lock held, when it is an unfinished until-done loop
+// whose kept copy is still there: the session does not use it (release 13a, the plan of its part 2b, piece 16). The line is
+// a help, never a reason to refuse, so a loop or a copy that cannot be read or reached gives none.
+function keptCopyLine(dir: string, id: string): string | undefined {
+  const loops = loopsBeside(dir);
+  const loop = readById(loops, id);
+  if (typeof loop !== "object" || !("state" in loop) || loop.state !== "unfinished") return undefined;
+  if (!("until" in loop.start.repeat) || loop.start.options.sandbox !== "copy") return undefined;
+  try {
+    return typeof copyOfLoop(path.dirname(path.dirname(loops)), loops, id) === "object" ? keptCopyNotUsed(id) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // A saved session opened under its lock, or a copy of it when another window holds it or `fork` asks for one, the copy's
@@ -1072,18 +1655,50 @@ export interface Saved {
 // 2026-11-06), the lock let go and a copy made for it removed. The copy's lock is taken before anything of it is
 // written. A cleanup that fails leaves the leftover to the sweep and the problem as it was. `copy` is the copy's id; it
 // exists for the tests, as copySession's does.
-export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: string }): Saved | { problem: string } {
+// A loop's session is opened under its loop's lock too, let go with the session's own and wherever the opening fails;
+// while another holds it, nothing is opened or copied (release 13a plan, step 14). A copy belongs to no loop, so the
+// loop is let go before one is made. `loop`: the name of the loop whose own resume opens its session, holding the
+// loop's lock itself: a session open elsewhere is then refused, never copied.
+export function openSaved(
+  dir: string,
+  id: string,
+  o: { fork: boolean; copy?: string; loop?: string },
+): Saved | { problem: string } {
   const source = sessionPaths(dir, id).file;
   const unread = (why: string) => ({ problem: `${source} could not be read as a session (${why}).` });
   let lock: { release: () => void } | null = null;
+  let letLoopGo = () => {};
+  let ofLoop = false;
   try {
     privateDir(dir); // before the lock's file is made there
+    if (!o.fork && o.loop === undefined) {
+      const folder = lockFolder(loopsBeside(dir), id);
+      const loop = takeLoop(dir, id);
+      if (loop === "busy") return { problem: sessionInUse(readHolder(folder)) };
+      if (loop) {
+        ofLoop = true;
+        writeHolder(folder, "an open session");
+        // The note is emptied while the lock is still held, and once only: a later holder's note is not this one's to empty.
+        letLoopGo = () => {
+          letLoopGo = () => {};
+          writeHolder(folder);
+          loop.release();
+        };
+      }
+    }
     if (!o.fork) lock = openSession(dir, id);
   } catch (err) {
+    letLoopGo();
     return unread(errorText(err));
   }
+  const release = () => {
+    lock?.release();
+    letLoopGo();
+  };
   let open = id;
   if (!lock) {
+    if (o.loop !== undefined) return { problem: sessionOpen(o.loop) };
+    letLoopGo();
     open = o.copy ?? randomUUID();
     const copied = (why: string) => ({ problem: `${source} could not be copied (${why}).` });
     try {
@@ -1097,17 +1712,24 @@ export function openSaved(dir: string, id: string, o: { fork: boolean; copy?: st
   }
   const { file, pictures } = sessionPaths(dir, open);
   const transcript = new Transcript(file, pictures);
-  transcript.mend();
-  const read = readTranscript(file, pictures);
+  let read: Read | { problem: string };
+  try {
+    transcript.mend();
+    read = readTranscript(file, pictures);
+  } catch (err) {
+    release();
+    throw err;
+  }
   if ("problem" in read) {
-    lock?.release();
+    release();
     if (open === id) return read;
     try {
       removeSession(dir, open);
     } catch {}
     return { problem: read.problem.replace(file, () => source) }; // the session asked for, not the copy just removed
   }
-  return { id: open, transcript, read, copied: open !== id && !o.fork, release: () => lock?.release() };
+  const keptCopy = ofLoop && open === id ? keptCopyLine(dir, id) : undefined;
+  return { id: open, transcript, read, copied: open !== id && !o.fork, keptCopy, release };
 }
 
 // Whether a saved conversation's prompt gives way to this launch's (resumed): its setup differs from the launch's,
@@ -1229,6 +1851,7 @@ export function resumed(
   const lines = [
     ...(s.copied ? [{ text: "Opened a copy: that session is open in another window." }] : []),
     { text: `Resumed: ${o.name || read.name || read.firstPrompt?.split(/\r?\n/)[0] || s.id}.`, oneLine: true },
+    ...(s.keptCopy ? [{ text: s.keptCopy }] : []),
     ...(read.damaged ? [{ text: `${read.damaged} damaged lines of this session were skipped.` }] : []),
     // Said at the resume that changed the setting, its thinking part only when a reply had the provider's own content to
     // leave out; a later resume leaves out the same replies' thinking without a word (user, 2026-11-07: "Only at the
@@ -1327,14 +1950,24 @@ export class WindowSessions {
   resume(id: string, lead: (saved: string) => string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: false });
     if ("problem" in s) return s;
-    return resumed(s, { tools: this.start.tools(), lead: lead(s.read.lead), prompt: this.prompt, interactive: true });
+    try {
+      return resumed(s, { tools: this.start.tools(), lead: lead(s.read.lead), prompt: this.prompt, interactive: true });
+    } catch (err) {
+      s.release(); // the window lives on, so nothing it just opened may stay held (release 13a plan, step 14's review)
+      throw err;
+    }
   }
 
   // /branch's copy of the session open now, named, its lock taken before it is written, as --fork-session's is.
   branch(id: string, lead: string, name: string): Opened | { problem: string } {
     const s = openSaved(this.dir, id, { fork: true });
     if ("problem" in s) return s;
-    return resumed(s, { tools: this.start.tools(), lead, name, prompt: this.prompt, interactive: true });
+    try {
+      return resumed(s, { tools: this.start.tools(), lead, name, prompt: this.prompt, interactive: true });
+    } catch (err) {
+      s.release(); // as /resume's
+      throw err;
+    }
   }
 
   // A rewind's two reads of the session's file, `t` the session's own transcript (release 9 plan, step 5), writing
@@ -1425,6 +2058,8 @@ export type Tidying = { ended: Promise<void>; stop: () => void };
 // of it. `locked`: the project folder's merge lock Restore code takes, each clean-up run inside it, as a Restore under
 // way in another window cannot be told from a crash's leftovers (release 12b plan, step 17's review, answers 36 and 38);
 // a stop while it waits, or a lock that cannot be taken, ends it with nothing done, the leftovers left for a later run.
+// The leftovers of an `original` that belongs to a loop are removed only under the loop's lock too, /branch's included,
+// tried before the original's own (release 13a plan, R4).
 export function tidyOpened(
   opened: Opened,
   o: {
@@ -1452,17 +2087,21 @@ export function tidyOpened(
   };
   const parts = [tidy(opened.conversation.id)];
   if (o.original !== undefined && o.original !== opened.conversation.id) {
+    let loop: ReturnType<typeof takeLoop> = "busy";
     let lock: { release: () => void } | null = null;
     try {
-      lock = o.lock ? openSession(o.dir, o.original) : null;
+      loop = takeLoop(o.dir, o.original);
+      if (loop !== "busy") lock = o.lock ? openSession(o.dir, o.original) : { release: () => {} };
     } catch {} // a lock that cannot be taken counts as held
-    if (!o.lock) parts.push(tidy(o.original));
-    else if (lock) {
-      const held = lock;
+    const release = () => {
+      lock?.release();
+      if (loop !== "busy") loop?.release();
+    };
+    if (lock) {
       const part = tidy(o.original);
-      void part.ended.then(held.release);
+      void part.ended.then(release);
       parts.push(part);
-    }
+    } else release();
   }
   return { ended: Promise.all(parts.map((p) => p.ended)).then(() => {}), stop: () => parts.forEach((p) => p.stop()) };
 }

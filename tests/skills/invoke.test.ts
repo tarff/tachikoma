@@ -136,6 +136,43 @@ describe("invoke", () => {
 // Release 10 plan, step 17 (Q10, A5, A6): a fork skill runs in a read-only subagent, its filled text, the commands'
 // output in place, its whole task; its `disallowed-tools` go from the subagent for its whole run, and its `model` is
 // the subagent's, however the skill was started, compared with the model that would otherwise run it.
+// Release 13a plan-stage2c, piece 5b-i (its D16): a loop's round with the sandbox off gives no executor.
+describe("invoke, with nothing to run commands in", () => {
+  const without = (text: string) => {
+    const s = setup(skillOf(text));
+    const { executor: _, ...i } = s.i;
+    return { log: s.log, i };
+  };
+  const line = "/deploy was not run: it has commands, and this loop's rounds cannot run commands, as the sandbox is off.";
+
+  it("refuses a skill that has a command, inline or a block, a fork skill too, before its model is chosen", async () => {
+    for (const front of ["model: other:x\n", "model: other:x\ncontext: fork\n"])
+      for (const command of ["Now !`git status`", "```!\ngit status\n```"]) {
+        const { log, i } = without(`---\nname: deploy\ndescription: Deploys\n${front}---\n${command}\n`);
+        const made = (what: string) => () => (log.push(what), Promise.reject(new Error("not used")));
+        const models = { lead: new FakeProvider("a", []), make: made("make") as never };
+        expect(await invoke({ ...i, invokedBy: "user", models, ask: made("question") })).toEqual({ refused: line });
+        expect(log).toEqual([]);
+      }
+  });
+
+  it("runs one whose text only shows a command, in an ordinary code block or its arguments", async () => {
+    const { log, i } = without("---\nname: deploy\ndescription: Deploys\n---\n```\n!`git status`\n```\n$ARGUMENTS\n");
+    const r = await invoke({ ...i, invokedBy: "user", args: "!`git push`" });
+    expect(r).toEqual({ text: `${FOLDER}\`\`\`\n!\`git status\`\n\`\`\`\n!\`git push\`\n`, taken: [], notes: [] });
+    expect(log).toEqual([]);
+  });
+});
+
+// Release 13a plan-stage2c, piece 15a-2: a loop's round cannot open the skill's folder on the host, sandbox or not, so its
+// text has no line naming that; `${CLAUDE_SKILL_DIR}` is filled in as for anyone.
+it("invoke, run for a subagent, begins a skill's text without the folder's line, though its commands run on the host", async () => {
+  const s = setup(skillOf("---\nname: deploy\ndescription: Deploys\n---\nDeploy $ARGUMENTS from ${CLAUDE_SKILL_DIR}: !`git status`\n"));
+  const text = "Deploy staging from /skills/deploy: out of git status\n";
+  expect(await invoke({ ...s.i, invokedBy: "user", subagent: true })).toEqual({ text, taken: [], notes: [] });
+  expect(await invoke({ ...s.i, invokedBy: "user" })).toEqual({ text: FOLDER + text, taken: [], notes: [] });
+});
+
 describe("invoke, a fork skill", () => {
   const FORKED =
     "---\nname: deploy\ndescription: Deploys\ncontext: fork\ndisallowed-tools: [Write]\n---\n" +
@@ -343,6 +380,18 @@ describe("invoke, a fork skill", () => {
         expect(f.started[0]!.opts.model).toBe(made);
       }
     }
+  });
+
+  // Release 13a plan-stage2c, piece 5b-ii: a loop's round names the model as one taking part from then on.
+  it("tells the caller of its subagent's model as it is chosen, before its commands are asked about", async () => {
+    const s = setup(skillOf(front("model: other:x\n")));
+    const { made: _, models: m, ...asking } = models(s, true);
+    const picked = (model: Provider) => void s.log.push(`picked ${model.id}`);
+    await invoke({ ...s.i, ...asking, models: { ...m, picked }, fork: forking(s).fork });
+    expect(s.log).toEqual([
+      "make other:x", `question ${QUESTION}`, "picked other:x", "ask run for /deploy: git status", "run git status",
+      `start ${TASK}`,
+    ]);
   });
 
   // Release 12b plan, step 30 (choice 8): `agent` left out or `general-purpose` starts a writer, `Explore`, `Plan` or

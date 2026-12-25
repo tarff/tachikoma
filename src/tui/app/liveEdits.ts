@@ -2,6 +2,7 @@ import path from "node:path";
 import { resolve } from "../../clilib.js";
 import { BudgetRefusal } from "../../core/budget.js";
 import { settingsHeld, settingStays, TIME_COUNTS_LIVE } from "../../core/budgetText.js";
+import { localSettingStays } from "../../core/loopText.js";
 import { visible } from "../../core/permissions.js";
 import { errorText, type Provider } from "../../core/types.js";
 import { KEYBINDINGS, type KeysLoaded } from "../../keybindings.js";
@@ -17,7 +18,7 @@ import type { Fns } from "../App.js";
 import { editorCommand } from "../external.js";
 import { start as vimStart } from "../vim.js";
 import { FROM, gray, LIVE, tokens } from "./constants.js";
-import { unpricedWith } from "./queue.js";
+import { freeUnderCostAlone, unpricedWith } from "./queue.js";
 import type { UI } from "./state.js";
 
 // Whether an entry's value is unchanged: a hook's matcher holds a RegExp, which JSON writes as {}, so it is compared by
@@ -175,11 +176,14 @@ export const liveEdits = (ui: UI, fns: Fns) => {
     ui.setTable(read.table);
   };
   // A model the file names for `entry` that a dollar limit standing alone could not count (release 12a plan, step 21):
-  // W24, red as the line for one that cannot be made, `was` the one kept. True when it is refused.
+  // W24, red as the line for one that cannot be made, `was` the one kept; or a free one during a loop with that limit
+  // alone, W57 (release 13a plan, part 2c, piece 13). True when it is refused.
   const priceless = (entry: "lead" | "worker" | "fallback", p: Provider, was: string) => {
     const unpriced = unpricedWith(ui, p.id);
+    const free = unpriced === undefined && freeUnderCostAlone(ui, p.id);
     if (unpriced !== undefined) fns.note({ text: settingStays(entry, unpriced, was), color: "error" });
-    return unpriced !== undefined;
+    if (free) fns.note({ text: localSettingStays(entry, visible(p.id), visible(was)), color: "error" });
+    return unpriced !== undefined || free;
   };
   // One entry's new value, `s` the file's, `now` what applies (above) and `was` the file's before the edit, with its line.
   // A lead or a screen waits for next() (queue.ts). A model the file names that cannot be made is said, as at launch

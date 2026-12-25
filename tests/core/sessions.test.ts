@@ -1,13 +1,14 @@
-import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
 import { projectFile } from "../../src/core/datadir.js";
+import { recordFolder } from "../../src/core/loopLock.js";
+import { recordFile } from "../../src/core/loopRecord.js";
 import { copySession, findSession, listSessions, openSession, removeSession, sessionPaths, sessionsDir, sweep } from "../../src/core/sessions.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message } from "../../src/core/types.js";
-import { fileTempDir } from "../helpers.js";
+import { fileTempDir, NO_PID } from "../helpers.js";
 
 // Release 8a plan, Task 4. Everything is inside one fresh temporary folder, as privateDir needs (plan, "Rules for every
 // task"). Only the copies go through privateDir, which starts PowerShell on Windows, so they share one sessions folder
@@ -287,13 +288,11 @@ describe("sessions", { timeout: 15_000 }, () => {
     const old = new Date(now.getTime() - 31 * DAY);
     const age = (p: string, when: Date) => utimesSync(p, when, when);
 
-    it("deletes every project's sessions unchanged for longer than the days, with their folders and locks, and keeps a newer one", async () => {
+    it("deletes every project's sessions unchanged for longer than the days, with their folders and locks, and keeps a newer one", () => {
       const { data, dir } = place();
       age(session(dir, "old", { prompt: "hi" }), old);
       // A lock left by a window that has ended: its pid is no longer running.
-      const gone = spawn(process.execPath, ["-e", ""]);
-      await new Promise((r) => gone.on("close", r));
-      writeFileSync(path.join(dir, "old.lock"), String(gone.pid));
+      writeFileSync(path.join(dir, "old.lock"), String(NO_PID));
       mkdirSync(path.join(dir, "old", "pictures"), { recursive: true });
       writeFileSync(path.join(dir, "old", "pictures", "1.png"), "bytes");
       age(session(dir, "new", { prompt: "hi" }), new Date(now.getTime() - 29 * DAY));
@@ -332,6 +331,91 @@ describe("sessions", { timeout: 15_000 }, () => {
       writeFileSync(path.join(dir, "open.lock"), String(process.ppid)); // running, and not this process
       expect(sweep(data, 30, now)).toEqual([]);
       expect(readdirSync(dir).sort()).toEqual(["open.jsonl", "open.lock"]);
+    });
+
+    // Release 13a plan, step 14 (R4): the clean-up of old loops removes a loop's session, never the sweep.
+    it("keeps an old session that has a loop record, whatever the record's age and what it says", () => {
+      const { data, dir } = place();
+      for (const [id, changed] of [["newer", now], ["older", new Date(old.getTime() - DAY)]] as const) {
+        age(session(dir, id, { prompt: "hi" }), old);
+        const record = recordFile(recordFolder(path.join(data, "loops", path.basename(dir)), id));
+        mkdirSync(path.dirname(record), { recursive: true });
+        writeFileSync(record, "not a row");
+        age(record, changed);
+      }
+      // One with a loop's folder and no record in it, and one whose loop is another project's.
+      age(session(dir, "none", { prompt: "hi" }), old);
+      mkdirSync(path.join(data, "loops", path.basename(dir), "none"));
+      age(session(dir, "elsewhere", { prompt: "hi" }), old);
+      mkdirSync(path.join(data, "loops", "other project", "elsewhere"), { recursive: true });
+      writeFileSync(recordFile(path.join(data, "loops", "other project", "elsewhere")), "not a row");
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(readdirSync(dir).sort()).toEqual(["newer.jsonl", "older.jsonl"]);
+      expect(existsSync(path.join(data, "loops", "locks"))).toBe(false);
+    });
+
+    // As a removal of the loop cut short leaves it, for good.
+    it("deletes an old session whose loop's folder holds its rounds but no record any more", () => {
+      const { data, dir } = place();
+      age(session(dir, "old", { prompt: "hi" }), old);
+      const rounds = path.join(recordFolder(path.join(data, "loops", path.basename(dir)), "old"), "rounds");
+      mkdirSync(rounds, { recursive: true });
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect([readdirSync(dir), existsSync(rounds)]).toEqual([[], true]);
+    });
+
+    // Its loop's resume may want the session's lock at that moment.
+    it("never touches the lock of an old session that has a loop record", () => {
+      const { data, dir } = place();
+      age(session(dir, "looped", { prompt: "hi" }), old);
+      const record = recordFile(recordFolder(path.join(data, "loops", path.basename(dir)), "looped"));
+      mkdirSync(path.dirname(record), { recursive: true });
+      writeFileSync(record, "");
+      mkdirSync(path.join(dir, `looped.lock.${process.pid}`)); // trying the lock would fail, and be said
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(existsSync(path.join(dir, "looped.jsonl"))).toBe(true);
+    });
+
+    // Release 13a, piece 34 of the plan of its part 2b: as when the folder was moved to another disk by a link, and that disk
+    // is not connected for now. Nobody can then say which sessions are loops'.
+    it.each([
+      ["the folder of loops", (data: string) => path.join(data, "loops")],
+      ["the project's folder of loops", (data: string) => path.join(data, "loops", "project")],
+    ])("keeps the old sessions while %s is a link whose place is away, saying why, and goes by the loops once it is back", (_, at) => {
+      const { data, dir } = place();
+      const files = ["looped", "plain"].map((id) => session(dir, id, { prompt: "hi" }));
+      for (const file of files) age(file, old);
+      const record = recordFile(recordFolder(path.join(data, "loops", "project"), "looped"));
+      mkdirSync(path.dirname(record), { recursive: true });
+      writeFileSync(record, "not a row");
+      const [link, there, away] = [at(data), path.join(data, "there"), path.join(data, "away")];
+      renameSync(link, away);
+      symlinkSync(there, link, "junction");
+      const why = `ENOENT: no such file or directory, scandir '${link}'`;
+      expect(sweep(data, 30, now)).toEqual(files.map((file) => `An old session could not be deleted: ${file} (${why}).`));
+      expect(readdirSync(dir)).toEqual(["looped.jsonl", "plain.jsonl"]);
+      renameSync(away, there);
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect(readdirSync(dir)).toEqual(["looped.jsonl"]);
+    });
+
+    it("keeps an old session, saying why, when the folder of loops is there but cannot be listed", () => {
+      const { data, dir } = place();
+      const file = session(dir, "old", { prompt: "hi" });
+      age(file, old);
+      writeFileSync(path.join(data, "loops"), "not a folder"); // no permission is changed
+      const lines = sweep(data, 30, now);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]!.startsWith(`An old session could not be deleted: ${file} (ENOTDIR: `)).toBe(true);
+      expect(readdirSync(dir)).toEqual(["old.jsonl"]);
+    });
+
+    it("deletes an old session when there are loops, but none of its project's", () => {
+      const { data, dir } = place();
+      age(session(dir, "old", { prompt: "hi" }), old);
+      mkdirSync(path.join(data, "loops", "other project"), { recursive: true });
+      expect(sweep(data, 30, now)).toEqual([]);
+      expect([readdirSync(dir), readdirSync(path.join(data, "loops"))]).toEqual([[], ["other project"]]);
     });
 
     it("removes a link in a session's folder without following it", () => {

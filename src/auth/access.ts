@@ -20,12 +20,14 @@ const due = (t: Tokens, now: number) => t.expiresAt - now < RENEW_BEFORE_MS && n
 // The refresh errors after which a login cannot be used again (errors and recovery page).
 const DEAD = new Set(["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]);
 
-const SIGN_IN_AGAIN = "Sign in with `tachi login chatgpt` (or /login chatgpt in a session), or choose another lead (--lead, or /lead in a session).";
+// Advice that a loop carried on cannot take, so its line leaves this out (src/cli.tsx, notMade).
+export const OTHER_LEAD = ", or choose another lead (--lead, or /lead in a session)";
+const SIGN_IN_AGAIN = `Sign in with \`tachi login chatgpt\` (or /login chatgpt in a session)${OTHER_LEAD}.`;
 
 function usable(login: SavedLogin): { clientId: string; sub: string; tokens: Tokens } {
   const a = login.active;
   // A sealed login that cannot be opened (store.ts) waits for a logout before a new sign-in.
-  if (a?.sealed && !a.tokens) throw new LoginError("The saved ChatGPT login cannot be opened. Sign out with `tachi logout chatgpt` (or /logout chatgpt in a session), then sign in again, or choose another lead (--lead, or /lead in a session).");
+  if (a?.sealed && !a.tokens) throw new LoginError(`The saved ChatGPT login cannot be opened. Sign out with \`tachi logout chatgpt\` (or /logout chatgpt in a session), then sign in again${OTHER_LEAD}.`);
   if (!a?.tokens) throw new LoginError(`Not signed in to ChatGPT. ${SIGN_IN_AGAIN}`);
   if (!a.planUse) throw new LoginError("This ChatGPT sign-in does not allow using your plan. Sign out with `tachi logout chatgpt` (or /logout chatgpt in a session), sign in again and allow it, or use openai:<model> with an API key.");
   return { clientId: a.clientId, sub: a.sub, tokens: a.tokens };

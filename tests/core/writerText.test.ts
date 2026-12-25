@@ -43,6 +43,8 @@ describe("writerText: what the model reads (W62 to W72, W75)", () => {
       last,
     ]);
     expect(T.writerPrompt("/data/writers/s1/t2/work", ["read_file"]).split("\n")[2]).toBe("Your tools include read_file. Call them directly.");
+    // A skill took every tool away: no line about tools, the others as they are.
+    expect(T.writerPrompt("/data/writers/s1/t2/work", []).split("\n")).toEqual([...first, merge, last]);
   });
 
   it("refuses a path outside the copy, and a write into a kept copy (W64, W65)", () => {

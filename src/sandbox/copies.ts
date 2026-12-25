@@ -3,13 +3,17 @@
 // of one copy take turns, and only once no box of its session is running for a live session (release 7 design: review and
 // apply "run on the host only after the box has stopped"). Docker is reached only through a DockerRun (choice 69), and the
 // terminal through `ask` and `open`, so tests touch neither.
-import { realpathSync } from "node:fs";
+import { type Dirent, readFileSync, realpathSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { withLock } from "../auth/lock.js";
+import { withLock, withLockOnce } from "../auth/lock.js";
 import { protectionOf } from "../clilib.js";
-import { dataDir } from "../core/datadir.js";
+import { dataDir, listed, named } from "../core/datadir.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, writeHolder } from "../core/loopLock.js";
+import { findRecord } from "../core/loopRecord.js";
+import { COPY_IN_USE, copyInUse, type Holder, mergesIntoLoop } from "../core/loopText.js";
 import { type Protection, visible } from "../core/permissions.js";
+import { hasLoop, sessionsDir } from "../core/sessions.js";
 import { errorText } from "../core/types.js";
 import {
   changedSince as undoneSince,
@@ -28,6 +32,7 @@ import {
   undoneWhy,
   writerRow,
 } from "../core/writerText.js";
+import type { OsLock } from "../memory/oslock.js";
 import { protectedPart } from "../safety/protected.js";
 import { type GitSettings, gitSettings } from "../safety/gitconfig.js";
 import { NOT_GONE, reviewUnopened } from "../tui/app/constants.js";
@@ -87,7 +92,8 @@ export const appliedSomething = (outcomes: Done[]) =>
 
 // `tachi review` lists the copies waiting, `tachi review <name>` opens one, and `tachi review <name> --discard` discards
 // one after asking. The exit code: 0, or 1 when nothing was done. Release 12b plan, step 32: a writer's kept copy, named
-// `<session>/<tN>` as listed, is opened or discarded by reviewWriter.
+// `<session>/<tN>` as listed, is opened or discarded by reviewWriter. A loop's copy, or a writer's copy that merges into
+// one, only under that loop's lock, tried before everything else (release 13a plan, step 15).
 export async function reviewCommand(args: string[], io: ReviewIo): Promise<number> {
   const data = io.data ?? dataDir();
   const [name, flag, ...rest] = args;
@@ -97,12 +103,18 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
     return 1;
   }
   const discard = flag !== undefined;
-  const copyMode = (await copyNamed(name, data)) !== undefined;
+  const copyMode = await copyNamed(name, data);
   const writer = !copyMode && (await writersWaiting(data)).some((w) => w.name === name);
   if (!copyMode && !writer) {
     io.err(visible(unknown(name)));
     return 1;
   }
+  const copy = copyMode ? { name, root: copyMode.manifest.root } : await sessionCopyOf(name, data);
+  const refusal = (holder?: Holder) => (copyMode ? copyInUse : mergesIntoLoop)(name, holder);
+  return underLoop(copy, data, (holder) => io.err(visible(refusal(holder))), (loop) => reviewNamed(name, writer, discard, loop, data, io));
+}
+
+async function reviewNamed(name: string, writer: boolean, discard: boolean, loop: boolean, data: string, io: ReviewIo): Promise<number> {
   if (!io.open || !io.ask) {
     io.err(visible(noTerminal(name)));
     return 1;
@@ -110,11 +122,12 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
   if (writer) return reviewWriter(name, discard, data, io);
   return withLock(copyLock(path.join(data, "copies", name)), async () => {
     // Read again once the lock is held: the review waited for may have removed it.
-    const copy = await copyNamed(name, data);
-    if (!copy) {
+    const found = await copyNamed(name, data);
+    if (!found) {
       io.err(visible(unknown(name)));
       return 1;
     }
+    const copy: ReviewCopy = loop ? { ...found, loop } : found;
     const box = await boxCheck(copy.manifest, io.run);
     if (box === "busy") io.err(busy(name));
     else if (box === "stuck" && discard) {
@@ -126,6 +139,45 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
   }, () => io.out(WAITING));
 }
 
+// A session's copy, by its name and the project its manifest names, none when that cannot be read. It is a loop's when the
+// project, or then any, has a loop record of its name. Whoever changes, counts or removes a loop's copy holds the loop's
+// lock, tried once and before any other lock (release 13a plan, R4).
+type SessionCopy = { name: string; root?: string };
+
+// That lock, or "busy", and its folder; undefined for a copy of no loop, and then nothing of a loop's is made. Not knowing
+// whether it is a loop's, or a lock that cannot be tried, is thrown, so nothing of the copy is touched.
+function takeLoop({ name, root }: SessionCopy, data: string) {
+  const loops = root === undefined ? findRecord(name, data) : hasLoop(sessionsDir(root, data), name) ? loopsDir(root, data) : undefined;
+  if (loops === undefined) return undefined;
+  const folder = lockFolder(loops, name);
+  return { folder, lock: makeAndTake(folder) };
+}
+
+// `fn` run under that lock, when there is one to take, the note saying a review has it: emptied while the lock is still
+// held, however `fn` ends. While another process holds the lock, `busy` is told who, and nothing is done. `fn` is told
+// whether the copy is a loop's.
+async function underLoop(copy: SessionCopy | undefined, data: string, busy: (holder?: Holder) => void, fn: (loop: boolean) => Promise<number>): Promise<number> {
+  const loop = copy && takeLoop(copy, data);
+  if (!loop) return fn(false);
+  const { folder, lock } = loop;
+  if (lock === "busy") {
+    busy(readHolder(folder));
+    return 1;
+  }
+  try {
+    writeHolder(folder, "a review");
+    return await fn(true);
+  } finally {
+    writeHolder(folder);
+    lock.release();
+  }
+}
+
+// `fn` run inside the merge lock of the copy's work/, as every count and removal of a loop's copy is (release 13a plan,
+// R4), W78 said while another process holds it. The caller holds the copy's own lock.
+const inWorkLock = <T>(copy: ReviewCopy, data: string, io: ReviewIo, fn: () => Promise<T>) =>
+  inMergeLock(path.join(copy.folder, "work"), fn, { data, say: (line) => io.out(visible(line)) });
+
 // Each copy with its project folder, when it was made, and how many changes the review would list (apply.ts, toReview),
 // oldest first. Each row is said once counted, as a copy holding a large project takes a second or two (measured at Task
 // 21: 1.2-1.8 s on this repo's 15,336 entries). A copy whose box may still run (boxCheck) is listed without its changes,
@@ -133,6 +185,7 @@ export async function reviewCommand(args: string[], io: ReviewIo): Promise<numbe
 // Release 12b plan, step 32: then the writers' kept copies (W81), each session's in the order of its oldest copy, each
 // copy under its own name with the folder it applies to now and its changes as its read-only screen lists them; a nested
 // one right under its parent, two more spaces in, while the parent's copy is kept, and otherwise alone.
+// Release 13a plan, step 15: a loop's copy is counted under its loop's lock, tried at its own row (countOf).
 async function list(data: string, io: ReviewIo): Promise<number> {
   const copies = await copiesWaiting(data);
   const writers = await writersWaiting(data);
@@ -142,16 +195,8 @@ async function list(data: string, io: ReviewIo): Promise<number> {
   }
   io.out(LISTED);
   for (const c of copies.sort((a, b) => (a.manifest.at < b.manifest.at ? -1 : a.manifest.at > b.manifest.at ? 1 : 0))) {
-    const box = await boxCheck(c.manifest, io.run);
-    let n: string;
-    try {
-      if (box === "busy") n = busy(c.session);
-      else if (box === "stuck") n = NOT_GONE;
-      else n = counted((await toReview(c.manifest, c.folder, c.session)).changes.length);
-    } catch (err) {
-      n = uncounted(errorText(err));
-    }
-    io.out(visible(`  ${c.session}  ${c.manifest.root}  ${when(c.manifest.at)}  ${n}`));
+    const n = await countOf(c, data, io);
+    if (n !== undefined) io.out(visible(`  ${c.session}  ${c.manifest.root}  ${when(c.manifest.at)}  ${n}`));
   }
   const oldest = (session: string) => writers.filter((w) => w.session === session).map((w) => w.manifest.at).sort()[0]!;
   const sessions = [...new Set(writers.map((w) => w.session))].sort((a, b) => oldest(a).localeCompare(oldest(b)) || a.localeCompare(b));
@@ -166,6 +211,35 @@ async function list(data: string, io: ReviewIo): Promise<number> {
   return 0;
 }
 
+// What a copy's row says of its changes: how many, or why they are not counted. A loop's copy is read again and counted
+// under its loop's lock, inside its own lock and then its work/'s merge lock, as a merge into it is written (release 13a
+// plan, R4); undefined when it is gone by then. While another process holds the loop's lock, Docker is not asked.
+async function countOf(c: ReviewCopy, data: string, io: ReviewIo): Promise<string | undefined> {
+  let lock: OsLock | "busy" | undefined;
+  try {
+    lock = takeLoop({ name: c.session, root: c.manifest.root }, data)?.lock;
+  } catch (err) {
+    return uncounted(errorText(err));
+  }
+  if (lock === "busy") return COPY_IN_USE;
+  try {
+    const manifest = lock ? await manifestIn(c.folder) : c.manifest;
+    if (!manifest) return undefined;
+    const box = await boxCheck(manifest, io.run);
+    if (box === "busy") return busy(c.session);
+    if (box === "stuck") return NOT_GONE;
+    const count = async () => counted((await toReview(manifest, c.folder, c.session)).changes.length);
+    try {
+      if (!lock) return await count();
+      return await withLock(copyLock(c.folder), () => inWorkLock(c, data, io, count));
+    } catch (err) {
+      return uncounted(errorText(err));
+    }
+  } finally {
+    lock?.release();
+  }
+}
+
 // One writer's row (W81); with its changes unreadable, today's words for that in place of its count.
 async function writerLine(w: WriterKept, data: string, io: ReviewIo, nested: boolean): Promise<void> {
   const folder = (await appliesTo(w, data))?.folder ?? w.record.to;
@@ -178,7 +252,7 @@ async function writerLine(w: WriterKept, data: string, io: ReviewIo, nested: boo
 }
 
 // Local time, to the minute, the same on every system.
-function when(iso: string): string {
+export function when(iso: string): string {
   const d = new Date(iso);
   const two = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
@@ -210,11 +284,89 @@ async function copyNamed(name: string, data: string): Promise<ReviewCopy | undef
 
 async function manifestIn(folder: string): Promise<Manifest | undefined> {
   try {
-    const m = JSON.parse(await readFile(path.join(folder, MANIFEST), "utf8")) as Manifest;
-    const ok = typeof m?.root === "string" && typeof m.at === "string" && typeof m.entries === "object" && m.entries !== null && Array.isArray(m.leftOut);
-    return ok ? m : undefined;
+    return manifestOf(await readFile(path.join(folder, MANIFEST), "utf8"));
   } catch {
     return undefined;
+  }
+}
+
+// The manifest this text holds, or undefined when it lacks what the review needs; text that is no JSON throws.
+function manifestOf(text: string): Manifest | undefined {
+  const m = JSON.parse(text) as Manifest;
+  const ok = typeof m?.root === "string" && typeof m.at === "string" && typeof m.entries === "object" && m.entries !== null && Array.isArray(m.leftOut);
+  return ok ? m : undefined;
+}
+
+// Whether the copy of this name is the loop's whose record is in `loops` (loopLock.ts, loopsDir, given the same `data`):
+// its folder and manifest when it is, "none" when there is no such copy, else "notThisLoops" (release 13a, the plan of its
+// part 2b, D17). A resume mounts what this calls the loop's, and the clean-up may remove it. So its folder, manifest and
+// work/ must be the real things, not links, and its manifest must name this loop and a project whose folder of loops is
+// `loops`: whoever holds the loop's lock then holds the one `tachi review` takes for the copy (takeLoop). The folder of
+// copies itself may be a link. A folder that is there but cannot be listed, or a manifest that cannot be read, throws, as
+// that does not say the copy is gone or another's.
+export function copyOfLoop(data: string, loops: string, id: string): { folder: string; manifest: Manifest } | "none" | "notThisLoops" {
+  const copies = path.join(data, "copies");
+  const folder = path.join(copies, id);
+  const top = path.dirname(copies); // the data folder, spelled as in the paths below it
+  const its = named(listed(copies, top), id);
+  if (!its.length) return "none";
+  if (!isOnly(its, id, "isDirectory")) return "notThisLoops";
+  const inside = listed(folder, top);
+  const file = named(inside, MANIFEST);
+  if (!file.length) return "none";
+  if (!isOnly(file, MANIFEST, "isFile") || !isOnly(named(inside, "work"), "work", "isDirectory")) return "notThisLoops";
+  let text: string;
+  try {
+    text = readFileSync(path.join(folder, MANIFEST), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT" || named(listed(folder, top), MANIFEST).length) throw err;
+    return "none"; // it went since
+  }
+  let manifest: Manifest | undefined;
+  try {
+    manifest = manifestOf(text);
+  } catch {
+    return "notThisLoops";
+  }
+  // A path that is not a full one leads to wherever Tachikoma runs, so it names no project.
+  const ours = manifest?.session === id && path.isAbsolute(manifest.root) && loopsDir(manifest.root, data) === loops;
+  return manifest && ours ? { folder, manifest } : "notThisLoops";
+}
+
+// Whether that is one thing alone, of this kind, in the letters Tachikoma gives it. The kind is the listing's, which gives
+// a link as a link.
+const isOnly = (found: Dirent[], name: string, kind: "isFile" | "isDirectory") => found.length === 1 && found[0]!.name === name && found[0]![kind]();
+
+// Retires a loop's copy for the clean-up of old loops, the caller holding the loop's lock (release 13a, the plan of its part
+// 2b, D19): "removed" when it had nothing to review, "kept" when it has, "absent" when there is none. Everything else is
+// "failed", never a throw, with nothing said: a copy that is not this loop's or cannot be looked for or counted, a container
+// Docker does not say it removed, a removal cut anywhere, and a lock that is held: each is tried once, never waited for, as
+// one a crash left may hold the number of another program (piece 37). Under the copy's own lock, then its work/'s merge lock,
+// it is asked again whose copy it is, and the loop's container is removed by the name its launch gave it (cli.tsx), so
+// nothing writes to the copy while it is counted. No lock is made for a copy that is not there. `remove`: a test's stand-in.
+export async function retireCopy(
+  data: string, loops: string, id: string, run: DockerRun, remove: (folder: string) => Promise<void> = removeCopy,
+): Promise<"kept" | "removed" | "absent" | "failed"> {
+  const notIts = (why: "none" | "notThisLoops") => (why === "none" ? "absent" : "failed");
+  try {
+    const first = copyOfLoop(data, loops, id);
+    if (typeof first === "string") return notIts(first);
+    const retire = async () => {
+      const its = copyOfLoop(data, loops, id);
+      if (typeof its === "string") return notIts(its);
+      const got = await run(["rm", "-f", `tachikoma-loop-${id}`]);
+      if (got === "missing" || got.code !== 0) return "failed";
+      let removed = false; // dropIfNothing gives a line for a removal that failed too
+      const left = await dropIfNothing({ session: id, ...its }, () => {}, async (folder) => {
+        await remove(folder);
+        removed = true;
+      });
+      if (removed) return "removed";
+      return typeof left === "object" ? "kept" : "failed";
+    };
+    return await withLockOnce(copyLock(first.folder), () => inMergeLock(path.join(first.folder, "work"), retire, { data, once: true }));
+  } catch {
+    return "failed";
   }
 }
 
@@ -284,16 +436,20 @@ async function earlierApply(copy: ReviewCopy, data: string, io: ReviewIo): Promi
 }
 
 // Review's own question and lines (Task 20), asked and said here, after what an earlier apply did. Once begun, the
-// removal goes on through Ctrl-C, as the review's own does (uninterrupted).
+// removal goes on through Ctrl-C, as the review's own does (uninterrupted). A loop's copy is removed inside its work/'s
+// merge lock, and Ctrl-C ends the command while that is waited for.
 async function discardCopy(copy: ReviewCopy, data: string, io: ReviewIo): Promise<number> {
   await earlierApply(copy, data, io);
   if (!(await io.ask!(discardAsked("y/n")))) {
     io.out(kept(copy.session));
     return 0;
   }
-  io.out(removing(fileCount(copy.manifest)));
+  const remove = () => {
+    io.out(removing(fileCount(copy.manifest)));
+    return uninterrupted(() => (io.remove ?? removeCopy)(copy.folder));
+  };
   try {
-    await uninterrupted(() => (io.remove ?? removeCopy)(copy.folder));
+    await (copy.loop ? inWorkLock(copy, data, io, remove) : remove());
   } catch (err) {
     io.err(visible(notRemoved(errorText(err), copy.folder)));
     return 1;
@@ -423,6 +579,11 @@ async function familyOf(name: string, data: string): Promise<{ w: WriterKept; fa
       children,
     },
   };
+}
+// The session's copy in a writer's copy's family.
+async function sessionCopyOf(name: string, data: string): Promise<SessionCopy | undefined> {
+  const folder = (await familyOf(name, data))?.family.session;
+  return folder === undefined ? undefined : { name: path.basename(folder), root: (await manifestIn(folder))?.root };
 }
 const sameFamily = (a: Family, b: Family) =>
   a.session === b.session && a.parent === b.parent && a.own === b.own && a.children.map((c) => c.folder).join("\n") === b.children.map((c) => c.folder).join("\n");

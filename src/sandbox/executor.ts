@@ -36,6 +36,9 @@ export interface BoxOptions {
   // A writer's box (release 12b plan, step 26; A9): the writer's id, as its label; its stop removes that box alone,
   // never the launch's proxy, its folder or the lead's network.
   writer?: string;
+  // The container's own name, for the box of a loop's copy: Docker gives a name to one container at a time, also while it
+  // is still making it, so no two boxes run over that copy (release 13a plan, R4). Docker makes one up when none is given.
+  name?: string;
   // A writer's box with the network on joins a network of its own in place of Docker's `bridge`, where boxes reach each
   // other (release 12b plan, step 28; writerBox.ts makes and removes it).
   ownNetwork?: string;
@@ -132,8 +135,9 @@ export async function dockerRoom(run: DockerRun = docker): Promise<Room> {
 // The limits in force: the user's values as given, the defaults for the rest. A value of the user's above what Docker has
 // stops the launch (choice 75), named as written, with Docker's figure in the user's own unit; it may take what a default
 // leaves free (choice 76). A default memory under Docker's minimum, with no more than that free to take from or too little
-// beyond it, stops it too (choices 76 and 86); a user's value under the minimum is left to Docker's own error.
-export function boxLimits(set: SandboxLimits | undefined, room: Room): { limits: Limits } | { problem: string } {
+// beyond it, stops it too (choices 76 and 86); a user's value under the minimum is left to Docker's own error. `advises`:
+// the problem's line advises --sandbox off (image.ts, sayLine).
+export function boxLimits(set: SandboxLimits | undefined, room: Room): { limits: Limits } | { problem: string; advises?: true } {
   const above = (name: string, value: unknown, has: string) => ({
     problem:
       `settings.json: "sandboxLimits": "${name}" is ${JSON.stringify(value)}, but Docker has ${has}. ` +
@@ -148,7 +152,10 @@ export function boxLimits(set: SandboxLimits | undefined, room: Room): { limits:
   const scaled = Math.floor(Math.min(room.memory - FREE.memory, share("memory")) / UNIT.m) * UNIT.m;
   if (memory === undefined && scaled < DOCKER_MIN_MEMORY) {
     const has = memoryText(room.memory);
-    return { problem: `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.` };
+    return {
+      problem: `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.`,
+      advises: true,
+    };
   }
   return {
     limits: {
@@ -345,7 +352,7 @@ export class DockerExecutor implements Executor {
       : [];
     const network = sites ? [sites.network, "--dns", sites.address] : [opts.network === "on" ? (opts.ownNetwork ?? "bridge") : "none"];
     const got = await run([
-      "run", "-d", "--pull", "never", "--init", "--user", opts.user, "-e", `HOME=${BOX_HOME}`,
+      "run", "-d", "--pull", "never", "--init", ...(opts.name === undefined ? [] : ["--name", opts.name]), "--user", opts.user, "-e", `HOME=${BOX_HOME}`,
       ...proxyEnv, ...(sites ? ["-e", "NODE_USE_ENV_PROXY=1"] : []),
       ...Object.entries(opts.env ?? {}).flatMap(([name, value]) => ["-e", `${name}=${value}`]), "--cap-drop", "ALL",
       "--security-opt", "no-new-privileges", "--network", ...network,

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { Declined, type Mode, PermissionGate } from "../../src/core/permissions.js";
 import { Session } from "../../src/core/session.js";
@@ -14,13 +14,19 @@ import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import type { Invoking } from "../../src/skills/invoke.js";
-import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { readPlace, type Skill, skillFrom } from "../../src/skills/load.js";
 import { type Kept, Registry, SUPERPOWERS } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
-import { skillTool } from "../../src/tools/skill.js";
+import { skillFileTool, skillTool } from "../../src/tools/skill.js";
 import { defineTool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, reply, standInRun, tempContext, tempDir } from "../helpers.js";
+
+// Release 13a piece 15a-2's stand-in: the reading of one skills folder, run as it is unless a test fails it.
+vi.mock("../../src/skills/load.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/skills/load.js")>();
+  return { ...real, readPlace: vi.fn(real.readPlace) };
+});
 
 // The `skill` tool (release 10 plan, step 12; Q6 (a)): its description holds the list of skills the model may use
 // (step 8), and a call runs a listed skill through the shared path (skills/invoke.ts) with invoked_by "claude".
@@ -173,11 +179,12 @@ describe("skill tool", () => {
     const folder = path.join(tempDir("tachi-skilltool-"), "alpha");
     await mkdir(folder);
     await writeFile(path.join(folder, "ref.md"), "the reference");
-    const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\n!`echo alpha`\n", folder, "userSettings");
+    await writeFile(path.join(folder, "SKILL.md"), "---\nname: alpha\ndescription: does alpha\n---\n!`echo alpha`\n");
+    const alpha = (await readPlace(path.dirname(folder), "userSettings")).skills[0]!;
     const st = await stat(path.dirname(folder), { bigint: true });
     const kept = { real: path.dirname(folder), id: `${st.dev}:${st.ino}`, missing: [] };
     const hidden = skillOf("hidden", "disable-model-invocation: true\n");
-    const s = setup([alpha.skill!, hidden], [], { kept: { user: kept, project: { refused: "not used" } } });
+    const s = setup([alpha, hidden], [], { kept: { user: kept, project: { refused: "not used" } } });
     const ctx = await tempContext();
     expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).toBe("the reference");
     const missing = s.tool.run({ skill: "alpha", file: "nope.md" }, ctx);
@@ -186,10 +193,115 @@ describe("skill tool", () => {
     await expect(s.tool.run({ skill: "hidden", file: "ref.md" }, ctx)).rejects.toThrow("Unknown skill: hidden");
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
     // The user's skills folder kept at launch is the one the file is read from (step 13's review).
-    const other = setup([alpha.skill!], [], { kept: { user: { ...kept, id: "0:0" }, project: kept } });
+    const other = setup([alpha], [], { kept: { user: { ...kept, id: "0:0" }, project: kept } });
     await expect(other.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).rejects.toThrow(
       "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.",
     );
+  });
+
+  // Release 13a plan-stage2c, piece 15a-2 (Q3 (a)): a file refused as the skill's folder is not the one it was loaded from
+  // has the skills read again, so that the model's next call works. The skills alpha and beta in a user's, a project's or a
+  // built-in place, loaded by a real registry; `replace` puts another folder in the place of alpha's own.
+  async function replaceable(source: Skill["source"] = "userSettings", skipped?: string) {
+    const [home, root, builtIn, aside] = [0, 1, 2, 3].map(() => tempDir("tachi-skillagain-")) as [string, string, string, string];
+    const top = source === "builtin" ? builtIn : path.join(source === "userSettings" ? home : root, ".tachikoma", "skills");
+    const put = async (ref: string, front = "", name = "alpha") => {
+      await mkdir(path.join(top, name), { recursive: true });
+      await writeFile(path.join(top, name, "SKILL.md"), `---\ndescription: does ${name}\n${front}---\nSee ref.md.\n`);
+      await writeFile(path.join(top, name, "ref.md"), ref);
+    };
+    await put("the old reference");
+    await put("beta's reference", "", "beta");
+    if (skipped) await mkdir(path.join(top, skipped)); // a folder with no SKILL.md, there from the start
+    const registry = await Registry.open({ home, root, commands: [], builtIn: [builtIn] });
+    const s = setup([], [], { registry });
+    const ctx = await tempContext();
+    let n = 0;
+    return {
+      ...s, top, put, aside, read: vi.spyOn(registry, "read"),
+      replace: async (ref: string, front?: string) => (await rename(path.join(top, "alpha"), path.join(aside, `${++n}`)), await put(ref, front)),
+      call: (file = "ref.md", skill = "alpha") => s.tool.run({ skill, file }, ctx).then(String, (err: Error) => err.message),
+      // Whether the model can still run both, by their texts.
+      both: async () => (await Promise.all(["alpha", "beta"].map((skill) => s.tool.run({ skill }, ctx).then(String, (err: Error) => err.message)))).map((text) => text.split("\n\n")[1] ?? text),
+    };
+  }
+  const AWAY = "ref.md was not read: the folder of the skill alpha is not the one the skill was loaded from.";
+
+  it.each(["userSettings", "projectSettings", "builtin"] as const)("refuses a file once when the skill's folder was replaced (%s), and reads it at the next call", async (source) => {
+    const s = await replaceable(source);
+    expect([await s.call(), s.read.mock.calls.length]).toEqual(["the old reference", 0]);
+    await s.replace("the new reference");
+    expect([await s.call(), s.read.mock.calls.length]).toEqual([AWAY, 1]);
+    expect([await s.call(), s.read.mock.calls.length]).toEqual(["the new reference", 1]);
+    expect([[...s.uses], s.notes]).toEqual([[], []]);
+  });
+
+  it("gives the same refusal when the skills cannot be read again, and tries that anew at the next call", async () => {
+    const s = await replaceable();
+    await s.replace("the new reference");
+    s.read.mockRejectedValueOnce(new Error("disk"));
+    expect([await s.call(), await s.call(), await s.call(), s.read.mock.calls.length]).toEqual([AWAY, AWAY, "the new reference", 2]);
+  });
+
+  // The review of piece 15a-2: a reading at a bad moment does not throw, it finds fewer skills.
+  it.each(["its folder half copied back, another skill's not yet", "the skills folder not to be read for a moment"] as const)("loses no skill to a reading that does not find the refused one: %s", async (moment) => {
+    const s = await replaceable();
+    const [alpha, beta] = ["alpha", "beta"].map((name) => path.join(s.top, name)) as [string, string];
+    const half = moment.startsWith("its folder");
+    if (half) {
+      await rename(alpha, path.join(s.aside, "alpha"));
+      await rename(beta, path.join(s.aside, "beta"));
+      await mkdir(alpha);
+      await writeFile(path.join(alpha, "ref.md"), "the new reference");
+    } else {
+      await s.replace("the new reference");
+      const original = vi.mocked(readPlace).getMockImplementation()!;
+      onTestFinished(() => void vi.mocked(readPlace).mockImplementation(original));
+      let failed = false;
+      vi.mocked(readPlace).mockImplementation(async (dir, source) => {
+        if (failed || source !== "userSettings") return original(dir, source);
+        failed = true;
+        return { skills: [], lines: [`Could not read the skills folder ${dir} (EBUSY).`] };
+      });
+    }
+    const run = ["See ref.md.\n", "See ref.md.\n"];
+    expect([await s.call(), await s.both()]).toEqual([AWAY, run]);
+    if (half) {
+      await s.put("the new reference");
+      await rename(path.join(s.aside, "beta"), beta);
+    }
+    expect([await s.call(), await s.call(), await s.call("ref.md", "beta"), await s.both()]).toEqual([AWAY, "the new reference", "beta's reference", run]);
+    expect(s.read).toHaveBeenCalledTimes(2);
+  });
+
+  // Piece 2c-16 (W-2).
+  it("says why the refused skill's new folder is skipped, once, and nothing for a skill already skipped at launch", async () => {
+    const s = await replaceable("projectSettings", "gamma");
+    await s.replace("the new reference");
+    await rm(path.join(s.top, "alpha", "SKILL.md"));
+    const line = `Skipped the skill in ${path.join(await realpath(s.top), "alpha")}: it has no SKILL.md.`;
+    expect([await s.call(), s.notes]).toEqual([AWAY, [line]]);
+    expect([await s.call(), s.notes]).toEqual([AWAY, [line]]);
+    await s.put("the new reference");
+    expect([await s.call(), await s.call(), s.notes]).toEqual([AWAY, "the new reference", [line]]);
+  });
+
+  it("refuses the next call as unknown when the model may not call the skill now there", async () => {
+    for (const front of ["disable-model-invocation: true\n", "paths: src/**\n"]) {
+      const s = await replaceable();
+      await s.replace("the new reference", front);
+      expect([await s.call(), await s.call()]).toEqual([AWAY, "Unknown skill: alpha"]);
+    }
+  });
+
+  it("reads the skills again for no other refusal, whatever its words", async () => {
+    const s = await replaceable();
+    expect(await s.call(AWAY)).toBe(`The skill alpha has no file ${AWAY}.`);
+    expect(await s.call("../alpha/ref.md")).toBe("../alpha/ref.md is not inside the folder of the skill alpha.");
+    await rename(s.top, path.join(s.aside, "skills"));
+    await s.put("the new reference");
+    expect(await s.call()).toBe("ref.md was not read: the skills folder of the skill alpha is not the one found at launch.");
+    expect(s.read).not.toHaveBeenCalled();
   });
 
   // Step 17: a fork skill the model calls runs in a subagent through the shared path, in the background unless it says
@@ -245,6 +357,77 @@ describe("skill tool", () => {
   });
 });
 
+// Release 13a plan-stage2c, piece 15a-1: a loop's round reads its one skill's other files with a tool of its own, tied to
+// that skill when it is made (core/tasks.ts), through the reader the `skill` tool's `file` uses (skills/files.ts).
+describe("skill_file tool", () => {
+  // The user's skills folder with alpha and beta, each with a ref.md of its own, loaded; and how it was kept at launch.
+  async function two() {
+    const top = tempDir("tachi-skillfile-");
+    for (const name of ["alpha", "beta"]) {
+      await mkdir(path.join(top, name));
+      await writeFile(path.join(top, name, "SKILL.md"), `---\nname: ${name}\ndescription: does ${name}\n---\n${name}\n`);
+      await writeFile(path.join(top, name, "ref.md"), `${name}'s reference`);
+    }
+    const st = await stat(top, { bigint: true });
+    const kept: Kept = { real: top, id: `${st.dev}:${st.ino}`, missing: [] };
+    return { top, kept, skills: (await readPlace(top, "userSettings")).skills };
+  }
+  const none: Kept = { refused: "not used" };
+
+  it("takes file alone, in the approved words", async () => {
+    const { kept, skills } = await two();
+    expect(skillFileTool(() => ({ user: kept, project: none }))(skills[0]!).spec).toEqual({
+      name: "skill_file",
+      description:
+        "Read a file from the folder of the skill you were given, such as a reference file that the skill's text names. " +
+        "In file, the file's path inside that folder. It only reads: it cannot list the folder, change a file or run anything.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          file: { type: "string", minLength: 1, description: "The file's path inside the skill's folder, such as reference.md or docs/steps.md." },
+        },
+        required: ["file"],
+        additionalProperties: false,
+      },
+    });
+  });
+
+  it("reads a file of the skill it was made for, whatever skill the call names, and nothing outside its folder", async () => {
+    const { top, kept, skills } = await two();
+    const alpha = skills.find((s) => s.name === "alpha")!;
+    const tool = skillFileTool(() => ({ user: kept, project: none }))(alpha);
+    const ctx = await tempContext();
+    expect(await tool.run({ file: "ref.md" }, ctx)).toBe("alpha's reference");
+    expect(await tool.run({ skill: "beta", file: "ref.md" }, ctx)).toBe("alpha's reference");
+    const beta = path.join(top, "beta", "ref.md");
+    for (const file of ["../beta/ref.md", "..\\beta\\ref.md", beta]) {
+      const run = tool.run({ file }, ctx);
+      await expect(run).rejects.toThrow(`${file} is not inside the folder of the skill alpha.`);
+      await expect(run).rejects.not.toBeInstanceOf(Declined);
+    }
+    await expect(tool.run({ skill: "beta" }, ctx)).rejects.toThrow("Invalid input for skill_file");
+    expect(ctx.asked).toEqual([]);
+  });
+
+  it("reaches a user's, a project's and a built-in skill's file as the skill tool does, by the folders kept at launch", async () => {
+    const { kept, skills } = await two();
+    const ctx = await tempContext();
+    const away = "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.";
+    let now: { user: Kept; project: Kept };
+    const made = skillFileTool(() => now); // read at each call: the launch opens the registry after it made this
+    const [user, project, builtin] = (["userSettings", "projectSettings", "builtin"] as const).map((source) => ({ ...skills.find((s) => s.name === "alpha")!, source }));
+    const answers = async (skill: Skill) => {
+      const lead = setup([skill], [], { kept: now });
+      const both = [() => made(skill).run({ file: "ref.md" }, ctx), () => lead.tool.run({ skill: "alpha", file: "ref.md" }, ctx)];
+      return Promise.all(both.map((run) => run().catch((err: Error) => err.message)));
+    };
+    now = { user: kept, project: none };
+    expect(await Promise.all([user!, project!, builtin!].map(answers))).toEqual([Array(2).fill("alpha's reference"), Array(2).fill(away), Array(2).fill("alpha's reference")]);
+    now = { user: none, project: kept };
+    expect(await Promise.all([user!, project!, builtin!].map(answers))).toEqual([Array(2).fill(away), Array(2).fill("alpha's reference"), Array(2).fill("alpha's reference")]);
+  });
+});
+
 // Step 19b (the user's choice after step 19; the approved drafts/skill-folder-line.md): with the sandbox off, a skill's
 // filled text begins with one line naming its folder on the host, then a blank line, as Claude Code begins it, so the
 // model can run the skill's scripts by their full paths. In the sandbox the host's folder is not there: no line.
@@ -270,6 +453,16 @@ describe("skill tool, the skill's folder line", () => {
       { type: "text", text: "/alpha now" },
       { type: "text", text: `${line("/skills/alpha")}alpha now: out of echo alpha\n`, from: "skill" },
     ]);
+  });
+
+  it("counts a use of a skill the user types when it runs, and none when it does not", async () => {
+    const alpha = skillOf("alpha");
+    const s = setup([alpha], [true, true, false]);
+    const typed = s.tool.typed(alpha, "now");
+    for (const uses of [1, 2, 2]) {
+      await typed.run();
+      expect([...s.uses]).toEqual([["alpha", uses]]);
+    }
   });
 
   it("begins a fork skill's subagent task, its whole task, with the line", async () => {
@@ -304,10 +497,11 @@ describe("skill tool, the skill's folder line", () => {
     const folder = path.join(tempDir("tachi-skilltool-"), "alpha");
     await mkdir(folder);
     await writeFile(path.join(folder, "ref.md"), "the reference");
-    const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\nalpha\n", folder, "userSettings");
+    await writeFile(path.join(folder, "SKILL.md"), "---\nname: alpha\ndescription: does alpha\n---\nalpha\n");
+    const alpha = (await readPlace(path.dirname(folder), "userSettings")).skills[0]!;
     const st = await stat(path.dirname(folder), { bigint: true });
     const kept = { real: path.dirname(folder), id: `${st.dev}:${st.ino}`, missing: [] };
-    const s = setup([alpha.skill!], [], { kept: { user: kept, project: { refused: "not used" } } });
+    const s = setup([alpha], [], { kept: { user: kept, project: { refused: "not used" } } });
     expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, await tempContext())).toBe("the reference");
   });
 
@@ -383,6 +577,8 @@ describe("skill tool, a fork skill that writes", () => {
   }
   const writes = () => [callTool("w1", "write_file", { path: "a.txt", content: "new\n" }), reply("changed a.txt")];
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 5,761 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("runs agent left out or general-purpose as a writer and Explore, Plan or another name as a reader, typed or " +
     "called, its commands first through the lead's gate in its folder", async () => {
     const cases: [string, boolean][] = [
@@ -410,7 +606,7 @@ describe("skill tool, a fork skill that writes", () => {
         expect([w.a(), w.copies()], said).toEqual(writer ? ["new\n", true] : ["old\n", false]);
         expect(done.text, said).toBe(writer ? "changed a.txt\n\nMerged 1 file from t1: a.txt." : "found it");
       }
-  });
+  }, 20_000);
 
   it("asks a typed writing fork's merge question in ask mode: a yes merges, a no leaves the project as it was",
     async () => {

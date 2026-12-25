@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -24,6 +25,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, v
 import { boxProtection, dropOnExit, keptForReview, type Network, sandboxReady, sandboxStart } from "../src/clilib.js";
 import { HELP_BUDGET, HELP_FLAGS, noPriceAtLaunch } from "../src/core/budgetText.js";
 import { projectFile } from "../src/core/datadir.js";
+import { HELP_LOOP } from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { openSession, sessionsDir } from "../src/core/sessions.js";
 import { localDate } from "../src/core/setup.js";
@@ -50,7 +52,7 @@ import { SearchProcess } from "../src/search/process.js";
 import { SEARCH_WORDS } from "../src/search/words.js";
 import { shownFile } from "../src/settings.js";
 import { OFFER_REQUEST } from "../src/skills/offer.js";
-import { removeTree, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, USERS } from "./helpers.js";
+import { NO_PID, removeTree, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir, USERS } from "./helpers.js";
 import { type FakeOptions, fakeHelper, fakeServer, httpFake, readLog, signInFake } from "./mcp/fake.js";
 
 // The build every start runs (cleanup plan, step 14d): each run of this file builds Tachikoma, once before its first
@@ -89,6 +91,15 @@ function tachi(...args: (string | Record<string, string>)[]) {
   const { argv, options } = launch(args);
   const r = spawnSync(process.execPath, argv, { ...options, input: "x\n", encoding: "utf8" });
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+// `tachi review` with no terminal, listing the copies in the data folder `data`, with Docker the stand-in (register.mjs),
+// which lists no box: the list asks Docker about each copy's box.
+function reviewList(data: string) {
+  const { argv, options } = launch(["review", { TACHI_DATA_DIR: data }]);
+  argv.splice(0, 0, "--import", pathToFileURL(path.resolve("tests/standin/register.mjs")).href); // before the program
+  const r = spawnSync(process.execPath, argv, { ...options, input: "x\n", encoding: "utf8" });
+  return { code: r.status, stdout: r.stdout };
 }
 
 // tachi(), without blocking: for a case whose model is a stand-in served by this test (release 7 plan, Task 10). A function
@@ -1248,7 +1259,10 @@ process.stdin.resume().on("end", () => {
   // completions on the loopback address, as above, answering "done" and keeping each request's last message; the skills
   // are the pretend home's, each folder's SKILL.md the text given ("" leaves the folder without one); `hooks` are made
   // with the test's own folder, where a skill's command would write.
-  async function typedRun(o: { prompt: string; skills?: Record<string, string>; hooks?: (top: string) => object }) {
+  async function typedRun(o: {
+    prompt: string; skills?: Record<string, string>; hooks?: (top: string) => object;
+    calls?: (n: number, home: string) => object | undefined; // the tool call request `n` is answered with, else "done"
+  }) {
     const top = tempDir("tachi-cli-typed-");
     const proj = path.join(top, "proj");
     mkdirSync(proj);
@@ -1265,7 +1279,9 @@ process.stdin.resume().on("end", () => {
       req.on("data", (d: string) => (body += d));
       req.on("end", () => {
         sent.push((JSON.parse(body) as { messages: (typeof sent)[number][] }).messages.at(-1)!);
-        const choice = { index: 0, finish_reason: "stop", message: { role: "assistant", content: "done" } };
+        const call = o.calls?.(sent.length, home.HOME);
+        const message = call ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: call ? "tool_calls" : "stop", message };
         const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
         const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
@@ -1361,6 +1377,27 @@ process.stdin.resume().on("end", () => {
           "ollama:none.",
       );
     });
+
+  // Release 13a piece 2c-16 (W-2): the skills read again in a -p run, as the model was refused a skill's file.
+  it("with -p, says a skill skipped as the skills are read again once, as those at load", { timeout: 60_000 }, async () => {
+    const skills = { broken: "", alpha: skillText("alpha", "", "See ref.md.\n") };
+    const read = { type: "function", function: { name: "skill", arguments: JSON.stringify({ skill: "alpha", file: "ref.md" }) } };
+    const calls = (n: number, home: string) => {
+      const alpha = path.join(home, ".tachikoma", "skills", "alpha");
+      if (n === 1) {
+        renameSync(alpha, path.join(home, "aside"));
+        mkdirSync(alpha); // another folder in its place, with no SKILL.md
+      }
+      return n < 3 ? { id: `c${n}`, ...read } : undefined;
+    };
+    const r = await typedRun({ prompt: "look", skills, calls });
+    expect([r.code, r.stdout, r.sent.length]).toEqual([0, "done\n", 3]);
+    expect(r.sent.slice(1).map((m) => m.content)).toEqual(Array(2).fill(
+      "Error: ref.md was not read: the folder of the skill alpha is not the one the skill was loaded from."));
+    const at = (name: string) => path.join(realpathSync.native(r.home), ".tachikoma", "skills", name);
+    expect(r.stderr.split("\n").filter((l) => l.includes("Skipped the skill"))).toEqual(
+      ["broken", "alpha"].map((name) => `Skipped the skill in ${at(name)}: it has no SKILL.md.`));
+  });
 });
 
 // Release 8a plan, Task 6: saved sessions at launch. The model is a stand-in for OpenAI's chat completions served by the
@@ -1380,7 +1417,7 @@ const REFUSAL_RULE =
   "and the tool result says when one was not allowed; then do not reach the same result another way.";
 
 describe("tachi's saved sessions", { timeout: 15_000 }, () => {
-  type Sent = { messages: { role: string; content?: unknown }[] };
+  type Sent = { messages: { role: string; content?: unknown }[]; tools?: { function: { name: string } }[] };
   async function standIn(status = 200) {
     const sent: Sent[] = [];
     const server = http.createServer((req, res) => {
@@ -1763,8 +1800,11 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
   // read_file of the kept copy's work/ file, then a write_file to it, then "done". The data folder is inside the project
   // here, as -p refuses any read outside it, a kept copy's too, before a place is looked at.
   // The data folder outside the project, so the read is one -p would refuse outside the project (step 20's review, F1).
+  // PATH is an empty folder of the test's own: the launch, finding an ended session's copy, asks Docker for leftover boxes.
   it("with -p and -r, lets the lead read a writer copy the resumed session kept earlier, and never write it", async () => {
     const { proj, data } = place();
+    const empty = path.join(path.dirname(proj), "empty");
+    mkdirSync(empty);
     write(sessionsDir(proj, data), "kept", [start("kept"), message("user", "first"), message("assistant", "one")]);
     const copy = path.join(data, "writers", "kept", "t1");
     mkdirSync(path.join(copy, "work"), { recursive: true });
@@ -1799,7 +1839,7 @@ describe("tachi's saved sessions", { timeout: 15_000 }, () => {
       server.closeAllConnections();
     });
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-    const r = await tachiLater("--mode", "project", "-p", "next", "-r", "kept", where(proj, data, url));
+    const r = await tachiLater("--mode", "project", "-p", "next", "-r", "kept", { ...where(proj, data, url), PATH: empty, Path: empty });
     expect(r.code).toBe(0);
     expect(results[0]).toContain("from the writer");
     expect(results[1]).toContain("is in a subagent's kept copy, which the file tools read but never write.");
@@ -2304,11 +2344,12 @@ setInterval(() => {}, 1000);`,
   // Release 8c plan, Task 10: /mcp after the /hooks part, in the plan's words.
   // Background commands plan, Task 9: /tasks lists both kinds, in the plan's words.
   // Release 12a plan, step 8: /budget now sits between the /tasks part and /hooks (W35).
+  // Release 13a plan, part 2c, piece 8: and /loop between /budget and /hooks (W8).
   it("lists /hooks in the help, after /tasks, and /mcp after it", () => {
     expect(tachi("--help").stdout).toContain(
       "/tasks lists\nsubagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows\n" +
         "the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;\n" +
-        "/budget cost off removes it), /hooks lists\n" +
+        `/budget cost off removes it),\n${HELP_LOOP} /hooks lists\n` +
         "the hooks in force, /mcp lists the MCP servers, /memory",
     );
   });
@@ -2316,13 +2357,13 @@ setInterval(() => {}, 1000);`,
   // Release 12a plan, step 8: W35 in the "In a session" paragraph, after the /tasks part, word for word as approved.
   it("lists /budget in the help, after /tasks", () => {
     const help = tachi("--help").stdout.replace(/\s+/g, " ");
-    expect(help).toContain(`/tasks stop stops them), ${HELP_BUDGET} /hooks lists`);
+    expect(help).toContain(`/tasks stop stops them), ${HELP_BUDGET} ${HELP_LOOP.replace(/\s+/g, " ")} /hooks lists`);
   });
 
   // Release 12a plan, step 8: W34, after the --no-memory line, as approved.
   it("lists --max-time, --max-requests, --max-cost and --time-counts in the help, after --no-memory", () => {
     const line = '  --no-memory       run this launch without long-term memory (to keep it off, set "memory": false)';
-    expect(tachi("--help").stdout).toContain(`\n${line}\n${HELP_FLAGS}\n  -p, --print <prompt>`);
+    expect(tachi("--help").stdout).toContain(`\n${line}\n${HELP_FLAGS}\n`);
   });
 
   // Release 12a plan, step 8: a bad limit flag ends the launch with exit 1 and its line (W38).
@@ -2990,6 +3031,115 @@ setInterval(() => {}, 1000);`,
         "/index builds or refreshes this project's index for search by meaning and offers to remove the\n" +
         "indexes of project folders that no longer exist,\n/screen switches",
     );
+  });
+
+  // Release 13a plan, part 2c, piece 6b: /loop typed in the window launched for real on the stand-in terminal, an ordinary
+  // message before it and one after. The model is the stand-in, answering "done", and the check, run for real, makes a
+  // folder. report_stuck is the loop's turn's alone (cli.tsx, offeredNow; D5). 60 s and 15 s waits, as above.
+  it("in the window, runs /loop --until with its check in the project's folder, and offers report_stuck in its turn alone",
+    { timeout: 60_000 }, async () => {
+      const { proj, data } = place();
+      const { url, sent } = await standIn();
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      const w = windowLater(where(proj, data, url));
+      const shows = (text: string) => vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(text), { timeout: 15_000 });
+      const typed = async (words: string) => {
+        w.write(words);
+        await sleep(200);
+        w.write("\r");
+      };
+      await shows(`Tachikoma ${version}`);
+      await typed("first");
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 15_000 });
+      await typed('/loop --until "mkdir checked" --max-rounds 1 fix it');
+      await shows("The loop is done: the check passed.");
+      await typed("last");
+      await vi.waitFor(() => expect(sent).toHaveLength(3), { timeout: 15_000 });
+      expect(await w.exit()).toBe(0);
+      // The first message goes after what the session starts with.
+      const said = (s: Sent) => String(s.messages.at(-1)!.content).split("\n").at(-1);
+      const offered = sent.map((s) => [said(s), s.tools!.some((t) => t.function.name === "report_stuck")]);
+      expect(offered).toEqual([["first", false], ["fix it", true], ["last", false]]);
+      expect(readdirSync(proj)).toEqual(["checked"]);
+    });
+
+  // Its piece 7: /exit typed during the check, a program that starts another and never ends by itself while the window
+  // stands (both do after 60 s, whatever happens). The window's own tests have a stand-in check, so only this shows that
+  // nothing of a real one is left, that the program ends, and that the terminal keeps the loop's last line.
+  it("in the window, /exit during a loop's check leaves at once, with nothing of the check left running", { timeout: 60_000 }, async () => {
+    const { proj, data } = place();
+    const { url, sent } = await standIn();
+    writeFileSync(path.join(proj, "check.mjs"), [
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });',
+      'writeFileSync("pids", [process.pid, child.pid].join(" "));',
+      "setTimeout(() => {}, 60000);",
+    ].join("\n"));
+    const pids = () => (existsSync(path.join(proj, "pids")) ? readFileSync(path.join(proj, "pids"), "utf8") : "").split(" ").filter(Boolean).map(Number);
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    onTestFinished(() => {
+      for (const pid of pids()) if (alive(pid)) process.kill(pid);
+    });
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    const w = windowLater(where(proj, data, url));
+    const shown = () => stripVTControlCharacters(w.stdout());
+    await vi.waitFor(() => expect(shown()).toContain(`Tachikoma ${version}`), { timeout: 15_000 });
+    w.write('/loop --until "node check.mjs" --max-rounds 2 fix it');
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(pids()).toHaveLength(2), { timeout: 15_000 });
+    expect(pids().map(alive)).toEqual([true, true]);
+    const typed = Date.now();
+    expect(await w.exit()).toBe(0);
+    expect(Date.now() - typed).toBeLessThan(15_000); // the wait each step above has
+    await vi.waitFor(() => expect(pids().map(alive)).toEqual([false, false]), { timeout: 1000 });
+    expect(shown()).toContain("The loop ended: the window is closing.");
+    expect(sent).toHaveLength(1);
+  });
+
+  // Its piece 11: a timer loop typed, whose rounds the launch's own task manager runs in copies of the project, beside an
+  // idle lead: one to its end, by the real clock; then one with an hour's wait, left during it, whose timer must not keep
+  // the program alive.
+  it("in the window, runs /loop --every to its end, and /exit during another's wait leaves at once", { timeout: 60_000 }, async () => {
+    const { proj, data } = place();
+    writeFileSync(path.join(proj, "a.txt"), "a\n");
+    const { url, sent } = await standIn();
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    const w = windowLater(where(proj, data, url));
+    const shown = () => stripVTControlCharacters(w.stdout());
+    const shows = (text: string) => vi.waitFor(() => expect(shown()).toContain(text), { timeout: 15_000 });
+    const typed = async (words: string) => {
+      w.write(words);
+      await sleep(200);
+      w.write("\r");
+    };
+    await shows(`Tachikoma ${version}`);
+    await typed("/loop --every 1s --max-rounds 2 look");
+    await shows("Loop: every 1s, round 1 of 2 running.");
+    await shows("This loop's rounds can read and edit files but not run commands, as the sandbox is off.");
+    await shows("Loop round 1 of 2 (t1): finished. /tasks t1 shows its answer.");
+    await shows("Loop round 2 of 2 (t2): finished. /tasks t2 shows its answer.");
+    await shows("The loop finished: 2 of 2 rounds.");
+    await typed("/loop --every 1h --max-rounds 2 look again");
+    await shows("Loop round 1 of 2 (t3): finished. /tasks t3 shows its answer.");
+    await shows("loop: next in 1h");
+    const left = Date.now();
+    expect(await w.exit()).toBe(0);
+    expect(Date.now() - left).toBeLessThan(15_000); // the wait each step above has
+    expect(shown()).toContain("The loop ended: the window is closing.");
+    expect(shown()).not.toMatch(/t\d finished/);
+    // The rounds' requests alone, each round told its task and offered report_stuck.
+    const offered = sent.map((s) => [s.messages.at(-1)!.content, s.tools!.some((t) => t.function.name === "report_stuck")]);
+    expect(offered).toEqual([["look", true], ["look", true], ["look again", true]]);
+    expect(readdirSync(proj)).toEqual(["a.txt"]);
   });
 });
 
@@ -3903,7 +4053,7 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     expect(existsSync(path.join(r.copies, session!, "manifest.json"))).toBe(true);
     expect(readdirSync(r.proj)).toEqual(["notes.txt"]);
     // The plan's test: `tachi review` lists the copy kept.
-    expect(tachi("review", { TACHI_DATA_DIR: path.dirname(r.copies) }).stdout).toContain(`  ${session}  ${r.proj}  `);
+    expect(reviewList(path.dirname(r.copies)).stdout).toContain(`  ${session}  ${r.proj}  `);
   });
 
   // Release 12a plan, step 26: the same as a run on the host is told (W58, W59), in the box, whose shell tool is
@@ -3940,10 +4090,9 @@ describe("tachi in copy mode with -p, with a stand-in Docker", { timeout: 60_000
     mkdirSync(path.join(folder, "base"), { recursive: true });
     mkdirSync(path.join(folder, "work"));
     writeFileSync(path.join(folder, "work", "new.txt"), "new\n");
-    const gone = spawnSync(process.execPath, ["-e", ""]).pid; // a process that ran and is gone
     const to = path.join(path.dirname(data), "elsewhere");
-    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t1", description: "add", pid: gone, to }));
-    const manifest = { session: "s0", pid: gone, root: to, at: new Date().toISOString(), entries: {}, leftOut: [] };
+    writeFileSync(path.join(folder, "record.json"), JSON.stringify({ id: "t1", description: "add", pid: NO_PID, to }));
+    const manifest = { session: "s0", pid: NO_PID, root: to, at: new Date().toISOString(), entries: {}, leftOut: [] };
     writeFileSync(path.join(folder, "manifest.pending.json"), JSON.stringify(manifest));
     const log = path.join(path.dirname(data), "docker.log");
     const r = await copyRun("ok", false, { TACHI_DATA_DIR: data, TACHI_TEST_STANDIN_LOG: log });
@@ -4423,7 +4572,7 @@ describe("tachi handing a task to Claude Code, with the stand-in claude and Dock
 
 // Task 21: `tachi review` run as the real command, with no terminal, so the list and what refuses without one; opening and
 // discarding are tested in-process (tests/sandbox/copies.test.ts), and with real Docker (tests/sandbox/copy.test.ts).
-// Nothing here reaches Docker: the list never asks it, and the rest stop before.
+// Nothing here reaches a real Docker: listing or opening a copy asks the stand-in (register.mjs), and the rest stop before.
 describe("tachi review", { timeout: 15_000 }, () => {
   // A data folder holding one copy, s1, of a made-up project, made by hand as the snapshot leaves one, and none private.
   function dataWithCopy() {
@@ -4446,7 +4595,7 @@ describe("tachi review", { timeout: 15_000 }, () => {
 
   it("lists the copies waiting", () => {
     const w = dataWithCopy();
-    const r = tachi("review", { TACHI_DATA_DIR: w.data });
+    const r = reviewList(w.data);
     expect(r.code).toBe(0);
     const lines = r.stdout.trimEnd().split("\n");
     expect(lines[0]).toBe("Copies waiting for review (tachi review <name> opens one):");

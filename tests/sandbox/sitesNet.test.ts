@@ -89,6 +89,7 @@ describe("startSitesNet", () => {
           "com.docker.network.bridge.gateway_mode_ipv4)",
       ),
       left: [],
+      advises: true,
     });
     expect(fake.calls).toHaveLength(1);
     expect(holdLine("x")).toBe(

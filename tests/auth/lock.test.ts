@@ -4,8 +4,8 @@ import { uptime } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { tryLock, withLock } from "../../src/auth/lock.js";
-import { tempDir } from "../helpers.js";
+import { tryLock, withLock, withLockOnce } from "../../src/auth/lock.js";
+import { NO_PID, tempDir } from "../helpers.js";
 
 const lockUrl = pathToFileURL(path.resolve("src/auth/lock.ts")).href;
 
@@ -64,9 +64,7 @@ await withLock(${lock}, async () => {
 
   it("takes over a lock whose owner is no longer running", async () => {
     const file = path.join(tempDir("tachi-lock-"), "login.lock");
-    const gone = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => gone.on("close", r));
-    writeFileSync(file, String(gone.pid));
+    writeFileSync(file, String(NO_PID));
     expect(await withLock(file, async () => "taken")).toBe("taken");
   });
 
@@ -83,9 +81,7 @@ await withLock(${lock}, async () => {
   // A backup or antivirus program can hold a leftover lock open, so that it cannot be removed yet.
   it.runIf(process.platform === "win32")("waits without blocking while another program holds a leftover lock open", async () => {
     const file = path.join(tempDir("tachi-lock-"), "login.lock");
-    const gone = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => gone.on("close", r));
-    writeFileSync(file, String(gone.pid));
+    writeFileSync(file, String(NO_PID));
     const holder = spawn("powershell.exe", ["-NoProfile", "-Command", `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'open'; Start-Sleep -Seconds 2; $f.Close()`]);
     let out = "";
     holder.stdout.on("data", (d) => (out += d));
@@ -232,12 +228,68 @@ describe("tryLock", () => {
 
   it("takes a lock whose pid is no longer running", async () => {
     const file = await lockFile();
-    const gone = spawn(process.execPath, ["-e", ""]);
-    await new Promise((r) => gone.on("close", r));
-    writeFileSync(file, String(gone.pid));
+    writeFileSync(file, String(NO_PID));
     const release = tryLock(file);
     expect(release).not.toBeNull();
     expect(readFileSync(file, "utf8")).toBe(String(process.pid));
     release!();
+  });
+
+  // Release 13a, step 16's review: a waiter of the same process took such a lock's own pid for an earlier process's.
+  // A waiter's first try comes before the event loop's next turn, so after one turn it is in, or waits.
+  const turn = () => new Promise((r) => setImmediate(r));
+  const holders: Record<string, (file: string) => () => void> = {
+    tryLock: (file) => tryLock(file)!,
+    withLockOnce: (file) => {
+      let letGo!: () => void;
+      void withLockOnce(file, () => new Promise<void>((r) => (letGo = r)));
+      return letGo;
+    },
+  };
+  for (const [name, hold] of Object.entries(holders)) {
+    it(`a lock held through ${name} makes withLock in the same process wait, nothing said, and go in once it is let go`, async () => {
+      const file = await lockFile();
+      const letGo = hold(file);
+      const seen: string[] = [];
+      const waiter = withLock(file, async () => void seen.push(`in, held by ${readFileSync(file, "utf8")}`), (pid) => seen.push(`waits for ${pid}`));
+      await turn();
+      expect([seen, readFileSync(file, "utf8"), tryLock(file)]).toEqual([[], String(process.pid), null]);
+      const released = Date.now();
+      letGo();
+      await waiter;
+      expect(seen).toEqual([`in, held by ${process.pid}`]);
+      // Woken by the release itself: the 5 s recheck alone would take most of 5 s here.
+      expect(Date.now() - released).toBeLessThan(2_500);
+      expect(existsSync(file)).toBe(false);
+    }, 15_000);
+  }
+
+  it("a waiter behind a lock held in the same process stops when cancelled, the lock left with its holder", async () => {
+    const file = await lockFile();
+    const letGo = tryLock(file)!;
+    const stop = new AbortController();
+    const waiter = withLock(file, async () => "in", undefined, stop.signal);
+    await turn();
+    stop.abort();
+    await expect(waiter).rejects.toThrow("aborted");
+    expect([readFileSync(file, "utf8"), tryLock(file)]).toEqual([String(process.pid), null]);
+    letGo();
+    expect(existsSync(file)).toBe(false);
+    expect(await withLock(file, async () => "next")).toBe("next");
+  });
+
+  it("a lock with this process's pid that it does not hold, left by an earlier process, is taken over by each way", async () => {
+    const file = await lockFile();
+    const left = () => writeFileSync(file, String(process.pid));
+    let waited = false;
+    left();
+    expect(await withLock(file, async () => "taken", () => (waited = true))).toBe("taken");
+    left();
+    expect(await withLockOnce(file, async () => "taken")).toBe("taken");
+    left();
+    const release = tryLock(file);
+    expect([release === null, waited]).toEqual([false, false]);
+    release!();
+    expect(existsSync(file)).toBe(false);
   });
 });

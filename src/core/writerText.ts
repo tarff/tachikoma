@@ -28,13 +28,16 @@ export const DELEGATE_DESCRIPTION =
   "which is shown on screen. Several delegate calls in one reply run at the same time. With background: true the call " +
   "returns at once and the answer comes in a later message; otherwise it waits for the answer.";
 
+// W63's third line, also a reader's whose skill took a tool away (prompt.ts, readerTold).
+export const toolsLine = (names: string[]) => `Your tools include ${listed(names)}. Call them directly.`;
+
 // W63: a writer's system prompt, one line each. `names`: Tachikoma's own tools this writer really has, after any a skill
-// took away; the line about its own subagents only when `delegate` is among them.
+// took away, with no line about them when none is left; the line about its own subagents only when `delegate` is among them.
 export function writerPrompt(root: string, names: string[]): string {
   return [
     "You are a Tachikoma subagent. The lead agent gave you one task, which may change files.",
     `You work in your own copy of the user's project, at ${root}. File paths are relative to it. A path outside the copy is refused.`,
-    `Your tools include ${listed(names)}. Call them directly.`,
+    ...(names.length ? [toolsLine(names)] : []),
     "When you finish, your changes are merged back into the folder your copy was taken from, unless the merge is not " +
       "approved or a file conflicts; then nothing is merged. Files git ignores, links, and files changed to another kind " +
       "are never merged.",
@@ -135,6 +138,7 @@ export const NOT_MERGED = {
   userNo: "the user said no to the merge",
   print: "the merge needs the user's yes, and nobody can be asked in -p",
   cancelled: "the merge was cancelled before anything was written",
+  stuck: "the model reported it was stuck", // W74 of release 13a's plan: a loop's round in the window
   unconfirmed:
     "its container could not be confirmed stopped, so its copy was not read; it is kept and looked at again when " +
     "Tachikoma next starts",

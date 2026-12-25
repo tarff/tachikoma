@@ -1,19 +1,30 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { privateDir } from "../src/auth/private.js";
 import { Budget, UNITS_PER_DOLLAR } from "../src/core/budget.js";
+import { budgetLines, limitLine } from "../src/core/budgetText.js";
 import { Bus } from "../src/core/bus.js";
 import { Checkpoints } from "../src/core/checkpoints.js";
 import { projectFile } from "../src/core/datadir.js";
 import { readInstructions } from "../src/core/instructions.js";
+import { lockFolder, loopsDir, makeAndTake, readHolder, recordFolder, roundFolder, take, writeHolder } from "../src/core/loopLock.js";
+import { type BlockedFor, Ledger } from "../src/core/loopLedger.js";
+import type { LoopEnd } from "../src/core/loopOwner.js";
+import { addRow, createRecord, readRound, recordFile, type SafetyOptions, type StartRow } from "../src/core/loopRecord.js";
+import {
+  conversationNotSaved, costAlone, FREE_REQUEST, type Holder, NEEDS_LIMIT, noRequest, noteBefore, notFinished, recordNotRead,
+  recordNotWritten, STILL_FAILS, stuckLine,
+} from "../src/core/loopText.js";
 import { MEMORY_LINE } from "../src/core/prompt.js";
 import { PermissionGate, visible } from "../src/core/permissions.js";
 import { REWIND_WORDS } from "../src/core/rewindWords.js";
-import { listSessions, openSession, RESTORES, sessionPaths, sessionsDir } from "../src/core/sessions.js";
+import { listSessions, openSession, RESTORES, sessionPaths, sessionsDir, sweep } from "../src/core/sessions.js";
 import { Tasks } from "../src/core/tasks.js";
 import { readTranscript, Transcript } from "../src/core/transcript.js";
 import type { Message, Provider, Setup, ToolSpec, Turn } from "../src/core/types.js";
@@ -26,11 +37,16 @@ import type { ServerConfig } from "../src/mcp/config.js";
 import type { McpSandbox } from "../src/mcp/place.js";
 import { KILL_MS } from "../src/mcp/server.js";
 import { Servers } from "../src/mcp/servers.js";
+import type { OsLock } from "../src/memory/oslock.js";
 import {
   approvalQuestion,
   askServers,
   checkpointsOf,
   chooseSession,
+  closeBackground,
+  copyEnd,
+  costAloneRefusal,
+  endAfterRound,
   exitOn,
   exitSignals,
   fullPossible,
@@ -44,8 +60,16 @@ import {
   jsonLine,
   leadOf,
   leadSession,
+  loopEnd,
+  loopFigures,
+  loopLines,
+  loopRefusal,
+  loopResult,
+  type LoopResult,
+  loopStop,
   mcpLines,
   networkNoted,
+  NEW_SKILL_IN_PRINT,
   newSaved,
   type Opened,
   openSaved,
@@ -54,10 +78,19 @@ import {
   resolve,
   resumed,
   resumeArgs,
+  roundArgs,
+  roundEnd,
+  roundEnding,
+  roundLimits,
+  roundModels,
+  roundPrompt,
+  roundSettings,
   type Ready,
   type Sandbox,
   sandboxReady,
   sandboxStart,
+  savedLaunch,
+  savedOptions,
   screenMode,
   SITES_NOTE,
   scrollSpeed,
@@ -65,31 +98,55 @@ import {
   setupOf,
   statusSegments,
   stopSoon,
+  storeWait,
   turnAnswer,
   systemAgain,
   tidyOpened,
   tilde,
   typedInPrint,
+  typesLoop,
+  typedOptions,
   unreadReason,
   waitForBackground,
   WindowSessions,
 } from "../src/clilib.js";
 import { type Ended, Session } from "../src/core/session.js";
 import { setupNote } from "../src/core/setup.js";
+import type { Settings } from "../src/settings.js";
 import type { Skill } from "../src/skills/load.js";
 import { HEADLESS_LIMIT, MOST_TIMEOUT, shellTools } from "../src/tools/commands.js";
 import { writeFileTool } from "../src/tools/files.js";
+import { nextWaitTool, reportStuckTool } from "../src/tools/loop.js";
 import { finishingMerge, mergeUnderWay, NOT_MERGED, nothingMerged, WHERE } from "../src/core/writerText.js";
 import { type Kit, mergeCopy } from "../src/core/writer.js";
 import { startClaudeBox } from "../src/sandbox/claudeBox.js";
+import { copyOfLoop } from "../src/sandbox/copies.js";
 import type { DockerRun } from "../src/sandbox/docker.js";
+import { atExit, DockerExecutor } from "../src/sandbox/executor.js";
 import { inMergeLock, mergeLockFile } from "../src/sandbox/mergeLock.js";
+import { snapshot } from "../src/sandbox/snapshot.js";
 import { keptCopies } from "../src/sandbox/writerCopy.js";
 import { WRITER_TOOLS } from "../src/tools/index.js";
 import { NOT_HANDED } from "../src/workers/claudeText.js";
 import { SEGMENTS } from "../src/tui/segments.js";
 import { callTool, FakeProvider, fakeWorkspace, fileTempDir, reply, standInRun, tempContext, tempDir, usage } from "./helpers.js";
 import { standinBox } from "./mcp/fake.js";
+
+// Told of each path statSync is asked about and each renameSync puts in place, before the real call; the tests of a
+// loop's session use them. A throw comes out as the call's own.
+const calls = vi.hoisted(() => ({ stat: (_: string) => {}, rename: (_: string) => {} }));
+vi.mock("node:fs", async (original) => {
+  const real = await original<typeof import("node:fs")>();
+  const statSync = (...args: Parameters<typeof real.statSync>) => {
+    calls.stat(String(args[0]));
+    return real.statSync(...args);
+  };
+  const renameSync = (...args: Parameters<typeof real.renameSync>) => {
+    calls.rename(String(args[1]));
+    return real.renameSync(...args);
+  };
+  return { ...real, statSync, renameSync };
+});
 
 describe("the instruction files on screen", () => {
   const home = path.resolve("/home/me");
@@ -387,6 +444,11 @@ describe("MCP servers at the launch", { timeout: 15_000 }, () => {
     expect(mcpLines(servers(configs, "none", given), { print: false })).toEqual([]);
     expect(mcpLines(servers(configs.slice(2), "off", given), { print: false })).toEqual([]);
     expect(mcpLines(servers([], "off", none), { print: true })).toEqual([]);
+    // A loop carried on takes no --network on, and says so after that advice alone (release 13a, part 2b, piece 39).
+    const stays = "It stays.";
+    expect(mcpLines(servers(configs, "off", given), { print: true, stays })).toEqual([off, stays, skipped("no"), skipped("new")]);
+    expect(mcpLines(servers(configs, "none", given), { print: true, stays })).toEqual([skipped("no"), skipped("new")]);
+    expect(mcpLines(servers([mine], "sites", none), { print: true, stays })).toEqual([expect.stringMatching(/^MCP servers marked "host" are off: /)]);
   });
 
   // 8c-2b plan, Step 9 (the design's line 3): with the allowed sites, the line once for the host servers it keeps off;
@@ -476,6 +538,673 @@ describe("headlessExit", () => {
     expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true })).toBe(3);
     expect(headlessExit({ aborted: true, limited: true, failed: true, declined: true })).toBe(128 + constants.signals.SIGINT);
   });
+
+  // Release 13a plan, step 13: a loop's codes, by how it ended (its design's section 1).
+  it("loop: is 0 when the check passed, whatever was declined, failed or limited on the way", () => {
+    expect(headlessExit({ ...run, loop: "passed" })).toBe(0);
+    expect(headlessExit({ ...run, declined: true, loop: "passed" })).toBe(0);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true, loop: "passed" })).toBe(0);
+  });
+
+  it("loop: is 1 when a request failed or a hook stopped the run", () => {
+    expect(headlessExit({ ...run, failed: true, loop: "failed" })).toBe(1);
+    expect(headlessExit({ ...run, loop: "failed" })).toBe(1);
+  });
+
+  it("loop: is 3 when a request failed after a limit was announced", () => {
+    expect(headlessExit({ ...run, limited: true, failed: true, loop: "failed" })).toBe(3);
+  });
+
+  it.each(["rounds", "time", "requests", "cost", "unknown", "free", "local"] as const)("loop: is 3 when a limit ended it (%s)", (loop) => {
+    expect(headlessExit({ ...run, loop })).toBe(3);
+    expect(headlessExit({ ...run, failed: true, declined: true, loop })).toBe(3);
+  });
+
+  it("loop: is 4 when the model was stuck and the check failed again, also with a limit or a decline", () => {
+    expect(headlessExit({ ...run, loop: "stuck" })).toBe(4);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true, loop: "stuck" })).toBe(4);
+  });
+
+  it("loop: is 130 when stopped, whatever else happened", () => {
+    expect(headlessExit({ ...run, loop: "stopped" })).toBe(130);
+    expect(headlessExit({ aborted: false, limited: true, failed: true, declined: true, loop: "stopped" })).toBe(130);
+    expect(headlessExit({ ...run, aborted: true, loop: "passed" })).toBe(130);
+  });
+
+  it.each([
+    ["its record could not be written", "notWritten"],
+    ["its conversation could not be saved", "notSaved"],
+    ["its record could not be read", "notRead"],
+    ["a round gave no result", "noResult"],
+    ["a round sent no request", "noRequest"],
+  ] as const)("loop: is 1 when %s, also with a limit", (_, loop) => {
+    expect(headlessExit({ ...run, loop })).toBe(1);
+    expect(headlessExit({ ...run, limited: true, loop })).toBe(1);
+  });
+});
+
+// Release 13a plan, step 13 (its R6): how a loop ended, decided once the shutdown has spent its last.
+describe("a loop's final result", () => {
+  const run = { aborted: false, failed: false, declined: false };
+  const exit = (r: ReturnType<typeof loopResult>) => headlessExit({ ...run, loop: r.how });
+
+  it("is the record's failure, 1, when the ledger was blocked for it during the shutdown", () => {
+    const r = loopResult({ candidate: "rounds", stopped: false, blocked: "notWritten", end: "unfinished" });
+    expect(r).toEqual({ how: "notWritten", unfinished: true });
+    expect(exit(r)).toBe(1);
+  });
+
+  it("is stopped, 130, after Ctrl-C, whatever the ledger was blocked for", () => {
+    for (const blocked of [undefined, "notWritten", "notSaved", "free"] as const) {
+      for (const end of ["unfinished", "notWritten"] as const) {
+        const r = loopResult({ candidate: "rounds", stopped: true, blocked, end });
+        expect(r).toEqual({ how: "stopped", unfinished: true });
+        expect(exit(r)).toBe(130);
+        expect(loopResult({ candidate: "stopped", stopped: false, blocked, end })).toEqual(r);
+      }
+    }
+  });
+
+  it("stays passed, 0, whatever fails later, and leaves nothing to carry on", () => {
+    for (const blocked of [undefined, "notWritten", "notSaved", "free"] as const) {
+      // "notWritten": finish() could not read the record at the last moment (answers.md item 40).
+      for (const end of [undefined, "finished", "notWritten"] as const) {
+        const r = loopResult({ candidate: "passed", stopped: false, blocked, end });
+        expect(r).toEqual({ how: "passed", unfinished: false });
+        expect(exit(r)).toBe(0);
+      }
+    }
+  });
+
+  it("is stopped, 130, when Ctrl-C came after the check passed, with nothing to carry on", () => {
+    for (const end of [undefined, "finished", "notWritten"] as const) {
+      const r = loopResult({ candidate: "passed", stopped: true, blocked: undefined, end });
+      expect(r).toEqual({ how: "stopped", unfinished: false });
+      expect(exit(r)).toBe(130);
+    }
+  });
+
+  it("is the record's failure when the ending row, written last, could not be, over any other result", () => {
+    const o = { candidate: "rounds", stopped: false, blocked: undefined } as const;
+    expect(loopResult(o)).toEqual({ how: "rounds", unfinished: true }); // before finish()
+    expect(loopResult({ ...o, end: "notWritten" })).toEqual({ how: "notWritten", unfinished: true });
+    for (const blocked of ["notSaved", "free"] as const) {
+      expect(loopResult({ ...o, blocked, end: "notWritten" })).toEqual({ how: "notWritten", unfinished: true });
+    }
+  });
+
+  it("is the conversation's failure, 1, when it stopped being saved during the shutdown", () => {
+    const r = loopResult({ candidate: "stuck", stopped: false, blocked: "notSaved", end: "unfinished" });
+    expect(r).toEqual({ how: "notSaved", unfinished: true });
+    expect(exit(r)).toBe(1);
+  });
+
+  it("is the free request's, 3, when one came during the shutdown", () => {
+    const r = loopResult({ candidate: "stuck", stopped: false, blocked: "free", end: "unfinished" });
+    expect(r).toEqual({ how: "free", unfinished: true });
+    expect(exit(r)).toBe(3);
+  });
+
+  it("is the rounds' own result with nothing blocked, each unfinished", () => {
+    for (const [candidate, code] of [["failed", 1], ["rounds", 3], ["requests", 3], ["stuck", 4]] as const) {
+      const r = loopResult({ candidate, stopped: false, blocked: undefined, end: "unfinished" });
+      expect(r).toEqual({ how: candidate, unfinished: true });
+      expect(exit(r)).toBe(code);
+    }
+  });
+
+  // answers.md item 49: the check's last row can be on disk though its write reported an error.
+  it("leaves nothing to carry on when the record reads finished though a write failed", () => {
+    expect(loopResult({ candidate: "notWritten", stopped: false, blocked: "notWritten", end: "finished" })).toEqual({
+      how: "notWritten",
+      unfinished: false,
+    });
+  });
+
+  it("leaves nothing to carry on when the loop never ran", () => {
+    const o = { candidate: "failed", stopped: false, blocked: undefined, end: "neverRan" } as const;
+    expect(loopResult(o)).toEqual({ how: "failed", unfinished: false });
+  });
+});
+
+// Release 13a plan, step 17b: what stops a -p loop, and whether the user did (answers.md items 41, 54, 55, 57 and 59).
+describe("a loop's stop", () => {
+  // The stop, with a real ledger on it that has started, what its owner is told, and how often it asks to exit at once.
+  const stopping = (told: () => void = () => {}) => {
+    const owner: string[] = [];
+    let quits = 0;
+    const stop = loopStop({ stopped: () => (owner.push("stopped"), told()), quit: () => void quits++ });
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: stop.stop, limits: () => ({}) });
+    ledger.ready();
+    return { stop, ledger, owner, quits: () => quits };
+  };
+
+  it("is not a press when the ledger stops the loop, though the signal is aborted", () => {
+    const { stop, ledger, owner } = stopping();
+    expect(stop.signal.aborted).toBe(false);
+    ledger.block("free");
+    expect(stop.signal.aborted).toBe(true);
+    expect(stop.pressed).toBe(false);
+    expect(owner).toEqual([]);
+  });
+
+  it("aborts the signal at a press, counts it, and tells the owner with nothing else listening", () => {
+    const { stop, owner, quits } = stopping();
+    stop.press();
+    expect(stop.signal.aborted).toBe(true);
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+    expect(quits()).toBe(0);
+  });
+
+  it("takes a press after the ledger's stop for a first one, and only the user's second for a quit", () => {
+    const { stop, ledger, owner, quits } = stopping();
+    ledger.block("notSaved", "disk full");
+    stop.press();
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+    expect(quits()).toBe(0);
+    stop.press();
+    expect(quits()).toBe(1);
+  });
+
+  // runUntil tells the owner the ledger's reason as it comes back, which may be after the first press.
+  it("has told the owner it was stopped, last of all, when a second press quits", () => {
+    const owner: string[] = [];
+    const stop = loopStop({ stopped: () => owner.push("stopped"), quit: () => owner.push("quit") });
+    stop.press();
+    owner.push("notSaved");
+    stop.press();
+    expect(owner).toEqual(["stopped", "notSaved", "stopped", "quit"]);
+  });
+
+  it("neither counts a press nor tells the owner once the counting has closed, but still aborts, and quits at a second", () => {
+    const { stop, owner, quits } = stopping();
+    stop.counting = false;
+    stop.press();
+    expect(stop.signal.aborted).toBe(true); // it still cuts the wait for search short, as today's does
+    expect(stop.pressed).toBe(false);
+    expect(quits()).toBe(0);
+    stop.press();
+    expect(quits()).toBe(1);
+    expect(stop.pressed).toBe(false);
+    expect(owner).toEqual([]);
+  });
+
+  it("counts a press again once the hooks' wait opens the counting, and keeps one counted before it closed", () => {
+    const { stop, owner } = stopping();
+    stop.counting = false;
+    stop.counting = true;
+    stop.press();
+    stop.counting = false;
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+  });
+
+  it("works as a signal's handler, called without its object", () => {
+    const { stop, owner } = stopping();
+    const { press } = stop;
+    press();
+    expect(stop.pressed).toBe(true);
+    expect(owner).toEqual(["stopped"]);
+    const late = stopping();
+    late.stop.counting = false;
+    const { press: pressLate } = late.stop;
+    pressLate();
+    expect(late.stop.pressed).toBe(false);
+  });
+
+  it("does not throw when the owner cannot be told, and still quits at a second press", () => {
+    const { stop, quits } = stopping(() => {
+      throw new Error("no owner");
+    });
+    expect(() => stop.press()).not.toThrow();
+    expect(stop.pressed).toBe(true);
+    expect(() => stop.press()).not.toThrow();
+    expect(quits()).toBe(1);
+  });
+});
+
+// Release 13a plan, step 17b (answers.md items 30, 33, 39 and 55).
+describe("saying a loop's line once", () => {
+  const saying = () => {
+    const out: string[] = [];
+    return { out, lines: loopLines((line) => out.push(line)) };
+  };
+
+  it("prints a line said twice once, and two different lines both", () => {
+    const { out, lines } = saying();
+    lines.say(FREE_REQUEST);
+    lines.say(FREE_REQUEST);
+    lines.say(recordNotWritten("disk full"));
+    lines.say(recordNotWritten("no such file"));
+    expect(out).toEqual([FREE_REQUEST, recordNotWritten("disk full"), recordNotWritten("no such file")]);
+  });
+
+  it("does not print a line that was the message of an error already printed, a subagent's with its id included", () => {
+    for (const before of ["", "task-1: "]) {
+      const { out, lines } = saying();
+      lines.heard(`${before}${conversationNotSaved("disk full")}`);
+      lines.say(conversationNotSaved("disk full"));
+      lines.say(conversationNotSaved("no such file"));
+      expect(out).toEqual([conversationNotSaved("no such file")]);
+    }
+  });
+
+  it("does not print a line that was in any of several errors, the last or one before it", () => {
+    const { out, lines } = saying();
+    lines.heard(conversationNotSaved("disk full"));
+    lines.heard(`provider: ${FREE_REQUEST}`);
+    lines.say(conversationNotSaved("disk full"));
+    lines.say(FREE_REQUEST);
+    expect(out).toEqual([]);
+  });
+
+  it("escapes a line, one escaped already left as it is, and knows it by its escaped form", () => {
+    const { out, lines } = saying();
+    const line = recordNotWritten("a\nb\u001b[2J");
+    lines.say(line);
+    lines.say(visible(line));
+    expect(out).toEqual([visible(line)]);
+    const other = saying();
+    other.lines.heard(line);
+    other.lines.say(visible(line));
+    expect(other.out).toEqual([]);
+  });
+
+  // A model's reason for being stuck may hold any words.
+  it("prints a line that an earlier line only quotes", () => {
+    const { out, lines } = saying();
+    lines.say(stuckLine(STILL_FAILS));
+    lines.say(STILL_FAILS);
+    expect(out).toEqual([stuckLine(STILL_FAILS), STILL_FAILS]);
+  });
+
+  it("says nothing while hushed", () => {
+    const { out, lines } = saying();
+    lines.hushed = true;
+    lines.say(FREE_REQUEST);
+    lines.hushed = false;
+    lines.say(FREE_REQUEST);
+    expect(out).toEqual([FREE_REQUEST]);
+  });
+
+  it("says a line when called without its object, as the owner's and the rounds' say", () => {
+    const { out, lines } = saying();
+    const { say } = lines;
+    say(FREE_REQUEST);
+    lines.hushed = true;
+    say(STILL_FAILS);
+    expect(out).toEqual([FREE_REQUEST]);
+  });
+
+  it("does not throw when a line cannot be printed", () => {
+    const lines = loopLines(() => {
+      throw new Error("EPIPE");
+    });
+    expect(() => lines.say(FREE_REQUEST)).not.toThrow();
+  });
+});
+
+// Release 13a plan, step 17b (its R6): the last thing a -p loop's launch does. The owner is a stand-in, as a real one keeps
+// its lock until the process ends and sets the process's exit code; the ledger, the stop and the lines are real.
+describe("a loop's end", () => {
+  const ID = "loop-1";
+  type Given = Partial<Omit<Parameters<typeof loopEnd>[0], "owner">> & {
+    pressed?: boolean;
+    blocked?: Exclude<BlockedFor, "notReady">;
+    refused?: boolean; // a request the ledger refused was printed
+    end?: LoopEnd; // what finish() gives, saying W21 with "notWritten" as the real one does
+    error?: string; // finish()'s, where it differs from the ledger's
+    owner?: Partial<Parameters<typeof loopEnd>[0]["owner"]>;
+  };
+  const refusalOf = (ledger: Ledger): string => {
+    try {
+      ledger.mayStart();
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("nothing was refused");
+  };
+  // Ends a loop. `log`: all that was done, in order; the rest is picked from it.
+  const ending = (given: Given) => {
+    const { pressed, blocked, refused, end, error = "disk full", owner, ...rest } = given;
+    const log: string[] = [];
+    const lines = loopLines((line) => log.push(`said ${line}`));
+    const stop = loopStop({ stopped: () => {}, quit: () => {} });
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: stop.stop, limits: () => ({}) });
+    ledger.ready();
+    if (blocked) ledger.block(blocked, "disk full");
+    if (refused) lines.heard(refusalOf(ledger));
+    if (pressed) stop.press();
+    const code = loopEnd({
+      candidate: "rounds",
+      pressed: stop.pressed,
+      ledger,
+      limit: undefined,
+      id: ID,
+      lines,
+      emit: (data) => log.push(`event ${JSON.stringify(data)}`),
+      ...rest,
+      owner: {
+        ended: (how) => log.push(`ended ${how}`),
+        finish: () => {
+          log.push("finish");
+          if (end === "notWritten") lines.say(recordNotWritten(error));
+          return end ?? (rest.candidate === "passed" ? "finished" : "unfinished");
+        },
+        ...owner,
+      },
+    });
+    const of = (what: string) => log.filter((l) => l.startsWith(`${what} `)).map((l) => l.slice(what.length + 1));
+    return { code, log, said: of("said"), events: of("event").map((e) => JSON.parse(e) as unknown), told: of("ended") };
+  };
+  const W21 = recordNotWritten("disk full");
+  const W72 = conversationNotSaved("disk full");
+  const W20 = notFinished(ID);
+
+  it("is 0 for a passed check, with no W20 and no resume, the owner told nothing", () => {
+    expect(ending({ candidate: "passed" })).toEqual({
+      code: 0, log: ["finish", 'event {"ended":"passed"}'], said: [], events: [{ ended: "passed" }], told: [],
+    });
+  });
+
+  it("is 130 when Ctrl-C came after the check passed, with nothing to carry on", () => {
+    const r = ending({ candidate: "passed", pressed: true });
+    expect(r).toMatchObject({ code: 130, said: [], told: ["stopped"] });
+    expect(r.events).toEqual([{ ended: "stopped" }]);
+  });
+
+  it("stays 0 for a passed check whose record cannot be read at the last moment, and does not say it stopped", () => {
+    for (const blocked of [undefined, "notWritten"] as const) {
+      const r = ending({ candidate: "passed", end: "notWritten", ...(blocked && { blocked }) });
+      expect(r).toMatchObject({ code: 0, said: [] });
+      expect(r.events).toEqual([{ ended: "passed" }]);
+    }
+  });
+
+  it.each([
+    ["rounds", "--max-rounds <n>", "rounds"],
+    ["time", "--max-time <time>", "limit"],
+    ["requests", "--max-requests <n>", "limit"],
+    ["cost", "--max-cost <dollars>", "limit"],
+  ] as const)("is 3 when a limit ended it (%s), W20 naming its flag", (candidate, flag, word) => {
+    const r = ending({ candidate });
+    expect(r).toMatchObject({ code: 3, said: [notFinished(ID, candidate)], told: [candidate] });
+    expect(r.said[0]).toContain(` by adding ${flag}: `);
+    expect(r.events).toEqual([{ ended: word, resume: ID }]);
+  });
+
+  it.each(["unknown", "free", "local"] as const)("is 3 for a loop no limit's raise helps (%s), W20 naming none", (candidate) => {
+    const r = ending({ candidate });
+    expect(r).toMatchObject({ code: 3, said: [W20], told: [candidate] });
+    expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
+  });
+
+  it.each([
+    ["requests", "requests", notFinished(ID, "requests")],
+    ["aside", "cost", notFinished(ID, "cost")],
+    ["unknown", "unknown", W20],
+  ] as const)("is the announced limit's when a request failed after it (%s)", (limit, how, line) => {
+    const r = ending({ candidate: "failed", limit });
+    expect(r).toMatchObject({ code: 3, said: [line], told: [how] });
+    expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
+  });
+
+  it("is 1 for a failed request alone, and 4 when stuck, whatever limit was announced meanwhile", () => {
+    const failed = ending({ candidate: "failed" });
+    expect(failed).toMatchObject({ code: 1, said: [W20], told: ["failed"] });
+    expect(failed.events).toEqual([{ ended: "failed", resume: ID }]);
+    const stuck = ending({ candidate: "stuck", limit: "requests" });
+    expect(stuck).toMatchObject({ code: 4, said: [W20], told: ["stuck"] });
+    expect(stuck.events).toEqual([{ ended: "stuck", resume: ID }]);
+  });
+
+  it("is the record's failure, 1, W21 said once whether or not the refused request said it", () => {
+    for (const end of ["unfinished", "notWritten"] as const) {
+      const quiet = ending({ blocked: "notWritten", refused: true, end });
+      expect(quiet).toMatchObject({ code: 1, said: [W20], told: ["notWritten"] });
+      expect(quiet.events).toEqual([{ ended: "record", resume: ID }]);
+      expect(ending({ blocked: "notWritten", end }).said).toEqual([W21, W20]);
+    }
+  });
+
+  it("says W21 once, with the first error, when finish() meets another", () => {
+    const o = { blocked: "notWritten", end: "notWritten", error: "no such file" } as const;
+    expect(ending(o).said).toEqual([W21, W20]);
+    expect(ending({ ...o, refused: true }).said).toEqual([W20]);
+    expect(ending({ ...o, pressed: true }).said).toEqual([W21, W20]);
+  });
+
+  it("is 130 after Ctrl-C though the record could not be written, W21 still said once", () => {
+    for (const o of [{ blocked: "notWritten", refused: true }, { end: "notWritten" }] as const) {
+      const r = ending({ ...o, pressed: true });
+      expect(r).toMatchObject({ code: 130, told: ["stopped"] });
+      expect(r.said).toEqual("end" in o ? [W21, W20] : [W20]);
+      expect(r.events).toEqual([{ ended: "stopped", resume: ID }]);
+    }
+  });
+
+  // A row can fail once and the last one still be written.
+  it("says W21 once after Ctrl-C, 130, though no request was refused, whatever finish() finds", () => {
+    for (const end of ["unfinished", "finished", "notWritten"] as const) {
+      const r = ending({ blocked: "notWritten", pressed: true, end });
+      expect(r).toMatchObject({ code: 130, said: end === "finished" ? [W21] : [W21, W20], told: ["stopped"] });
+    }
+  });
+
+  it("says nothing after a passed check though the ledger is blocked for the record, Ctrl-C or not", () => {
+    for (const end of ["unfinished", "finished", "notWritten"] as const) {
+      expect(ending({ candidate: "passed", blocked: "notWritten", end })).toMatchObject({ code: 0, said: [] });
+      expect(ending({ candidate: "passed", blocked: "notWritten", end, pressed: true })).toMatchObject({ code: 130, said: [] });
+    }
+  });
+
+  // The ledger's own stop has aborted the signal in both (answers.md item 59).
+  it("is 1, not 130, when the conversation stopped being saved, W72 said once", () => {
+    const r = ending({ candidate: "notSaved", blocked: "notSaved" });
+    expect(r).toMatchObject({ code: 1, said: [W72, W20], told: ["notSaved"] });
+    expect(r.events).toEqual([{ ended: "not saved", resume: ID }]);
+    expect(ending({ candidate: "notSaved", blocked: "notSaved", refused: true }).said).toEqual([W20]);
+  });
+
+  it("is 3, not 130, for a free request, W22 said once", () => {
+    const r = ending({ candidate: "free", blocked: "free" });
+    expect(r).toMatchObject({ code: 3, said: [FREE_REQUEST, W20], told: ["free"] });
+    expect(r.events).toEqual([{ ended: "limit", resume: ID }]);
+    expect(ending({ candidate: "free", blocked: "free", refused: true }).said).toEqual([W20]);
+  });
+
+  it("says the line of the result alone, not of what blocked the ledger, when something else decided it", () => {
+    for (const blocked of ["notSaved", "free"] as const) {
+      expect(ending({ blocked, pressed: true })).toMatchObject({ code: 130, said: [W20], told: ["stopped"] });
+      expect(ending({ blocked, end: "notWritten" })).toMatchObject({ code: 1, said: [W21, W20], told: [blocked] });
+    }
+  });
+
+  it("is the record's failure when only the ending row could not be written", () => {
+    const r = ending({ end: "notWritten" });
+    expect(r).toMatchObject({ code: 1, said: [W21, W20], told: ["rounds"] });
+    expect(r.events).toEqual([{ ended: "record", resume: ID }]);
+  });
+
+  it("leaves nothing to carry on when finish() finds the record finished though a write failed", () => {
+    const r = ending({ candidate: "notWritten", blocked: "notWritten", end: "finished" });
+    expect(r).toMatchObject({ code: 1, said: [W21] });
+    expect(r.events).toEqual([{ ended: "record" }]);
+  });
+
+  it("tells the owner, finishes at once, then says the result's line, W20 and the event, all before it is back", () => {
+    const { log } = ending({ candidate: "free", blocked: "free" });
+    expect(log).toEqual(["ended free", "finish", `said ${FREE_REQUEST}`, `said ${W20}`, 'event {"ended":"limit","resume":"loop-1"}']);
+  });
+
+  it("does not throw when the owner or the event does: a finish() that throws is a record not written", () => {
+    const fail = () => {
+      throw new Error("disk full");
+    };
+    expect(ending({ owner: { ended: fail } })).toMatchObject({ code: 3, said: [notFinished(ID, "rounds")] });
+    expect(ending({ owner: { finish: fail } })).toMatchObject({ code: 1, said: [W21, W20], events: [{ ended: "record", resume: ID }] });
+    expect(ending({ candidate: "passed", owner: { finish: fail } })).toMatchObject({ code: 0, said: [] });
+    expect(ending({ emit: fail })).toMatchObject({ code: 3, said: [notFinished(ID, "rounds")] });
+  });
+
+  // Each mix the launch could hand it: the exit code goes with the event's word, W20 with its `resume`, and W21 is said
+  // once for every record that could not be written, but for a passed check's.
+  it("gives an exit code, W20 and a last event that agree, for every ending", () => {
+    const codes: Record<string, number> = {
+      passed: 0, rounds: 3, limit: 3, stuck: 4, failed: 1, stopped: 130, "not saved": 1, record: 1,
+    };
+    const candidates = [
+      "passed", "rounds", "time", "requests", "cost", "unknown", "free", "local", "stuck", "failed", "stopped", "notWritten", "notSaved",
+    ] as const;
+    let n = 0;
+    for (const candidate of candidates) {
+      for (const pressed of [false, true]) {
+        for (const blocked of [undefined, "notWritten", "notSaved", "free"] as const) {
+          for (const end of ["finished", "unfinished", "notWritten"] as const) {
+            for (const limit of [undefined, "requests", "aside"] as const) {
+              const given = { candidate, pressed, end, limit, ...(blocked && { blocked }) };
+              const r = ending(given);
+              const [event, ...more] = r.events as { ended: string; resume?: string }[];
+              const last = r.said.at(-1)?.startsWith("This loop did not finish. ") ?? false;
+              expect({ given, code: r.code, more, resume: event!.resume }).toEqual({
+                given, code: codes[event!.ended], more: [], resume: last ? ID : undefined,
+              });
+              expect(new Set(r.said).size).toBe(r.said.length);
+              const lost = candidate !== "passed" && [blocked, end].includes("notWritten");
+              expect({ given, W21: r.said.filter((l) => l === W21).length }).toEqual({ given, W21: lost ? 1 : 0 });
+              n++;
+            }
+          }
+        }
+      }
+    }
+    expect(n).toBe(13 * 2 * 4 * 3 * 3);
+  });
+});
+
+// Release 13a plan, part 2a, piece 7 (its C6's table): the same end, told that the loop is a timer.
+describe("a timer loop's end", () => {
+  const ID = "loop-1";
+  const W20 = notFinished(ID);
+  const W21 = recordNotWritten("disk full");
+  type Given = {
+    end?: LoopEnd; // what finish() gives, saying W21 with "notWritten" as the real one does
+    failed?: boolean; // a counted round failed or was stuck
+    pressed?: boolean;
+    before?: string[]; // what the loop's rounds said already
+    blocked?: boolean; // the ledger, for the record
+  };
+  // Ends a loop whose rounds came to `candidate`. `did`: what the owner was given, then the lines, then the event, in order.
+  const ending = (candidate: LoopResult, given: Given = {}) => {
+    const { end = "unfinished", failed = false, pressed = false, before = [], blocked = false } = given;
+    const did: unknown[] = [];
+    const lines = loopLines((line) => did.push(line));
+    for (const line of before) lines.say(line);
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    if (blocked) ledger.block("notWritten", "disk full");
+    const code = loopEnd({
+      candidate, pressed, ledger, limit: undefined, id: ID, lines, timer: { failed },
+      emit: (data) => did.push(data),
+      owner: {
+        ended: (how) => did.push({ told: how }),
+        finish() {
+          if (end === "notWritten") lines.say(W21);
+          return end;
+        },
+      },
+    });
+    return { code, did };
+  };
+
+  it("is 0 when it finished, the owner given no ending, with no W20", () => {
+    expect(ending("finished", { end: "finished" })).toEqual({ code: 0, did: [{ ended: "finished" }] });
+  });
+
+  it("is 1 when it finished with a failed or stuck round among those counted", () => {
+    expect(ending("finished", { end: "finished", failed: true })).toEqual({ code: 1, did: [{ ended: "finished" }] });
+  });
+
+  // Its record read finished already: only its removal failed.
+  it("stays finished when finish() then fails, and does not say W21", () => {
+    expect(ending("finished", { end: "notWritten" })).toEqual({ code: 0, did: [{ ended: "finished" }] });
+    expect(ending("finished", { end: "notWritten", failed: true })).toEqual({ code: 1, did: [{ ended: "finished" }] });
+  });
+
+  it("stays finished, 0, and says nothing when the ledger is blocked for the record", () => {
+    expect(ending("finished", { end: "finished", blocked: true })).toEqual({ code: 0, did: [{ ended: "finished" }] });
+  });
+
+  it.each([
+    ["time", "--max-time <time>"],
+    ["requests", "--max-requests <n>"],
+    ["cost", "--max-cost <dollars>"],
+  ] as const)("is 3 when a limit cut a round short (%s), W20 naming its flag, whether or not a round failed", (candidate, flag) => {
+    for (const failed of [false, true]) {
+      const line = notFinished(ID, candidate);
+      expect(line).toContain(` by adding ${flag}: `);
+      expect(ending(candidate, { failed })).toEqual({ code: 3, did: [{ told: candidate }, line, { ended: "limit", resume: ID }] });
+    }
+  });
+
+  it.each(["time", "requests", "cost"] as const)("is finished when finish() finds that the limit ran out between rounds (%s)", (candidate) => {
+    const did = [{ told: candidate }, { ended: "finished" }];
+    expect(ending(candidate, { end: "finished" })).toEqual({ code: 0, did });
+    expect(ending(candidate, { end: "finished", failed: true })).toEqual({ code: 1, did });
+  });
+
+  it("is the record's failure, 1, when the time ran out between rounds and its row could not be written", () => {
+    expect(ending("time", { end: "notWritten" })).toEqual({ code: 1, did: [{ told: "time" }, W21, W20, { ended: "record", resume: ID }] });
+  });
+
+  it.each(["unknown", "free", "local"] as const)("is 3 for a loop no limit's raise helps (%s), W20 naming none", (candidate) => {
+    expect(ending(candidate)).toEqual({ code: 3, did: [{ told: candidate }, W20, { ended: "limit", resume: ID }] });
+  });
+
+  // W24 has the advice already, given once (answers.md item 108).
+  it("is 1 when a round sent no request, with no W20 after W24, whatever finish() or Ctrl-C came to", () => {
+    const line = noRequest(2, ID);
+    const o = { before: [line] };
+    expect(ending("noRequest", o)).toEqual({ code: 1, did: [line, { told: "noRequest" }, { ended: "no request", resume: ID }] });
+    expect(ending("noRequest", { ...o, end: "notWritten" })).toEqual({
+      code: 1, did: [line, { told: "noRequest" }, W21, { ended: "record", resume: ID }],
+    });
+    expect(ending("noRequest", { ...o, pressed: true })).toEqual({
+      code: 130, did: [line, { told: "stopped" }, { ended: "stopped", resume: ID }],
+    });
+  });
+
+  it("is 1 when a round gave no result", () => {
+    expect(ending("noResult")).toEqual({ code: 1, did: [{ told: "noResult" }, W20, { ended: "no result", resume: ID }] });
+  });
+
+  it("is 1 when a record could not be written, W20 only while it is unfinished", () => {
+    const o = { before: [W21] };
+    expect(ending("notWritten", o)).toEqual({ code: 1, did: [W21, { told: "notWritten" }, W20, { ended: "record", resume: ID }] });
+    expect(ending("notWritten", { ...o, end: "notWritten" }).did).toEqual([W21, { told: "notWritten" }, W20, { ended: "record", resume: ID }]);
+    expect(ending("notWritten", { ...o, end: "finished" })).toEqual({ code: 1, did: [W21, { told: "notWritten" }, { ended: "record" }] });
+  });
+
+  // The owner was told to keep the record, so its finish() says nothing and gives "unfinished".
+  it("is 1 when a record could not be read, W79 the only line of the fault", () => {
+    const line = recordNotRead(ID, "disk full");
+    expect(ending("notRead", { before: [line] })).toEqual({
+      code: 1, did: [line, { told: "notRead" }, W20, { ended: "record", resume: ID }],
+    });
+  });
+
+  it("is 130 after Ctrl-C, or a round's own stop, W20 only while it is unfinished", () => {
+    const stopped = { code: 130, did: [{ told: "stopped" }, W20, { ended: "stopped", resume: ID }] };
+    expect(ending("stopped", { pressed: true })).toEqual(stopped);
+    expect(ending("stopped")).toEqual(stopped);
+    expect(ending("time", { pressed: true })).toEqual(stopped);
+    for (const candidate of ["stopped", "time"] as const) {
+      expect(ending(candidate, { pressed: true, end: "finished" })).toEqual({ code: 130, did: [{ told: "stopped" }, { ended: "stopped" }] });
+    }
+    expect(ending("finished", { pressed: true, end: "notWritten" })).toEqual({ code: 130, did: [{ told: "stopped" }, { ended: "stopped" }] });
+  });
 });
 
 // Background commands plan, Task 11 (design, "With -p", "How the wait ends"; choices 8, 21, 22, 25 and 29): after -p's
@@ -501,6 +1230,7 @@ describe("waitForBackground", () => {
       box?: boolean;
       kit?: (root: string) => Kit;
       worker?: Provider;
+      stuck?: boolean; // the lead has report_stuck, as in a loop (release 13a plan, step 11)
     } = {},
   ) {
     const ctx = await tempContext();
@@ -539,7 +1269,7 @@ describe("waitForBackground", () => {
       ...(more.commandEnded && { commandEnded: more.commandEnded }), ...(budget && { budget }), ...(more.kit && { kit: more.kit(ctx.root) }),
     });
     onTestFinished(() => tasks.close());
-    const tools = shellTools(tasks, { shell: "PowerShell", headless: true });
+    const tools = [...shellTools(tasks, { shell: "PowerShell", headless: true }), ...(more.stuck ? [reportStuckTool] : [])];
     const session = new Session({
       lead: metered, tools, system: "s", ctx: { ...ctx, executor }, bus, inbox: () => tasks.take(), tasks, ...hooks, ...(budget && { budget }),
     });
@@ -560,10 +1290,11 @@ describe("waitForBackground", () => {
       signal: AbortSignal,
       waitingLine?: (line: string) => void,
       budgetStopped?: () => Promise<void> | undefined,
+      loop: { keepOpen?: true; drainOnly?: true } = {},
     ) =>
       waitForBackground(ended, session, tasks, signal, {
         bus, failed: () => failed, answer, ...(waitingLine ? { waitingLine } : {}), ...(budget && { budget }),
-        ...(budgetStopped && { budgetStopped }),
+        ...(budgetStopped && { budgetStopped }), ...loop,
       });
     const exit = (signal: AbortSignal, ended: unknown, limited = false) =>
       headlessExit({ aborted: signal.aborted, limited, failed: failed || ended !== undefined, declined: false });
@@ -988,6 +1719,145 @@ describe("waitForBackground", () => {
     expect(existsSync(path.join(s.ctx.root, ".vscode"))).toBe(false);
     expect((await keptCopies("s1", data)).map((k) => k.record.id)).toEqual(["t1"]);
   });
+
+  // Release 13a plan, step 11: a loop waits once per round, the task manager left open, and closes it once at its end.
+  const open = { keepOpen: true } as const;
+  const drain = { keepOpen: true, drainOnly: true } as const;
+  const stuck = { stuck: "no database" };
+  const reports = callTool("c9", "report_stuck", { reason: "no database" });
+
+  it("loop: two waits in a row each give an ending its turn and leave the tasks open; closing comes once, at the end", async () => {
+    const s = await setup([
+      started("c1", "node a.js"), reply("Started a."), reply("a ended."),
+      started("c2", "node b.js"), reply("Started b."), reply("b ended."),
+    ]);
+    const stop = new AbortController();
+    const close = vi.spyOn(s.tasks, "close");
+    for (const round of [0, 1]) {
+      const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, open);
+      s.runs[round]!.end(ok(""));
+      expect(await waited).toBeUndefined();
+      expect(close).not.toHaveBeenCalled();
+    }
+    expect(s.answers).toEqual(["Started a.", "a ended.", "Started b.", "b ended."]);
+    await closeBackground(s.tasks);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("loop: a wait ended by Ctrl-C leaves its command running, which the closing function stops, unrecorded", async () => {
+    const s = await setup([started("c1", "npm run dev"), reply("Started it.")]);
+    const stop = new AbortController();
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, open);
+    stop.abort();
+    expect(await waited).toBeUndefined();
+    expect([s.runs[0]!.stopped, s.tasks.get("t1")!.state]).toEqual([false, "running"]);
+    await closeBackground(s.tasks);
+    expect([s.runs[0]!.stopped, s.tasks.get("t1")!.state, s.tasks.take()]).toEqual([true, "stopped", []]);
+  });
+
+  it("loop: the closing function waits for the budget's stop before it closes the tasks, and closes them if that stop fails", async () => {
+    const s = await setup([reply("Hello.")]);
+    const close = vi.spyOn(s.tasks, "close");
+    let fail!: (err: Error) => void;
+    const closing = closeBackground(s.tasks, () => new Promise((_, reject) => (fail = reject)));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(close).not.toHaveBeenCalled();
+    fail(new Error("the box is gone"));
+    await closing;
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("loop: after a stuck turn, a drain waits for a running command, sends no request, and keeps its ending untold", async () => {
+    const s = await setup([started("c1", "node build.js"), reports, reply("never asked")], { stuck: true });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual(stuck);
+    let resolved = false;
+    const waited = s.wait(first, stop.signal, undefined, undefined, drain).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect([resolved, s.runs[0]!.stopped]).toEqual([false, false]);
+    s.runs[0]!.end(ok(""));
+    expect(await waited).toBe(first);
+    expect([s.runs[0]!.stopped, s.lead.seen.length]).toEqual([false, 2]);
+    // Not dropped: still waiting, for whatever turn comes next, which takes it once.
+    expect(s.tasks.take()).toEqual(["Background command t1 (node build.js) ended with exit code 0, with no new output."]);
+  });
+
+  // An ending that waits already starts no turn either, while another command runs or when none does.
+  it.each([
+    ["a stuck turn", true],
+    ["an ordinary turn", false],
+  ])("loop: a drain after %s starts no turn for an ending already waiting, and returns once nothing runs", async (_, isStuck) => {
+    const last = isStuck ? reports : reply("Started both.");
+    const s = await setup([both("node a.js", "node b.js"), last, reply("never asked")], { stuck: true });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    expect(first).toEqual(isStuck ? stuck : undefined);
+    s.runs[0]!.end(ok(""));
+    await s.tasks.get("t1")!.done;
+    let resolved = false;
+    const waited = s.wait(first, stop.signal, undefined, undefined, drain).then((e) => ((resolved = true), e));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(resolved).toBe(false);
+    s.runs[1]!.end(ok(""));
+    expect(await waited).toBe(first);
+    expect(await s.wait(first, stop.signal, undefined, undefined, drain)).toBe(first); // nothing runs: at once
+    expect([s.lead.seen.length, s.tasks.wakes()]).toEqual([2, true]);
+  });
+
+  it.each([
+    ["leaving the command to the closing function", drain, false],
+    ["and closes the tasks itself without the other option", { drainOnly: true } as const, true],
+  ])("loop: Ctrl-C ends a drain, %s, no listener left", async (_, how, stopped) => {
+    const s = await setup([started("c1", "npm run dev"), reports], { stuck: true });
+    const stop = new AbortController();
+    const first = await s.first(stop.signal);
+    const listening = [s.bus.listenerCount("tasks"), getEventListeners(stop.signal, "abort").length];
+    const waited = s.wait(first, stop.signal, undefined, undefined, how);
+    stop.abort();
+    expect(await waited).toBe(first);
+    expect([s.runs[0]!.stopped, s.lead.seen.length]).toEqual([stopped, 2]);
+    expect([s.bus.listenerCount("tasks"), getEventListeners(stop.signal, "abort").length]).toEqual(listening);
+  });
+
+  // As in an ordinary wait, a failure is seen when the list next changes.
+  it("loop: a failed call ends a drain, the other command left running", async () => {
+    const s = await setup([both("node a.js", "npm run dev"), reports], { stuck: true });
+    const stop = new AbortController();
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, drain);
+    s.bus.emit("error", { kind: "provider", attempted: "", lead: "", message: "the model is down" });
+    s.runs[0]!.end(ok(""));
+    expect(await waited).toEqual(stuck);
+    expect([s.tasks.get("t2")!.state, s.lead.seen.length]).toEqual(["running", 2]);
+  });
+
+  it("loop: a hard stop ends a drain, and the tasks stay open for the closing function", async () => {
+    const budget = new Budget({ limits: { cost: 100 } });
+    const s = await setup([started("c1", "npm run dev"), reports], { stuck: true, budget });
+    let stopping: Promise<void> | undefined;
+    budget.addStopper(() => (stopping = s.tasks.budgetStop(budget.snapshot().blocked!)));
+    const stop = new AbortController();
+    const close = vi.spyOn(s.tasks, "close");
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, () => stopping, drain);
+    budget.settle({ units: 100 });
+    expect(await waited).toEqual(stuck);
+    const t1 = s.tasks.get("t1")!;
+    expect([t1.kind === "command" && t1.stoppedBy, s.lead.seen.length, close.mock.calls.length]).toEqual(["budget", 2, 0]);
+  });
+
+  it("loop: a command that never ends holds a drain until its -p time limit stops it", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const s = await setup([started("c1", "npm run dev"), reports], { stuck: true, limits: true });
+    const stop = new AbortController();
+    let resolved = false;
+    const waited = s.wait(await s.first(stop.signal), stop.signal, undefined, undefined, drain).then((e) => ((resolved = true), e));
+    await vi.advanceTimersByTimeAsync(HEADLESS_LIMIT - 1);
+    expect([resolved, s.runs[0]!.stopped]).toEqual([false, false]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await waited).toEqual(stuck);
+    expect([s.runs[0]!.stopped, s.lead.seen.length, vi.getTimerCount()]).toEqual([true, 2, 0]);
+  });
 });
 
 describe("headless output", () => {
@@ -1048,7 +1918,7 @@ describe("statusSegments", () => {
 
   it("names --status when a segment is unknown", () => {
     expect(() => statusSegments("lead,nope")).toThrow(
-      "--status must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools " +
+      "--status must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, loop, tools " +
         '(got "nope")',
     );
   });
@@ -1252,6 +2122,41 @@ describe("exitSignals", () => {
 
 // Final review: Ctrl-C in the terminal while the editor ran ended the whole session. As Git's launch_editor does, Ctrl-C
 // and Ctrl-\ are ignored while a program has the terminal; every other signal still ends Tachikoma (choice 31).
+// Release 13a, the review of part 2a's piece 14: Windows ends a round with its loop's process, before it has stopped its commands.
+describe("a timer loop's process ending by a signal", () => {
+  const made = () => {
+    const codes: number[] = [];
+    return { codes, ending: endAfterRound((code) => void codes.push(code)) };
+  };
+
+  it("exits at once with no round running, before the first and after one", () => {
+    const { codes, ending } = made();
+    ending.end(143);
+    ending.began();
+    ending.ended();
+    ending.end(130);
+    expect([codes, ending.waiting]).toEqual([[143, 130], false]);
+  });
+
+  it("waits for the running round, then exits with the code it was given", () => {
+    const { codes, ending } = made();
+    ending.began();
+    expect(ending.waiting).toBe(false);
+    ending.end(129);
+    expect([codes, ending.waiting]).toEqual([[], true]);
+    ending.ended();
+    expect(codes).toEqual([129]);
+  });
+
+  it("ends the wait at once when asked again, still with the first code", () => {
+    const { codes, ending } = made();
+    ending.began();
+    ending.end(143);
+    ending.end(130);
+    expect(codes).toEqual([143]);
+  });
+});
+
 describe("exitOn", () => {
   it("exits on each signal with 128 and its number, but on SIGINT and SIGQUIT only while no program runs", () => {
     const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as typeof process.exit);
@@ -1486,7 +2391,7 @@ describe("resolve", () => {
     expect(() => resolve({ effort: "x" }, {}, {})).toThrow('--effort must be one of: low, medium, high, xhigh, max (got "x")');
     expect(() => resolve({ "max-tasks": "1e1" }, {}, { maxTasks: 2 })).toThrow('--max-tasks must be a whole number from 1 (got "1e1")');
     expect(() => resolve({ status: "nope" }, {}, { status: ["lead"] })).toThrow(
-      "--status must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, tools " +
+      "--status must be one of: lead, context, tokens, cost, requests, mode, errors, memory, index, project, time, tasks, loop, tools " +
         '(got "nope")',
     );
     expect(() => resolve({ "scroll-speed": "21" }, {}, { scrollSpeed: 2 })).toThrow('--scroll-speed must be a number above 0, up to 20 (got "21")');
@@ -1529,6 +2434,951 @@ describe("resolve", () => {
     expect(resolve({ "time-counts": "working" }, {}, { timeLimitCounts: "wall" }).timeCounts).toBe("working");
     expect(resolve({ "time-counts": "wall" }, {}, { timeLimitCounts: "working" }).timeCounts).toBe("wall");
     expect(() => resolve({ "time-counts": "x" }, {}, { timeLimitCounts: "wall" })).toThrow('--time-counts must be one of: working, wall (got "x")');
+  });
+});
+
+// Release 13a plan, step 13: what a -p loop runs with when neither a flag nor the file says.
+describe("loop defaults", () => {
+  const until = { print: "fix it", until: "npm test" };
+  const every = { print: "look", every: "30m" };
+  const places = (r: ReturnType<typeof resolve>) => ({ mode: r.mode, sandbox: r.sandbox });
+
+  it("runs in never and copy when nothing is named", () => {
+    expect(places(resolve(until, {}, {}))).toEqual({ mode: "never", sandbox: "copy" });
+    expect(places(resolve(every, {}, {}))).toEqual({ mode: "never", sandbox: "copy" });
+  });
+
+  it("runs in ask when the flag or the file names another sandbox than copy", () => {
+    expect(places(resolve({ ...until, sandbox: "live" }, {}, {}))).toEqual({ mode: "ask", sandbox: "live" });
+    expect(places(resolve(until, {}, { sandbox: "off" }))).toEqual({ mode: "ask", sandbox: "off" });
+    expect(places(resolve({ ...until, sandbox: "off" }, {}, { sandbox: "copy" }))).toEqual({ mode: "ask", sandbox: "off" });
+  });
+
+  it("runs in never when the flag or the file names copy", () => {
+    expect(places(resolve({ ...until, sandbox: "copy" }, {}, { sandbox: "off" }))).toEqual({ mode: "never", sandbox: "copy" });
+    expect(places(resolve(until, {}, { sandbox: "copy" }))).toEqual({ mode: "never", sandbox: "copy" });
+  });
+
+  it("keeps a mode the flag or the file names", () => {
+    expect(places(resolve({ ...until, mode: "project" }, {}, {}))).toEqual({ mode: "project", sandbox: "copy" });
+    expect(places(resolve(until, {}, { mode: "ask" }))).toEqual({ mode: "ask", sandbox: "copy" });
+  });
+
+  it("counts a timer loop's time by the clock unless the flag or the file says otherwise", () => {
+    expect(resolve(every, {}, {}).timeCounts).toBe("wall");
+    expect(resolve({ ...every, "time-counts": "working" }, {}, {}).timeCounts).toBe("working");
+    expect(resolve(every, {}, { timeLimitCounts: "working" }).timeCounts).toBe("working");
+    expect(resolve(until, {}, {}).timeCounts).toBe("working");
+  });
+
+  it("gives the rounds limit and the interval, read as the flags write them", () => {
+    const rounds = resolve({ ...until, "max-rounds": "5" }, {}, {});
+    expect([rounds.maxRounds, rounds.every]).toEqual([5, undefined]);
+    expect(rounds.limits).toEqual({}); // the loop counts its rounds, not the budget
+    const timer = resolve(every, {}, {});
+    expect([timer.maxRounds, timer.every]).toEqual([undefined, { shortest: 1_800_000 }]);
+    expect(timer.limits).toEqual({});
+    expect(resolve({ ...every, every: "10m-2h" }, {}, {}).every).toEqual({ shortest: 600_000, longest: 7_200_000 });
+    expect(() => resolve({ ...until, "max-rounds": "0" }, {}, {})).toThrow('--max-rounds must be a whole number from 1 (got "0")');
+    expect(() => resolve({ ...every, every: "x" }, {}, {})).toThrow(
+      '--every must be a time such as 30m or 1h, or a shortest and a longest wait such as 10m-2h (got "x")',
+    );
+  });
+
+  it("leaves an ordinary -p run and a window launch as they were", () => {
+    for (const flags of [{}, { print: "hi" }, { until: "npm test" }, { every: "30m" }]) {
+      const got = (settings: Parameters<typeof resolve>[2], more = {}) => {
+        const r = resolve({ ...flags, ...more }, {}, settings);
+        return [r.mode, r.sandbox, r.timeCounts];
+      };
+      expect(got({})).toEqual(["ask", "off", "working"]);
+      expect(got({}, { sandbox: "live" })).toEqual(["ask", "live", "working"]);
+      expect(got({ sandbox: "off" })).toEqual(["ask", "off", "working"]);
+      expect(got({ sandbox: "copy" })).toEqual(["ask", "copy", "working"]);
+      expect(got({}, { mode: "project" })).toEqual(["project", "off", "working"]);
+      expect(got({ mode: "ask" })).toEqual(["ask", "off", "working"]);
+      expect(got({ timeLimitCounts: "wall" })).toEqual(["ask", "off", "wall"]);
+    }
+  });
+
+  it("says the first bad flag in the order it always has", () => {
+    expect(() => resolve({ ...until, effort: "x", sandbox: "x" }, {}, {})).toThrow("--effort must be one of");
+    expect(() => resolve({ ...until, mode: "x", sandbox: "x" }, {}, {})).toThrow("--mode must be one of");
+  });
+});
+
+// Release 13a plan, step 17 (its R9): the options a loop's start row saves, made from the ones the launch goes by.
+describe("a loop's saved options", () => {
+  const until = { print: "fix it", until: "npm test" };
+  type File = Parameters<typeof resolve>[2];
+  const saved = (flags: Parameters<typeof resolve>[0], env: NodeJS.ProcessEnv, settings: File) =>
+    savedOptions(resolve(flags, env, settings), leadOf(flags, env, settings)!, settings);
+
+  it("holds R9's sixteen fields for a launch with everything named, and nothing else of the settings", () => {
+    const flags = {
+      ...until,
+      lead: "openai:a",
+      fallback: "openai:b",
+      worker: "openai:c",
+      judge: "openai:d",
+      workers: "claude-code,claude-code-api:opus",
+      effort: "high",
+      mode: "project",
+      sandbox: "live",
+      network: "sites",
+      "max-tasks": "3",
+      "time-counts": "wall",
+      "max-rounds": "5",
+    };
+    // The file names others where a flag wins, and holds what is never saved.
+    const file: File = {
+      lead: "x:1",
+      fallback: "x:2",
+      worker: "x:3",
+      judge: "x:4",
+      workers: ["claude-code:haiku"],
+      effort: "low",
+      mode: "ask",
+      sandbox: "off",
+      network: "off",
+      maxTasks: 7,
+      timeLimitCounts: "working",
+      allowedSites: [{ name: "example.com", port: 443 }],
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+      memory: { use: "/opt/mempalace" },
+      search: false,
+      llamaServer: { address: "http://localhost:8080", command: "start-it --api-key secret" },
+      cleanupPeriodDays: 9,
+    };
+    expect(saved(flags, { TACHI_LEAD: "x:5", TACHI_WORKER: "x:6", OPENAI_API_KEY: "secret" }, file)).toStrictEqual({
+      lead: "openai:a",
+      fallback: "openai:b",
+      worker: "openai:c",
+      judge: "openai:d",
+      workers: ["claude-code", "claude-code-api:opus"],
+      effort: "high",
+      mode: "project",
+      sandbox: "live",
+      network: "sites",
+      allowedSites: [{ name: "example.com", port: 443 }],
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+      maxTasks: 3,
+      memory: { use: "/opt/mempalace" },
+      search: false,
+      timeCounts: "wall",
+    });
+  });
+
+  it("writes null for each option neither a flag, a variable nor the file gives, and a loop's defaults for the rest", () => {
+    expect(saved({ ...until, lead: "openai:a" }, {}, {})).toStrictEqual({
+      lead: "openai:a",
+      fallback: null,
+      worker: null,
+      judge: null,
+      workers: [],
+      effort: null,
+      mode: "never",
+      sandbox: "copy",
+      network: "off",
+      allowedSites: [],
+      sandboxLimits: null,
+      dangerousCommands: null,
+      maxTasks: 8, // MAX_TASKS
+      memory: "own",
+      search: true,
+      timeCounts: "working",
+    });
+  });
+
+  it("writes null for a model an empty flag turned off, over a file that names one", () => {
+    const file = { lead: "openai:a", fallback: "x:1", worker: "x:2", judge: "x:3" };
+    const models = (flags: object) => {
+      const { fallback, worker, judge } = saved({ ...until, ...flags }, {}, file);
+      return { fallback, worker, judge };
+    };
+    expect(models({})).toEqual({ fallback: "x:1", worker: "x:2", judge: "x:3" });
+    expect(models({ fallback: "" })).toEqual({ fallback: null, worker: "x:2", judge: "x:3" });
+    expect(models({ worker: "" })).toEqual({ fallback: "x:1", worker: null, judge: "x:3" });
+    expect(models({ judge: "" })).toEqual({ fallback: "x:1", worker: "x:2", judge: null });
+  });
+
+  it("writes memory as off with --no-memory, over a file that names a memory program", () => {
+    const file = { lead: "openai:a", memory: { use: "/opt/mempalace" } };
+    expect(saved({ ...until, "no-memory": true }, {}, file).memory).toBe("off");
+  });
+
+  it("writes all three parts of the sandbox's limits, null for each one the settings leave out", () => {
+    const limits = (sandboxLimits: File["sandboxLimits"]) => saved(until, {}, { lead: "openai:a", sandboxLimits }).sandboxLimits;
+    expect(limits({ memory: "4g" })).toStrictEqual({ memory: "4g", cpus: null, pids: null });
+    expect(limits({ cpus: 2 })).toStrictEqual({ memory: null, cpus: 2, pids: null });
+    expect(limits({ pids: 100 })).toStrictEqual({ memory: null, cpus: null, pids: 100 });
+  });
+
+  // The way back (part 2b, piece 10; its D5), from the start row as its record's line holds it.
+  type Launched = Parameters<typeof resolve>[0];
+  const started = (flags: Launched, env: NodeJS.ProcessEnv, settings: File): StartRow => {
+    const { limits, maxRounds, every } = resolve(flags, env, settings);
+    return JSON.parse(JSON.stringify({
+      row: "start", id: "a", name: null, prompt: flags.print,
+      repeat: every
+        ? { every: { shortest: every.shortest, longest: every.longest ?? null }, typed: typedOptions(flags) }
+        : { until: flags.until },
+      limits: { rounds: maxRounds ?? null, time: limits.time ?? null, requests: limits.requests ?? null, cost: limits.cost ?? null },
+      options: saved(flags, env, settings),
+    }));
+  };
+  const FULL: File = {
+    lead: "x:1", fallback: "x:2", worker: "x:3", judge: "x:4", workers: ["claude-code:haiku"], effort: "low",
+    mode: "project", sandbox: "live", network: "sites", allowedSites: [{ name: "example.com", port: 443 }],
+    sandboxLimits: { memory: "4g", cpus: 2, pids: 100 }, dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+    maxTasks: 3, memory: { use: "/opt/mempalace" }, search: false, timeLimitCounts: "wall",
+  };
+  // What the settings file may say by the time the loop is carried on: nothing, no lead among it; and every entry another way.
+  const NOW: [string, File][] = [
+    ["an empty settings file", {}],
+    ["every setting changed, also to looser", {
+      lead: "y:1", fallback: "y:2", worker: "y:3", judge: "y:4", workers: ["claude-code-api:opus"], effort: "max",
+      mode: "auto", sandbox: "off", network: "on", allowedSites: [{ name: "example.org", port: 8443 }],
+      sandboxLimits: { memory: "64g", cpus: 16, pids: 9999 }, dangerousCommands: { add: [], off: ["sending files out"] },
+      maxTasks: 20, memory: true, search: true, timeLimitCounts: "working", status: ["lead"], scrollSpeed: 9,
+    }],
+    ["memory and search switched off", { memory: false, search: false }],
+    ["a sandbox and another memory program", { sandbox: "copy", memory: { use: "/opt/other" } }],
+  ];
+  const every = { print: "look", every: "30m" };
+  const LAUNCHES: [string, Launched, File][] = [
+    ["an until-done loop with nothing named", until, { lead: "x:1" }],
+    ["a timer loop with nothing named", every, { lead: "x:1" }],
+    ["an until-done loop, all from the file", { ...until, "max-rounds": "5" }, FULL],
+    ["a timer loop, all from the file", { ...every, every: "10m-2h", "max-requests": "9" }, FULL],
+    ["one with the sandbox off", { ...until, sandbox: "off" }, { lead: "x:1" }],
+    ["one with everything typed", {
+      ...until, lead: "openai:a", fallback: "openai:b", worker: "openai:c", judge: "openai:d", workers: "claude-code", effort: "high",
+      mode: "ask", sandbox: "copy", network: "off", "max-tasks": "2", "time-counts": "working", "no-memory": true,
+      "max-rounds": "5", "max-time": "1h30m", "max-requests": "9", "max-cost": "2.50",
+    }, FULL],
+  ];
+  const cases = LAUNCHES.flatMap(([launch, flags, file]) => NOW.map(([now, settings]) => ({ launch, now, flags, file, settings })));
+
+  it.each(cases)("come back as they were: $launch, then $now", ({ flags, file, settings }) => {
+    const start = started(flags, {}, file);
+    const back = savedLaunch(start, start.limits, settings);
+    // The screen's two are not saved: they are what any -p launch has now.
+    const { segments, speed } = resolve({ print: "hi" }, {}, settings);
+    expect(back.options).toStrictEqual({ ...resolve(flags, {}, file), segments, speed });
+    expect(back.lead).toBe(start.options.lead);
+  });
+
+  it.each(cases)("lay every saved safety value over the file: $launch, then $now", ({ flags, file, settings }) => {
+    const start = started(flags, {}, file);
+    const laid = roundSettings(settings, start.options);
+    const { options, lead } = savedLaunch(start, start.limits, settings);
+    // Saved again, they are the same row: the sites, the sandbox's limits and the rules come from the settings.
+    expect(savedOptions(options, lead, laid)).toStrictEqual(start.options);
+    expect(laid).toMatchObject({ mode: options.mode, sandbox: options.sandbox, network: options.network, timeLimitCounts: options.timeCounts });
+    for (const entry of ["sandboxLimits", "dangerousCommands"] as const) expect(laid[entry]).toStrictEqual(file[entry]);
+    expect(laid.allowedSites).toStrictEqual(file.allowedSites ?? []);
+  });
+
+  it("come back with a fallback, worker and judge that an empty flag turned off still off, though the file names them", () => {
+    const start = started({ ...until, fallback: "", worker: "", judge: "" }, {}, FULL);
+    const { options } = savedLaunch(start, start.limits, NOW[1]![1]);
+    expect([options.fallback, options.worker, options.judge]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("come back with the limits now in force, not the start row's, one that is none left out", () => {
+    const start = started({ ...until, "max-rounds": "5", "max-time": "1h", "max-cost": "2" }, {}, { lead: "x:1" });
+    const now = savedLaunch(start, { rounds: 8, time: null, requests: 20, cost: 300 }, {}).options;
+    expect(now.limits).toStrictEqual({ requests: 20, cost: 300 });
+    expect(now.maxRounds).toBe(8);
+    const none = savedLaunch(start, { rounds: null, time: 60_000, requests: null, cost: null }, {}).options;
+    expect(none.limits).toStrictEqual({ time: 60_000 });
+    expect(none.maxRounds).toBeUndefined();
+  });
+
+  it("come with the flags the launch reads: the prompt and the command, or the prompt and the interval, and no other", () => {
+    const flags = (launched: Launched) => {
+      const start = started({ ...launched, sandbox: "live", worker: "openai:c" }, {}, FULL);
+      return savedLaunch(start, start.limits, {}).flags;
+    };
+    expect(flags({ ...until, print: "  -r it\n" })).toStrictEqual({ print: "  -r it\n", until: "npm test" });
+    expect(flags(every)).toStrictEqual({ print: "look", every: "30m" });
+    expect(flags({ ...every, every: "90m-2h" })).toStrictEqual({ print: "look", every: "1h30m-2h" });
+  });
+
+  it("are refused as a new loop's are: /new-skill as the first word, and no limit, for both kinds", () => {
+    const refusal = (launched: Launched) => {
+      const start = started(launched, {}, { lead: "x:1" });
+      const { flags, options } = savedLaunch(start, start.limits, {});
+      return loopRefusal(flags, options);
+    };
+    for (const loop of [until, every]) {
+      expect(refusal({ ...loop, "max-rounds": "5" })).toBeUndefined();
+      expect(refusal({ ...loop, "max-cost": "2" })).toBeUndefined();
+      for (const print of ["/new-skill", " /New-Skill for deploys"]) {
+        expect(refusal({ ...loop, print, "max-rounds": "5" }), print).toBe(NEW_SKILL_IN_PRINT);
+      }
+      expect(refusal(loop)).toBe(NEEDS_LIMIT);
+    }
+  });
+});
+
+// Release 13a plan, part 2a, piece 16: the first word is read as typedInPrint reads it.
+describe("typesLoop", () => {
+  it("is true of a text whose first word is /loop, in any letter case, and of no other", () => {
+    for (const text of ["/loop", "/LOOP x", "  \n/Loop\tevery 30m"]) expect(typesLoop(text), text).toBe(true);
+    for (const text of ["/looping", "fix /loop", "loop", "/loop:x", "", " "]) expect(typesLoop(text), text).toBe(false);
+  });
+});
+
+// Release 13a plan, step 17, point 2, with the blank command of answers.md items 59 and 67; --every and /new-skill, part 2a,
+// piece 13.
+describe("a loop's refusals at the start", () => {
+  const LIMIT = "A loop needs a limit: add --max-rounds, --max-time, --max-requests or --max-cost.";
+  const PRINT = "--until, --every and --max-rounds work only with -p; in a session, use /loop.";
+  const NEW_LOOP =
+    "--until and --every start a new loop, so they do not work with -c, -r or --fork-session; tachi loop resume <name> carries a loop on.";
+  const ROUNDS = "--max-rounds works only with --until or --every.";
+  const BLANK = "--until needs a command";
+  const BOTH = "--until and --every cannot be used together.";
+  const NEW_SKILL = "/new-skill does not run with -p: there is no one to ask before a skill is saved.";
+  const loop = { print: "fix it", until: "npm test", "max-rounds": "5" };
+  const timer = { print: "check it", every: "30m", "max-rounds": "5" };
+  const refusal = (flags: Parameters<typeof loopRefusal>[0]) => loopRefusal(flags, resolve(flags, {}, {}));
+
+  it("lets a loop with any one of the four limits start", () => {
+    const bare = { print: "fix it", until: "npm test" };
+    for (const limit of [{ "max-rounds": "5" }, { "max-time": "1h" }, { "max-requests": "9" }, { "max-cost": "2" }]) {
+      expect(refusal({ ...bare, ...limit }), JSON.stringify(limit)).toBeUndefined();
+      expect(refusal({ print: "check it", every: "10m-2h", ...limit }), JSON.stringify(limit)).toBeUndefined();
+    }
+  });
+
+  it("says nothing about a launch with no loop flag, with or without -p", () => {
+    for (const flags of [{}, { "max-cost": "2" }, { continue: true }, { resume: "" }]) {
+      expect(refusal(flags)).toBeUndefined();
+      expect(refusal({ ...flags, print: "hi" })).toBeUndefined();
+    }
+  });
+
+  it("refuses --until, --every or --max-rounds without -p", () => {
+    expect(refusal({ until: "npm test", "max-time": "1h" })).toBe(PRINT);
+    expect(refusal({ every: "30m", "max-time": "1h" })).toBe(PRINT);
+    expect(refusal({ "max-rounds": "5" })).toBe(PRINT); // before "--max-rounds works only with"
+  });
+
+  it("refuses --max-rounds without --until or --every", () => {
+    expect(refusal({ print: "hi", "max-rounds": "5" })).toBe(ROUNDS);
+  });
+
+  it("refuses --until with --every", () => {
+    expect(refusal({ ...loop, every: "30m" })).toBe(BOTH);
+  });
+
+  it("refuses a loop that would go on with a saved session", () => {
+    expect(refusal({ ...loop, continue: true })).toBe(NEW_LOOP);
+    expect(refusal({ ...loop, resume: "tests" })).toBe(NEW_LOOP);
+    expect(refusal({ ...loop, resume: "" })).toBe(NEW_LOOP); // -r alone
+    const forked = { ...loop, resume: "tests", "fork-session": true };
+    expect(refusal(forked)).toBe(NEW_LOOP);
+    expect(refusal({ ...timer, continue: true })).toBe(NEW_LOOP);
+    expect(refusal({ ...timer, resume: "" })).toBe(NEW_LOOP);
+  });
+
+  it("refuses a command that is empty or only spaces", () => {
+    expect(refusal({ ...loop, until: "" })).toBe(BLANK);
+    expect(refusal({ ...loop, until: " \t " })).toBe(BLANK);
+  });
+
+  it("refuses a loop with none of the four limits", () => {
+    expect(refusal({ print: "fix it", until: "npm test" })).toBe(LIMIT);
+    expect(refusal({ print: "check it", every: "30m" })).toBe(LIMIT);
+  });
+
+  it("refuses a loop of either kind whose prompt's first word is /new-skill, in any letter case", () => {
+    for (const print of ["/new-skill", "/New-Skill a skill for deploys", "  \n/NEW-SKILL x"]) {
+      expect(refusal({ ...loop, print }), print).toBe(NEW_SKILL);
+      expect(refusal({ ...timer, print }), print).toBe(NEW_SKILL);
+      expect(refusal({ print }), print).toBeUndefined(); // an ordinary run's is refused later
+    }
+    for (const print of ["/new-skills", "do /new-skill", "/alpha"]) {
+      expect(refusal({ ...loop, print }), print).toBeUndefined();
+      expect(refusal({ ...timer, print }), print).toBeUndefined();
+    }
+  });
+
+  it("says the earlier of two: without -p, --max-rounds alone, both loops, a saved session, no command, no limit, /new-skill", () => {
+    expect(refusal({ "max-rounds": "5", continue: true })).toBe(PRINT);
+    expect(refusal({ until: "npm test", "max-rounds": "5", continue: true })).toBe(PRINT);
+    expect(refusal({ print: "hi", "max-rounds": "5", continue: true })).toBe(ROUNDS);
+    expect(refusal({ ...loop, until: "", resume: "tests" })).toBe(NEW_LOOP);
+    expect(refusal({ print: "fix it", until: "" })).toBe(BLANK);
+    expect(refusal({ until: "npm test", every: "30m" })).toBe(PRINT);
+    expect(refusal({ ...loop, every: "30m", continue: true })).toBe(BOTH);
+    expect(refusal({ ...loop, until: "", every: "30m" })).toBe(BOTH);
+    expect(refusal({ print: "check it", every: "30m", resume: "tests" })).toBe(NEW_LOOP);
+    expect(refusal({ print: "/new-skill", until: "", "max-rounds": "5" })).toBe(BLANK);
+    expect(refusal({ print: "/new-skill", until: "npm test" })).toBe(LIMIT);
+    expect(refusal({ print: "/new-skill", every: "30m" })).toBe(LIMIT);
+  });
+});
+
+// Release 13a plan, step 17, point 4 (its R7, rule 2): what a cost limit alone never ends.
+describe("a loop's cost limit alone", () => {
+  const PAID = ["openai:a", "openai:b", "openai:c", "openai:d"];
+  const line = (model: string) =>
+    `--max-cost alone is no limit for a loop: ${model} runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit.`;
+
+  it("names a local lead, fallback, worker or judge", () => {
+    for (const i of PAID.keys()) {
+      expect(costAloneRefusal({ cost: 5 }, undefined, PAID.with(i, "ollama:x")), `${i}`).toBe(line("ollama:x"));
+    }
+  });
+
+  it("names the first local model of several, passing over a model not chosen", () => {
+    expect(costAloneRefusal({ cost: 5 }, undefined, ["openai:a", undefined, "llamacpp", "ollama:x"])).toBe(line("llamacpp"));
+  });
+
+  it("says nothing with a time, request or rounds limit beside it", () => {
+    expect(costAloneRefusal({ cost: 5, time: 1000 }, undefined, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({ cost: 5, requests: 9 }, undefined, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({ cost: 5 }, 3, ["ollama:x"])).toBeUndefined();
+  });
+
+  // A timer loop's round is told only that its loop has a rounds limit, or has none.
+  it("takes a rounds limit as there or absent: there it says nothing, absent it refuses a local model", () => {
+    expect(costAloneRefusal({ cost: 5 }, true, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({ cost: 5 }, null, ["ollama:x"])).toBe(line("ollama:x"));
+    expect(costAloneRefusal({ cost: 5 }, undefined, ["ollama:x"])).toBe(line("ollama:x"));
+  });
+
+  it("says nothing with no local model, or with no cost limit", () => {
+    expect(costAloneRefusal({ cost: 5 }, undefined, PAID)).toBeUndefined();
+    expect(costAloneRefusal({}, undefined, ["ollama:x"])).toBeUndefined();
+    expect(costAloneRefusal({}, 3, ["ollama:x"])).toBeUndefined();
+  });
+});
+
+// Release 13a plan, part 2a, piece 13 (its C1 and C7): what a timer loop's start row keeps of what was typed, and what each
+// round is started with. The start row is made as the loop's launch makes it.
+const timerStart = (flags: Parameters<typeof resolve>[0], settings: Settings = {}, env: NodeJS.ProcessEnv = {}): StartRow => {
+  const given = { print: "check it", every: "30m", "max-rounds": "5", ...flags };
+  const file = { lead: "openai:file", ...settings };
+  return {
+    row: "start", id: "a", name: null, prompt: given.print,
+    repeat: { every: { shortest: 1_800_000, longest: null }, typed: typedOptions(given) },
+    limits: { rounds: 5, time: null, requests: null, cost: null },
+    options: savedOptions(resolve(given, env, file), leadOf(given, env, file)!, file),
+  };
+};
+
+describe("a round's command line", () => {
+  const args = (...given: Parameters<typeof timerStart>) => roundArgs(timerStart(...given), {});
+
+  it("is the prompt alone when nothing was typed, though a variable or the file gave each option", () => {
+    const file: Settings = { fallback: "x:1", worker: "x:2", judge: "x:3", workers: ["claude-code"], effort: "low", maxTasks: 3, memory: false };
+    const start = timerStart({}, file, { TACHI_LEAD: "x:4", TACHI_WORKER: "x:5" });
+    expect(start.repeat).toMatchObject({ typed: [] });
+    expect(roundArgs(start, {})).toEqual(["--print=check it"]);
+  });
+
+  it.each([
+    ["lead", { lead: "openai:a" }, "--lead=openai:a"],
+    ["fallback", { fallback: "openai:a" }, "--fallback=openai:a"],
+    ["worker", { worker: "openai:a" }, "--worker=openai:a"],
+    ["judge", { judge: "openai:a" }, "--judge=openai:a"],
+    ["workers", { workers: "claude-code, claude-code-api:opus" }, "--workers=claude-code,claude-code-api:opus"],
+    ["effort", { effort: "high" }, "--effort=high"],
+    ["maxTasks", { "max-tasks": "3" }, "--max-tasks=3"],
+    ["memory", { "no-memory": true }, "--no-memory"],
+  ])("has the %s that was typed, and no other option", (name, flags, arg) => {
+    expect(typedOptions(flags)).toEqual([name]);
+    expect(args(flags)).toEqual(["--print=check it", arg]);
+  });
+
+  it("has all eight when all were typed", () => {
+    const flags = {
+      lead: "openai:a", fallback: "openai:b", worker: "openai:c", judge: "openai:d", workers: "claude-code", effort: "high",
+      "max-tasks": "3", "no-memory": true,
+    };
+    expect(args(flags)).toEqual([
+      "--print=check it", "--lead=openai:a", "--fallback=openai:b", "--worker=openai:c", "--judge=openai:d", "--workers=claude-code",
+      "--effort=high", "--max-tasks=3", "--no-memory",
+    ]);
+  });
+
+  it("keeps an empty --fallback, --worker or --judge, over a file that names one", () => {
+    const file = { fallback: "x:1", worker: "x:2", judge: "x:3" };
+    expect(args({ fallback: "" }, file)).toEqual(["--print=check it", "--fallback="]);
+    expect(args({ worker: "" }, file, { TACHI_WORKER: "x:4" })).toEqual(["--print=check it", "--worker="]);
+    expect(args({ judge: "" }, file)).toEqual(["--print=check it", "--judge="]);
+  });
+
+  it("never has a limit, a loop's own flag, a safety option or a screen's", () => {
+    const flags = {
+      every: "10m-2h", "max-time": "1h", "max-requests": "9", "max-cost": "2", "time-counts": "working", mode: "project",
+      sandbox: "live", network: "on", status: "lead", classic: true, "scroll-speed": "5",
+    };
+    expect(typedOptions(flags)).toEqual([]);
+    expect(args(flags)).toEqual(["--print=check it"]);
+  });
+
+  it("passes on this launch's --json and --raw", () => {
+    expect(roundArgs(timerStart({ effort: "high" }), { json: true })).toEqual(["--print=check it", "--effort=high", "--json"]);
+    expect(roundArgs(timerStart({}), { raw: true })).toEqual(["--print=check it", "--raw"]);
+  });
+
+  it("keeps a prompt as one argument, also one that looks like flags, through resumeArgs", () => {
+    for (const print of ["-r", "--resume", "--every 1h --lead x:1 \"it's\"", "fix -r\nand -c", "-x", "  check it\n"]) {
+      expect(args({ print })).toEqual([`--print=${print}`]);
+      expect(resumeArgs(args({ print }))).toEqual([`--print=${print}`]);
+    }
+  });
+});
+
+describe("a round's models", () => {
+  const FILE: Settings = { lead: "file:lead", fallback: "file:fallback", worker: "file:worker", judge: "file:judge" };
+  const ENV = { TACHI_LEAD: "env:lead", TACHI_WORKER: "env:worker" };
+  const typed = { lead: "typed:lead", fallback: "typed:fallback", worker: "typed:worker", judge: "typed:judge" };
+
+  it("are the lead, fallback, worker and judge in that order: the typed one, else the variable's, else the file's", () => {
+    expect(roundModels(timerStart(typed), ENV, FILE)).toEqual(["typed:lead", "typed:fallback", "typed:worker", "typed:judge"]);
+    expect(roundModels(timerStart({}), ENV, FILE)).toEqual(["env:lead", "file:fallback", "env:worker", "file:judge"]);
+    expect(roundModels(timerStart({}), { TACHI_LEAD: "", TACHI_WORKER: "" }, FILE)).toEqual([
+      "file:lead", "file:fallback", "file:worker", "file:judge",
+    ]);
+  });
+
+  it("leave out one that was typed empty, whatever the variable and the file say, and one that nothing names", () => {
+    const none = timerStart({ fallback: "", worker: "", judge: "" });
+    expect(roundModels(none, ENV, FILE)).toEqual(["env:lead", undefined, undefined, undefined]);
+    expect(roundModels(timerStart({}), {}, { lead: "file:lead" })).toEqual(["file:lead", undefined, undefined, undefined]);
+    expect(roundModels(timerStart({}), {}, { lead: "file:lead", fallback: "" })).toEqual(["file:lead", undefined, undefined, undefined]);
+  });
+
+  it("follow a worker changed in the file only when it was not typed", () => {
+    const given = timerStart({ worker: "openai:same" });
+    const read = timerStart({}, { worker: "openai:same" });
+    expect(given.options).toEqual(read.options);
+    const now = (start: StartRow, worker: string) => roundModels(start, {}, { lead: "openai:file", worker });
+    expect(now(given, "openai:same")).toEqual(now(read, "openai:same"));
+    expect(now(given, "ollama:x")).toEqual(["openai:file", undefined, "openai:same", undefined]);
+    expect(now(read, "ollama:x")).toEqual(["openai:file", undefined, "ollama:x", undefined]);
+  });
+
+  it("go by nothing else of the launch: a variable that a launch refuses is not looked at", () => {
+    expect(roundModels(timerStart({}), { TACHI_SCROLL_SPEED: "fast" }, FILE)[0]).toBe("file:lead");
+  });
+});
+
+// Release 13a plan, part 2a, piece 10 (its C2 to C5): what a timer loop's round decides for itself. The seven safety options,
+// as a loop's start row saves them, are the hand-over's. `locked`: what would change a value given in throws.
+const locked = <T>(value: T): T => {
+  if (typeof value === "object" && value !== null) Object.values(value).forEach(locked);
+  return Object.freeze(value);
+};
+const HANDED: SafetyOptions = locked({
+  mode: "never",
+  sandbox: "copy",
+  network: "sites",
+  allowedSites: [{ name: "example.com", port: 443 }],
+  sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+  dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+  timeCounts: "wall",
+});
+
+describe("a round's settings", () => {
+  // What the file says now, each of the seven another way, with entries that are not the loop's.
+  const FILE: Settings = locked({
+    lead: "openai:a",
+    worker: "openai:b",
+    maxTasks: 3,
+    memory: false,
+    mode: "ask",
+    sandbox: "off",
+    network: "on",
+    allowedSites: [{ name: "example.org", port: 8443 }],
+    sandboxLimits: { memory: "1g", cpus: 1, pids: 50 },
+    dangerousCommands: { add: ["npm publish"], off: ["sending files out"] },
+    timeLimitCounts: "working",
+  });
+
+  it("has the loop's seven safety options over the file's, and everything else as the file has it", () => {
+    expect(roundSettings(FILE, HANDED)).toStrictEqual({
+      lead: "openai:a",
+      worker: "openai:b",
+      maxTasks: 3,
+      memory: false,
+      mode: "never",
+      sandbox: "copy",
+      network: "sites",
+      allowedSites: [{ name: "example.com", port: 443 }],
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: { add: ["terraform destroy"], off: ["installing software"] },
+      timeLimitCounts: "wall",
+    });
+  });
+
+  it.each([
+    ["mode", { mode: "project" }, { mode: "project" }],
+    ["sandbox", { sandbox: "live" }, { sandbox: "live" }],
+    ["network", { network: "off" }, { network: "off" }],
+    ["allowed sites", { allowedSites: [{ name: "example.net", port: 80 }] }, { allowedSites: [{ name: "example.net", port: 80 }] }],
+    ["sandbox limits", { sandboxLimits: { memory: null, cpus: 4, pids: null } }, { sandboxLimits: { cpus: 4 } }],
+    ["dangerous-command rules", { dangerousCommands: { add: ["rm"], off: [] } }, { dangerousCommands: { add: ["rm"], off: [] } }],
+    ["how time counts", { timeCounts: "working" }, { timeLimitCounts: "working" }],
+  ] as const)("goes by the hand-over for each of the seven alone: %s", (_, handed, settings) => {
+    const given = { ...HANDED, ...handed } as SafetyOptions;
+    expect(roundSettings(FILE, given)).toStrictEqual({ ...roundSettings(FILE, HANDED), ...settings });
+  });
+
+  it("gives them where the file names none of them", () => {
+    expect(roundSettings({}, HANDED)).toStrictEqual({
+      mode: "never",
+      sandbox: "copy",
+      network: "sites",
+      allowedSites: HANDED.allowedSites,
+      sandboxLimits: { memory: "4g", cpus: 2, pids: 100 },
+      dangerousCommands: HANDED.dangerousCommands,
+      timeLimitCounts: "wall",
+    });
+  });
+
+  it("takes the file's entry away where the loop had none, and leaves the file's settings themselves as they were", () => {
+    const file = structuredClone(FILE);
+    const settings = roundSettings(file, locked({ ...HANDED, sandboxLimits: null, dangerousCommands: null }));
+    expect(settings).not.toHaveProperty("sandboxLimits");
+    expect(settings).not.toHaveProperty("dangerousCommands");
+    expect(settings.lead).toBe("openai:a");
+    expect(file).toStrictEqual(FILE);
+  });
+
+  // The whole way: what the loop's launch saved, read by a round over today's file, by the code every launch reads it with.
+  const saved = (settings: Settings) => {
+    const flags = { print: "fix it", every: "30m" };
+    return savedOptions(resolve(flags, {}, { lead: "openai:a", ...settings }), "openai:a", { lead: "openai:a", ...settings });
+  };
+
+  it("has the memory limit alone where the loop had only that, though the file now sets all three", () => {
+    expect(roundSettings(FILE, saved({ sandboxLimits: { memory: "4g" } })).sandboxLimits).toStrictEqual({ memory: "4g" });
+    expect(roundSettings(FILE, saved({ sandboxLimits: { cpus: 2 } })).sandboxLimits).toStrictEqual({ cpus: 2 });
+    expect(roundSettings(FILE, saved({ sandboxLimits: { pids: 100 } })).sandboxLimits).toStrictEqual({ pids: 100 });
+  });
+
+  it("keeps an empty list of allowed sites and dangerous-command rules switched off as they were", () => {
+    const settings = roundSettings(FILE, saved({ allowedSites: [], dangerousCommands: { add: [], off: ["installing software"] } }));
+    expect(settings.allowedSites).toStrictEqual([]);
+    expect(settings.dangerousCommands).toStrictEqual({ add: [], off: ["installing software"] });
+  });
+
+  it("comes out of an ordinary launch's reading as the loop had it, the round passing no flag for it", () => {
+    for (const loop of [saved({}), saved({ mode: "project", sandbox: "live", network: "on", timeLimitCounts: "working" })]) {
+      const settings = roundSettings(FILE, loop);
+      const options = resolve({ print: "fix it" }, {}, settings);
+      const { mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts } = loop;
+      expect(savedOptions(options, "openai:a", settings)).toMatchObject({
+        mode, sandbox, network, allowedSites, sandboxLimits, dangerousCommands, timeCounts,
+      });
+    }
+  });
+});
+
+describe("a round's limits", () => {
+  it("are the three handed over, one that is none left out", () => {
+    expect(roundLimits({ limits: { time: 60_000, requests: 5, cost: 200 }, rounds: false }).limits).toStrictEqual({ time: 60_000, requests: 5, cost: 200 });
+    expect(roundLimits({ limits: { time: null, requests: 5, cost: null }, rounds: true }).limits).toStrictEqual({ requests: 5 });
+    expect(roundLimits({ limits: { time: 60_000, requests: null, cost: 200 }, rounds: true }).limits).toStrictEqual({ time: 60_000, cost: 200 });
+    expect(roundLimits({ limits: { time: null, requests: null, cost: null }, rounds: true }).limits).toStrictEqual({});
+  });
+
+  // A "no" passed on as a value would count as a limit (loopRules.ts).
+  it("refuse a local model under the cost limit alone, and not when the loop has a rounds limit", () => {
+    const limits = { time: null, requests: null, cost: 200 };
+    const refusal = (rounds: boolean) => {
+      const round = roundLimits({ limits, rounds });
+      return costAloneRefusal(round.limits, round.rounds, ["openai:a", undefined, "ollama:x"]);
+    };
+    expect(refusal(false)).toBe(costAlone("--max-cost", "ollama:x"));
+    expect(refusal(true)).toBeUndefined();
+  });
+});
+
+// The approved lines with the whole loop's figures, though the round's budget has only its share (answers.md item 178 (b)).
+describe("a round's figures as the user reads them", () => {
+  const CENT = UNITS_PER_DOLLAR / 100;
+  const SECOND = 1000;
+  const BEFORE = { requests: 4, units: 4 * CENT, unknown: 0, time: 7 * SECOND + 600, counted: [] };
+  // A round's budget with this share of the loop's limits.
+  const share = (limits: { time?: number; requests?: number; cost?: number }, counts: "wall" | "working" = "wall") => {
+    let now = 0;
+    const budget = new Budget({ limits, counts, now: () => now, setTimer: () => 0, clearTimer: () => {} });
+    return { budget, at: (ms: number) => void (now = ms) };
+  };
+
+  it("say the loop's request limit, all used", () => {
+    const { budget } = share({ requests: 1 });
+    budget.takeRequest();
+    const s = loopFigures(budget.snapshot(), BEFORE);
+    expect(limitLine("requests", s, "wall", true)).toBe("The request limit ran out: 5 of 5 requests.");
+    expect(budgetLines(s, "wall")[1]).toBe("Requests: 5 of 5, 0 left");
+    expect(budget.snapshot().requests).toEqual({ used: 1, max: 1 }); // the budget keeps its share
+  });
+
+  it("say the loop's cost limit, passed by the last charge", () => {
+    const { budget } = share({ cost: CENT });
+    budget.settle({ units: 2 * CENT });
+    const s = loopFigures(budget.snapshot(), BEFORE);
+    expect(limitLine("cost", s, "wall", true)).toBe("The cost limit ran out: $0.06 of $0.05.");
+    expect(budgetLines(s, "wall")[2]).toBe("Cost: $0.06 confirmed of $0.05, $0.00 left");
+  });
+
+  it.each([["wall", "wall-clock time"], ["working", "working time"]] as const)("say the loop's time limit: %s", (counts, words) => {
+    const { budget, at } = share({ time: 4 * SECOND + 400 }, counts);
+    budget.turn();
+    at(4 * SECOND + 400);
+    const s = loopFigures(budget.snapshot(), BEFORE);
+    expect(limitLine("time", s, counts, true)).toBe(`The time limit ran out: 12s of 12s (${words}).`);
+    expect(budgetLines(s, counts)[0]).toBe(`Time: 12s of 12s, 0s left (${words})`);
+  });
+
+  it("add up what was used where the loop has no limit, with what was not reported", () => {
+    const { budget } = share({});
+    budget.takeRequest();
+    budget.settle("unknown");
+    const before = { requests: 2, units: 5 * CENT, unknown: 1, time: 120 * SECOND, counted: [{ id: "t1", units: 3 * CENT }] };
+    expect(budgetLines(loopFigures(budget.snapshot(), before), "wall")).toEqual([
+      "Time: 2m, no limit (wall-clock time)",
+      "Requests: 3, no limit",
+      "Cost: $0.05 confirmed, no limit, and 2 requests whose charge was not reported, with $0.03 counted for t1, whose cost was not reported",
+    ]);
+  });
+
+  it("keep the round's own sums set aside, and its own lost ones after those before it", () => {
+    const { budget } = share({ time: 60 * SECOND, cost: 6 * CENT });
+    const lost = budget.startClaude("t2", "key");
+    if ("refused" in lost) throw new Error("refused");
+    lost.end("lost");
+    budget.set("cost", 10 * CENT);
+    budget.startClaude("t3", "key");
+    const s = loopFigures(budget.snapshot(), { ...BEFORE, counted: [{ id: "t1", units: CENT }] });
+    expect(s.counted).toEqual([{ id: "t1", units: CENT }, { id: "t2", units: 6 * CENT }]);
+    expect(s.aside).toEqual([{ id: "t3", units: 4 * CENT }]);
+  });
+});
+
+describe("a round's prompt", () => {
+  it("is the user's text alone when no note was left", () => {
+    expect(roundPrompt("check the issues", null)).toBe("check the issues");
+  });
+
+  it("has the note as a second part marked as Tachikoma's, the user's left as it is", () => {
+    expect(roundPrompt("/triage new\nones ", "issue 12 is open")).toStrictEqual([
+      { type: "text", text: "/triage new\nones " },
+      { type: "text", text: noteBefore("issue 12 is open"), from: "note" },
+    ]);
+  });
+
+  it("escapes the note", () => {
+    const [, note] = roundPrompt("go", "a\u001b[2J\u202eb") as { text: string }[];
+    expect(note!.text).toBe(noteBefore(visible("a\u001b[2J\u202eb")));
+    expect(note!.text).not.toMatch(/[\u001b\u202e]/);
+  });
+});
+
+describe("a round's ending", () => {
+  type Given = Parameters<typeof roundEnding>[0];
+  const NOTHING: Given = { blocked: undefined, pressed: false, limit: undefined, failed: false, stuck: undefined };
+
+  // C4's order: what each step is known by, and the ending it gives.
+  const STEPS: [string, Partial<Given>, ReturnType<typeof roundEnding>][] = [
+    ["its record could not be written", { blocked: "notWritten" }, { how: "notWritten" }],
+    ["its loop's process went away", { blocked: "loopGone" }, { how: "loopGone" }],
+    ["the user stopped it", { pressed: true }, { how: "stopped" }],
+    ["a limit", { limit: "requests" }, { how: "requests" }],
+    ["a free request", { blocked: "free" }, { how: "free" }],
+    ["a request failed", { failed: true }, { how: "failed" }],
+    ["stuck", { stuck: "no network" }, { how: "stuck", reason: "no network" }],
+    ["none of these", {}, { how: "finished" }],
+  ];
+
+  it.each(STEPS)("is by itself: %s", (_, given, ending) => {
+    expect(roundEnding({ ...NOTHING, ...given })).toStrictEqual(ending);
+  });
+
+  // The ledger holds one reason, so of two that are both its own the pair cannot be met.
+  const pairs = STEPS.flatMap((first, i) =>
+    STEPS.slice(i + 1, -1)
+      .filter(([, given]) => !("blocked" in first[1] && "blocked" in given))
+      .map((then) => [first[0], then[0], { ...then[1], ...first[1] }, first[2]] as const),
+  );
+  it.each(pairs)("is the first of two: %s, before %s", (_, _then, given, ending) => {
+    expect(roundEnding({ ...NOTHING, ...given })).toStrictEqual(ending);
+  });
+
+  it("names the limit, money set aside being the cost limit and an unreported charge no free request", () => {
+    const of = (limit: Given["limit"]) => roundEnding({ ...NOTHING, limit }).how;
+    expect(of("time")).toBe("time");
+    expect(of("cost")).toBe("cost");
+    expect(of("aside")).toBe("cost");
+    expect(of("unknown")).toBe("unknown");
+  });
+
+  // A real budget and ledger, and the limit known as the launch knows it: from the budget's own report.
+  const spending = (limits: { requests?: number; cost?: number }) => {
+    const budget = new Budget({ limits });
+    let limit: Given["limit"];
+    budget.onHit((reason) => (limit ??= reason));
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => limits });
+    ledger.ready();
+    return { budget, ledger, how: () => roundEnding({ ...NOTHING, blocked: ledger.blocked, limit }).how };
+  };
+
+  it("is finished when its last allowed request was answered and nothing refused, and that limit once one was", () => {
+    const { budget, how } = spending({ requests: 1 });
+    budget.takeRequest();
+    expect(budget.snapshot().blocked).toBe("requests"); // it stands at nothing
+    expect(how()).toBe("finished");
+    expect(() => budget.takeRequest()).toThrow(); // as it shut down
+    expect(how()).toBe("requests");
+  });
+
+  it("is a free request when one cost nothing as it shut down", () => {
+    const { ledger, how } = spending({ cost: 200 });
+    ledger.settled(ledger.sent(false), [{ units: 3 }]);
+    expect(how()).toBe("finished");
+    ledger.settled(ledger.sent(false), [{ units: 0 }]);
+    expect(how()).toBe("free");
+  });
+});
+
+// The owner is a stand-in, as a real one keeps its lock until the process ends; the ledger, the stop and the lines are real.
+describe("a round's end", () => {
+  type Given = Partial<Pick<Parameters<typeof roundEnd>[0], "pressed" | "limit" | "failed" | "stuck">> & {
+    blocked?: Exclude<BlockedFor, "notReady" | "notSaved">;
+    refused?: boolean; // a request the ledger refused was printed
+    lost?: string; // why its last row could not be written
+  };
+  // Ends a round. `did`: all that was done, in order.
+  const ending = async (given: Given = {}) => {
+    const { blocked, refused, lost, ...rest } = given;
+    const did: unknown[] = [];
+    const lines = loopLines((line) => did.push(line));
+    const ledger = new Ledger({ add: () => {}, time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    if (blocked) ledger.block(blocked, "disk full");
+    if (refused) {
+      try {
+        ledger.mayStart();
+      } catch (err) {
+        lines.heard((err as Error).message);
+      }
+    }
+    await roundEnd({
+      pressed: false, limit: undefined, failed: false, stuck: undefined, ...rest,
+      ledger,
+      lines,
+      leaving: () => did.push("leaving"),
+      owner: {
+        ended: (how, reason) => did.push(reason === undefined ? { told: how } : { told: how, reason }),
+        async finish() {
+          did.push("finish");
+          return lost === undefined ? "written" : { notWritten: lost };
+        },
+      },
+    });
+    return did;
+  };
+  const W21 = recordNotWritten("disk full");
+  const GONE = "The round stopped: the process running its loop has ended. Nothing more is spent.";
+
+  it("says nothing for a round that finished, failed, was stuck, was stopped or met a limit", async () => {
+    expect(await ending()).toEqual([{ told: "finished" }, "leaving", "finish"]);
+    expect(await ending({ failed: true })).toEqual([{ told: "failed" }, "leaving", "finish"]);
+    expect(await ending({ stuck: "no network" })).toEqual([{ told: "stuck", reason: "no network" }, "leaving", "finish"]);
+    expect(await ending({ pressed: true })).toEqual([{ told: "stopped" }, "leaving", "finish"]);
+    expect(await ending({ limit: "aside" })).toEqual([{ told: "cost" }, "leaving", "finish"]);
+  });
+
+  it("gives the ending, says the ledger's line, marks that it is leaving, then finishes", async () => {
+    expect(await ending({ blocked: "free" })).toEqual([{ told: "free" }, FREE_REQUEST, "leaving", "finish"]);
+    expect(await ending({ blocked: "loopGone" })).toEqual([{ told: "loopGone" }, GONE, "leaving", "finish"]);
+  });
+
+  it("does not say the ledger's line again after a refused request said it", async () => {
+    expect(await ending({ blocked: "free", refused: true })).toEqual([{ told: "free" }, "leaving", "finish"]);
+    expect(await ending({ blocked: "loopGone", refused: true })).toEqual([{ told: "loopGone" }, "leaving", "finish"]);
+    expect(await ending({ blocked: "notWritten", refused: true })).toEqual([{ told: "notWritten" }, "leaving", "finish"]);
+  });
+
+  it("does not say the ledger's line when something else decided the ending", async () => {
+    expect(await ending({ blocked: "free", pressed: true })).toEqual([{ told: "stopped" }, "leaving", "finish"]);
+  });
+
+  it("ends as not written after a row that failed once, though its last row is written, W21 with that error", async () => {
+    expect(await ending({ blocked: "notWritten" })).toEqual([{ told: "notWritten" }, W21, "leaving", "finish"]);
+    expect(await ending({ blocked: "notWritten", pressed: true })).toEqual([{ told: "notWritten" }, W21, "leaving", "finish"]);
+  });
+
+  it("says W21 when only its last row could not be written, whatever the ending was", async () => {
+    expect(await ending({ lost: "disk full" })).toEqual([{ told: "finished" }, "leaving", "finish", W21]);
+    expect(await ending({ blocked: "free", lost: "disk full" })).toEqual([{ told: "free" }, FREE_REQUEST, "leaving", "finish", W21]);
+    expect(await ending({ pressed: true, lost: "disk full" })).toEqual([{ told: "stopped" }, "leaving", "finish", W21]);
+    expect(await ending({ blocked: "loopGone", lost: "disk full" })).toEqual([{ told: "loopGone" }, GONE, "leaving", "finish", W21]);
+  });
+
+  it("says W21 once, with the first error, when the ledger and the last row both failed, with one error or two", async () => {
+    for (const lost of ["disk full", "no such file"]) {
+      expect(await ending({ blocked: "notWritten", lost })).toEqual([{ told: "notWritten" }, W21, "leaving", "finish"]);
+      expect(await ending({ blocked: "notWritten", refused: true, lost })).toEqual([{ told: "notWritten" }, "leaving", "finish"]);
+    }
+  });
+});
+
+describe("a round's chosen wait", () => {
+  const ledgerAt = (time: number, stop = () => {}) => {
+    const ledger = new Ledger({ add: () => {}, time: () => time, stop, limits: () => ({}) });
+    ledger.ready();
+    return ledger;
+  };
+  const MINUTE = 60_000;
+
+  it("is written to the round's record with its note, the last one chosen standing", async () => {
+    const loops = tempDir("tachi-round-wait-");
+    createRecord(loops, "loop-1", {
+      row: "handed", id: "round-1", prompt: "go", range: { shortest: 10 * MINUTE, longest: 120 * MINUTE }, rounds: true,
+      limits: { time: null, requests: null, cost: null }, before: { requests: 0, units: 0, unknown: 0, time: 0, counted: [] },
+      deadline: null, note: null, options: HANDED,
+    });
+    const folder = roundFolder(loops, "loop-1", "round-1");
+    addRow(folder, { row: "began", pid: 1, time: 0 });
+    const tool = nextWaitTool(10 * MINUTE, 120 * MINUTE, storeWait(ledgerAt(5000), (row) => addRow(folder, row)));
+    await tool.run({ wait: "45m", note: "issue 12 is open" }, await tempContext());
+    expect(readRound(folder)).toMatchObject({ wait: { wait: 45 * MINUTE, note: "issue 12 is open" }, used: { time: 5000 } });
+    await tool.run({ wait: "1h" }, await tempContext());
+    expect(readRound(folder)).toMatchObject({ wait: { wait: 60 * MINUTE, note: null } });
+  });
+
+  it("that cannot be written once blocks the ledger with the error, throws nothing, and ends the round as not written", async () => {
+    const stop = vi.fn();
+    const ledger = ledgerAt(0, stop);
+    let fails = 1;
+    const add = vi.fn(() => {
+      if (fails-- > 0) throw new Error("disk full");
+    });
+    const store = storeWait(ledger, add);
+    expect(() => store({ wait: MINUTE, note: null })).not.toThrow();
+    expect(ledger.blocked).toBe("notWritten");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(() => ledger.mayStart()).toThrow(recordNotWritten("disk full"));
+    const did: unknown[] = [];
+    await roundEnd({
+      pressed: false, limit: undefined, failed: false, stuck: undefined, ledger, leaving: () => {},
+      lines: loopLines((line) => did.push(line)),
+      owner: { ended: (how) => did.push({ told: how }), finish: async () => "written" },
+    });
+    expect(did).toEqual([{ told: "notWritten" }, recordNotWritten("disk full")]);
   });
 });
 
@@ -2884,6 +4734,21 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
       expect(o.conversation.transcript!.failed).not.toBeNull();
       expect(read(blocked)).toBe("not a folder");
     });
+
+    // Release 13a plan, step 14: a loop does not start without its session's lock, so whether it was taken is said.
+    it("says whether the session's lock was taken", () => {
+      const o = newSaved(dir, { ...begin, ...recorded, id: "fresh-locked", print: true });
+      onTestFinished(o.release);
+      expect([o.locked, o.conversation.transcript!.failed]).toEqual([true, null]);
+      writeFileSync(path.join(dir, "fresh-held.lock"), String(process.ppid)); // running, and not this process
+      const other = newSaved(dir, { ...begin, ...recorded, id: "fresh-held", print: true });
+      onTestFinished(other.release);
+      expect([other.locked, other.conversation.transcript!.failed]).toEqual([false, null]);
+      const blocked = path.join(folder(), "sessions");
+      writeFileSync(blocked, "not a folder");
+      const unsaved = newSaved(blocked, { ...begin, ...recorded, id: "fresh", print: true });
+      expect([unsaved.locked, unsaved.conversation.transcript!.failed]).toEqual([false, expect.any(String)]);
+    });
   });
 
   // Release 8a plan, Task 7: the window's session, which /clear, /resume and /branch switch. Its lost lines are handed
@@ -3010,6 +4875,571 @@ describe("saved sessions at launch", { timeout: 15_000 }, () => {
     });
   });
 
+  // Release 13a plan, step 14 (R4): a session with a loop record is opened only under the loop's lock, which the loop's
+  // process, its resume and tachi review take too. The other process is tests/core/loopLock-child.ts, a real one.
+  describe("a loop's session", { timeout: 30_000 }, () => {
+    let loops: string;
+    beforeAll(() => {
+      loops = loopsDir(top, path.join(top, "data", "tachikoma"));
+    });
+    // A saved session that belongs to a loop: its record is there, whatever it says.
+    const looped = (id: string, lines: object[] = talk(id, "one")) => {
+      mkdirSync(recordFolder(loops, id), { recursive: true });
+      writeFileSync(recordFile(recordFolder(loops, id)), "");
+      return saved(dir, id, lines);
+    };
+    // A second process that tries the loop's lock once: "took", "busy" or "missing". It holds a lock it took until it is
+    // ended, at the test's end at the latest.
+    const other = async (mode: "take" | "make", id: string, what?: Holder["what"]) => {
+      const go = path.join(folder(), "go");
+      writeFileSync(go, "");
+      const args = [path.resolve("tests/core/loopLock-child.ts"), mode, lockFolder(loops, id), go, ...(what ? [what] : [])];
+      const child = spawn(process.execPath, ["--import", "tsx", ...args], { stdio: ["pipe", "pipe", "inherit"] });
+      const closed = new Promise<void>((resolve) => child.on("close", () => resolve()));
+      const end = async () => {
+        child.kill("SIGKILL");
+        await closed;
+      };
+      onTestFinished(end);
+      let out = "";
+      const answer = await new Promise<string>((resolve, reject) => {
+        child.stdout.on("data", (d) => {
+          const said = /^ready\r?\n(\w+)\r?\n/.exec((out += d));
+          if (said) resolve(said[1]!);
+        });
+        void closed.then(() => reject(new Error(`the helper ended after saying "${out}"`)));
+      });
+      return { answer, pid: child.pid!, end };
+    };
+    // What a second process's try is told, the lock let go again.
+    const tried = async (id: string) => {
+      const { answer, end } = await other("take", id);
+      await end();
+      return answer;
+    };
+    const note = (id: string) => read(path.join(lockFolder(loops, id), "holder.json"));
+    // The session's own lock held by another process, as a file holding a running process's id that is not this one.
+    const held = (id: string) => writeFileSync(path.join(dir, `${id}.lock`), String(process.ppid));
+    const must = <T extends object>(got: T | { problem: string }): T => {
+      if ("problem" in got) throw new Error(got.problem);
+      return got;
+    };
+    const window = (open?: Opened) => new WindowSessions(dir, { project: top, version: "0.8.0", tools: () => tools }, SAVED, open);
+
+    it("is refused while another process holds the loop's lock, naming it, with nothing opened, mended or copied; then opens", async () => {
+      const file = looped("lp-busy");
+      appendFileSync(file, '{"t":"mess');
+      const before = [readdirSync(dir).sort(), read(file)];
+      const holder = await other("make", "lp-busy", "a running loop");
+      expect(holder.answer).toBe("took");
+      const problem = `That session belongs to a loop that is in use by process ${holder.pid} (a running loop).`;
+      expect(openSaved(dir, "lp-busy", { fork: false })).toEqual({ problem });
+      expect(window().resume("lp-busy", (lead) => lead)).toEqual({ problem });
+      expect([readdirSync(dir).sort(), read(file)]).toEqual(before);
+      await holder.end();
+      const s = must(openSaved(dir, "lp-busy", { fork: false }));
+      onTestFinished(s.release);
+      expect([s.id, s.copied]).toEqual(["lp-busy", false]);
+    });
+
+    it("says another process has the loop when its holder left no note, before it tries the session's own lock", async () => {
+      looped("lp-order");
+      mkdirSync(path.join(dir, `lp-order.lock.${process.pid}`)); // the session's lock could not be taken
+      expect((await other("make", "lp-order")).answer).toBe("took");
+      expect(openSaved(dir, "lp-order", { fork: false })).toEqual({
+        problem: "That session belongs to a loop that is in use by another Tachikoma process.",
+      });
+    });
+
+    it("holds the loop's lock and says so in its note until it is let go, then empties the note, once only", async () => {
+      looped("lp-free");
+      const s = must(openSaved(dir, "lp-free", { fork: false }));
+      onTestFinished(s.release);
+      expect(readHolder(lockFolder(loops, "lp-free"))).toEqual({ pid: process.pid, what: "an open session" });
+      expect(await tried("lp-free")).toBe("busy");
+      s.release();
+      expect(note("lp-free")).toBe("{}");
+      const next = openSession(dir, "lp-free"); // the session's own lock let go too
+      expect(next).not.toBeNull();
+      next!.release();
+      const later = await other("take", "lp-free", "a review");
+      expect(later.answer).toBe("took");
+      s.release();
+      expect(readHolder(lockFolder(loops, "lp-free"))).toEqual({ pid: later.pid, what: "a review" });
+    });
+
+    it.each(["/clear", "/resume", "/branch", "close"])("is let go with its loop at the window's %s", async (how) => {
+      const id = `lp-w${how.slice(1)}`;
+      looped(id);
+      saved(dir, `${id}-next`, talk(`${id}-next`, "two"));
+      const w = window();
+      w.switched(must(w.resume(id, (lead) => lead)));
+      onTestFinished(() => w.release());
+      expect(await tried(id)).toBe("busy");
+      if (how === "/clear") w.switched(w.fresh("fake:a", { system: "Fresh prompt.", date: "2026-12-22" }));
+      else if (how === "/resume") w.switched(must(w.resume(`${id}-next`, (lead) => lead)));
+      else if (how === "/branch") w.switched(must(w.branch(id, "fake:a", "side")));
+      else w.release();
+      expect(note(id)).toBe("{}");
+      expect(await tried(id)).toBe("took");
+    });
+
+    // The next process to take the loop then finds the session free, and has its own note left alone.
+    it("lets its own lock go first, then empties the loop's note, then lets the loop go", () => {
+      looped("lp-letgo");
+      const s = must(openSaved(dir, "lp-letgo", { fork: false }));
+      onTestFinished(s.release);
+      const seen: unknown[] = [];
+      calls.rename = (to) => {
+        if (to !== path.join(lockFolder(loops, "lp-letgo"), "holder.json")) return;
+        const loop = take(lockFolder(loops, "lp-letgo"));
+        seen.push([existsSync(path.join(dir, "lp-letgo.lock")), typeof loop === "string" ? loop : "free"]);
+        if (typeof loop !== "string") loop.release();
+      };
+      onTestFinished(() => void (calls.rename = () => {}));
+      s.release();
+      expect(seen).toEqual([[false, "busy"]]); // the note emptied once, the session free by then and the loop still held
+      expect(note("lp-letgo")).toBe("{}");
+    });
+
+    it("is let go with its loop when /resume throws after opening it, so a second try in the window opens it", async () => {
+      looped("lp-lead");
+      const w = window();
+      expect(() =>
+        w.resume("lp-lead", () => {
+          throw new Error("no lead");
+        }),
+      ).toThrow("no lead");
+      expect(readdirSync(dir)).not.toContain("lp-lead.lock");
+      expect(note("lp-lead")).toBe("{}");
+      expect(await tried("lp-lead")).toBe("took");
+      const next = must(w.resume("lp-lead", (lead) => lead));
+      onTestFinished(next.release);
+      expect(next.conversation.id).toBe("lp-lead");
+    });
+
+    it("leaves no copy's lock held when /branch throws after making the copy", () => {
+      saved(dir, "lp-branchthrows", talk("lp-branchthrows", "one"));
+      const locks = () => readdirSync(dir).filter((name) => name.endsWith(".lock"));
+      const before = locks();
+      const tools = () => {
+        throw new Error("no tools");
+      };
+      const w = new WindowSessions(dir, { project: top, version: "0.8.0", tools }, SAVED);
+      expect(() => w.branch("lp-branchthrows", "fake:a", "side")).toThrow("no tools");
+      expect(locks()).toEqual(before);
+    });
+
+    // The copy is a session of its own, which belongs to no loop.
+    it("is opened as a copy when only its own lock is held, the loop's let go", async () => {
+      looped("lp-copy");
+      held("lp-copy");
+      const s = must(openSaved(dir, "lp-copy", { fork: false }));
+      onTestFinished(s.release);
+      expect(s.copied).toBe(true);
+      expect(note("lp-copy")).toBe("{}");
+      expect(await tried("lp-copy")).toBe("took");
+    });
+
+    it("is refused to the loop's own resume, with no copy made, when its own lock is held", async () => {
+      const file = looped("lp-only");
+      appendFileSync(file, '{"t":"mess');
+      held("lp-only");
+      const before = [readdirSync(dir).sort(), read(file)];
+      expect(openSaved(dir, "lp-only", { fork: false, loop: "my loop" })).toEqual({
+        problem: "Loop my loop cannot be carried on now: its saved session is open in another Tachikoma process.",
+      });
+      expect([readdirSync(dir).sort(), read(file)]).toEqual(before);
+      expect(await tried("lp-only")).toBe("missing"); // the loop's lock is the resume's own to take
+    });
+
+    it("opens for the loop's own resume, mended, under the loop's lock that process holds, which stays its own", async () => {
+      const file = looped("lp-own");
+      appendFileSync(file, '{"t":"mess');
+      const lock = makeAndTake(lockFolder(loops, "lp-own")) as OsLock;
+      onTestFinished(lock.release);
+      writeHolder(lockFolder(loops, "lp-own"), "a running loop");
+      const s = must(openSaved(dir, "lp-own", { fork: false, loop: "lp-own" }));
+      onTestFinished(s.release);
+      expect([s.id, s.copied]).toEqual(["lp-own", false]);
+      expect(read(file)).toMatch(/"mess\n\{"t":"cut-short","at":"[^"]*"\}\n$/);
+      s.release();
+      expect(readHolder(lockFolder(loops, "lp-own"))).toEqual({ pid: process.pid, what: "a running loop" });
+      expect(await tried("lp-own")).toBe("busy");
+    });
+
+    describe("a failed opening lets the loop go", () => {
+      const letGo = async (id: string) => {
+        expect(note(id)).toBe("{}");
+        expect(await tried(id)).toBe("took");
+      };
+
+      it("when the session cannot be read", async () => {
+        const file = looped("lp-unread");
+        writeFileSync(file, `not a start line\n${JSON.stringify(message(prompt("one")))}\n`);
+        const problem = `${file} could not be read as a session (its first line is missing or damaged).`;
+        expect(openSaved(dir, "lp-unread", { fork: false })).toEqual({ problem });
+        expect(readdirSync(dir)).not.toContain("lp-unread.lock");
+        await letGo("lp-unread");
+      });
+
+      it("when the session's own lock cannot be taken, its file's place being unusable", async () => {
+        const file = looped("lp-place");
+        mkdirSync(path.join(dir, `lp-place.lock.${process.pid}`));
+        const { problem } = openSaved(dir, "lp-place", { fork: false }) as { problem: string };
+        expect(problem.startsWith(`${file} could not be read as a session (E`)).toBe(true);
+        await letGo("lp-place");
+      });
+
+      it("when its own lock is held and the copy cannot be made", async () => {
+        const file = looped("lp-nocopy");
+        held("lp-nocopy");
+        const lock = openSession(dir, "lp-nocopy-2");
+        onTestFinished(() => lock?.release());
+        const problem = `${file} could not be copied (its lock could not be taken).`;
+        expect(openSaved(dir, "lp-nocopy", { fork: false, copy: "lp-nocopy-2" })).toEqual({ problem });
+        await letGo("lp-nocopy");
+      });
+
+      it("when it throws", async () => {
+        looped("lp-throws");
+        const mend = vi.spyOn(Transcript.prototype, "mend").mockImplementation(() => {
+          throw new Error("no memory left");
+        });
+        onTestFinished(() => mend.mockRestore());
+        expect(() => openSaved(dir, "lp-throws", { fork: false })).toThrow("no memory left");
+        expect(readdirSync(dir)).not.toContain("lp-throws.lock");
+        await letGo("lp-throws");
+      });
+    });
+
+    it("is not opened when the loop's lock cannot be tried, saying why, its own lock not taken", () => {
+      const file = looped("lp-badlock");
+      mkdirSync(path.join(lockFolder(loops, "lp-badlock"), "use.lock"), { recursive: true });
+      expect(openSaved(dir, "lp-badlock", { fork: false })).toEqual({
+        problem: `${file} could not be read as a session (unable to open database file).`,
+      });
+      expect(readdirSync(dir).filter((name) => name.startsWith("lp-badlock"))).toEqual(["lp-badlock.jsonl"]);
+    });
+
+    // An interrupted restore of a loop's session, with a swap in flight whose leftover the clean-up of its fork removes.
+    const restoring = async (id: string) => {
+      const ctx = await tempContext();
+      const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+      const own = path.join(dir, id, RESTORES, "r1");
+      const line = { t: "restoring", at, id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder: own };
+      looped(id, [start(id), message(prompt("one")), message(said("Done.")), message(prompt("two")), line]);
+      writeFileSync(staged, "new");
+      mkdirSync(own, { recursive: true });
+      writeFileSync(path.join(own, "in-flight.jsonl"), `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+      return { staged, o: { dir, place: "off", workspace: ctx.workspace, original: id } };
+    };
+
+    it.each([
+      ["--fork-session", { lock: true }],
+      ["/branch", {}],
+    ])("is copied by %s whoever holds its loop, its leftovers cleared only under the loop's lock", async (_, more) => {
+      const id = "lock" in more ? "lp-fork" : "lp-branch";
+      const { staged, o } = await restoring(id);
+      const holder = await other("make", id, "a running loop");
+      const s = must(openSaved(dir, id, { fork: true }));
+      const fork = resumed(s, { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+      onTestFinished(fork.release);
+      expect([s.id === id, s.copied]).toEqual([false, false]);
+      await tidyOpened(fork, { ...o, ...more })!.ended;
+      expect(existsSync(staged)).toBe(true);
+      await holder.end();
+      // While it runs, the loop is held.
+      const unstage = o.workspace.unstage.bind(o.workspace);
+      let during: string | undefined;
+      o.workspace.unstage = async (...args) => {
+        during = await tried(id);
+        return unstage(...args);
+      };
+      await tidyOpened(fork, { ...o, ...more })!.ended;
+      expect([during, existsSync(staged)]).toEqual(["busy", false]);
+      expect(await tried(id)).toBe("took");
+    });
+
+    it("has its loop let go by a fork's clean-up that finds the session's own lock held", async () => {
+      const { staged, o } = await restoring("lp-tidyheld");
+      held("lp-tidyheld");
+      const fork = resumed(must(openSaved(dir, "lp-tidyheld", { fork: true })), { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+      onTestFinished(fork.release);
+      await tidyOpened(fork, { ...o, lock: true })!.ended;
+      expect(existsSync(staged)).toBe(true);
+      expect(await tried("lp-tidyheld")).toBe("took"); // its lock's file is there: the loop's was tried first
+    });
+
+    // Then it may be a loop's, so it is not taken for one that is not.
+    describe("when the system will not say whether a loop's record is there", () => {
+      const why = "EPERM: operation not permitted, stat";
+      const unsaid = (id: string) => {
+        calls.stat = (file) => {
+          if (file.endsWith(path.join(id, "record.jsonl"))) throw new Error(why);
+        };
+        onTestFinished(() => void (calls.stat = () => {}));
+      };
+
+      it("is not opened, saying why, with nothing locked or copied", () => {
+        const file = looped("lp-unsaid");
+        const before = readdirSync(dir).sort();
+        unsaid("lp-unsaid");
+        expect(openSaved(dir, "lp-unsaid", { fork: false })).toEqual({ problem: `${file} could not be read as a session (${why}).` });
+        expect(readdirSync(dir).sort()).toEqual(before);
+        expect(existsSync(lockFolder(loops, "lp-unsaid"))).toBe(false);
+      });
+
+      it("is kept by the sweep, which says so", () => {
+        const data = folder();
+        const own = path.join(data, "sessions", "project");
+        mkdirSync(own, { recursive: true });
+        const file = saved(own, "lp-unswept", talk("lp-unswept", "one"), 31);
+        unsaid("lp-unswept");
+        expect(sweep(data, 30, new Date())).toEqual([`An old session could not be deleted: ${file} (${why}).`]);
+        expect(readdirSync(own)).toEqual(["lp-unswept.jsonl"]);
+      });
+
+      it.each([
+        ["--fork-session", { lock: true }],
+        ["/branch", {}],
+      ])("keeps its leftovers from the clean-up of a copy %s made", async (_, more) => {
+        const id = "lock" in more ? "lp-unsaidfork" : "lp-unsaidbranch";
+        const { staged, o } = await restoring(id);
+        const fork = resumed(must(openSaved(dir, id, { fork: true })), { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+        onTestFinished(fork.release);
+        unsaid(id);
+        await tidyOpened(fork, { ...o, ...more })!.ended;
+        expect(existsSync(staged)).toBe(true);
+      });
+    });
+
+    // Release 13a, piece 34 of the plan of its part 2b: as when the folder was moved to another disk by a link, and that disk is
+    // not connected for now. The session may then be a loop's, so it is not taken for one that is not.
+    describe.each([
+      ["the folder of loops", (data: string) => path.join(data, "loops")],
+      ["the project's folder of loops", (data: string) => path.join(data, "loops", "project")],
+    ])("when %s is a link whose place is away", (_what, at) => {
+      // A data folder of its own, with a saved session of a loop, and the link; `back` brings the link's place back.
+      const world = (lines: object[] = talk("lp-away", "one")) => {
+        const data = folder();
+        const [own, its] = [path.join(data, "sessions", "project"), recordFolder(path.join(data, "loops", "project"), "lp-away")];
+        for (const f of [own, its]) mkdirSync(f, { recursive: true });
+        writeFileSync(recordFile(its), "");
+        const file = saved(own, "lp-away", lines);
+        const [link, there, away] = [at(data), path.join(data, "there"), path.join(data, "away")];
+        renameSync(link, away);
+        symlinkSync(there, link, "junction");
+        return { own, file, why: `ENOENT: no such file or directory, scandir '${link}'`, back: () => renameSync(away, there), lock: lockFolder(path.join(data, "loops", "project"), "lp-away") };
+      };
+
+      it("is not opened, by the launch or in a window, saying why, with nothing locked or copied, and opens once the place is back", () => {
+        const w = world();
+        const problem = `${w.file} could not be read as a session (${w.why}).`;
+        expect(openSaved(w.own, "lp-away", { fork: false })).toEqual({ problem });
+        const window = new WindowSessions(w.own, { project: top, version: "0.8.0", tools: () => tools }, SAVED);
+        expect(window.resume("lp-away", (lead) => lead)).toEqual({ problem });
+        expect(readdirSync(w.own)).toEqual(["lp-away.jsonl"]);
+        w.back();
+        const s = must(openSaved(w.own, "lp-away", { fork: false }));
+        onTestFinished(s.release);
+        expect([s.id, readHolder(w.lock)]).toEqual(["lp-away", { pid: process.pid, what: "an open session" }]);
+      });
+
+      it.each([
+        ["--fork-session", { lock: true }],
+        ["/branch", {}],
+      ])("is copied by %s, its leftovers kept from the copy's clean-up until the place is back", async (_, more) => {
+        const ctx = await tempContext();
+        const staged = path.join(ctx.root, "a.txt.tachikoma-restore.1.0123abcd.tmp");
+        const w = world([start("lp-away"), message(prompt("one")), message(said("Done.")), message(prompt("two")),
+          { t: "restoring", at: "2026-11-06T00:00:00.000Z", id: "r1", n: 2, files: [path.join(ctx.root, "a.txt")], folder: "r1" }]);
+        const own = path.join(w.own, "lp-away", RESTORES, "r1");
+        writeFileSync(staged, "new");
+        mkdirSync(own, { recursive: true });
+        writeFileSync(path.join(own, "in-flight.jsonl"), `${JSON.stringify({ t: "start", key: 1, place: "off", staged, made: [] })}\n`);
+        const s = must(openSaved(w.own, "lp-away", { fork: true }));
+        const fork = resumed(s, { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+        onTestFinished(fork.release);
+        expect([s.id === "lp-away", s.copied]).toEqual([false, false]);
+        const tidied = () => tidyOpened(fork, { dir: w.own, place: "off", workspace: ctx.workspace, original: "lp-away", ...more })!.ended;
+        await tidied();
+        expect(existsSync(staged)).toBe(true);
+        w.back();
+        await tidied();
+        expect(existsSync(staged)).toBe(false);
+      });
+    });
+
+    it("leaves a session with no loop as it was: nothing of a loop's is made by opening, copying, forking, tidying or sweeping it", async () => {
+      const root = tempDir("tachi-clilib-noloop-");
+      const data = path.join(root, "data");
+      const own = sessionsDir(root, data);
+      const begin = { project: root, lead: "fake:a", version: "0.8.0", system: "New prompt.", tools, print: false };
+      newSaved(own, { ...begin, id: "plain", date: "2026-12-22", setup: OFF }).release();
+      const line = { t: "restoring", at, id: "r1", n: 1, files: [path.join(root, "a.txt")], folder: path.join(own, "plain", RESTORES, "r1") };
+      saved(own, "plain", [...talk("plain", "one"), line]);
+      const open = must(openSaved(own, "plain", { fork: false }));
+      const copy = must(openSaved(own, "plain", { fork: false }));
+      const fork = must(openSaved(own, "plain", { fork: true }));
+      open.release();
+      const opened = resumed(fork, { tools, lead: "fake:a", prompt: SAVED, interactive: true });
+      const { workspace } = await tempContext();
+      await tidyOpened(opened, { dir: own, place: "off", workspace, original: "plain", lock: true })!.ended;
+      copy.release();
+      opened.release();
+      expect([open, copy, fork].map((s) => [s.id === "plain", s.copied])).toEqual([[true, false], [false, true], [false, false]]);
+      expect(sweep(data, 0, new Date(Date.now() + 1000))).toEqual([]);
+      expect(readdirSync(own)).toEqual([]);
+      expect(readdirSync(data)).toEqual(["sessions"]);
+    });
+  });
+
+  // Release 13a, piece 16 of the plan of its part 2b (answers.md item 107 d): the session goes on in the project's folder, not
+  // in the copy its loop left, so it says how the loop is carried on in that copy.
+  describe("a loop's conversation opened outside its copy", { timeout: 30_000 }, () => {
+    const RESUMED = "Resumed: one.";
+    const line = (id: string) =>
+      "This conversation belongs to an unfinished loop with a kept copy, which this session does not use. " +
+      `To carry the loop on in its copy: tachi loop resume ${id}`;
+    const loopStart = (id: string, sandbox: Sandbox = "copy", repeat: StartRow["repeat"] = { until: "npm test" }): StartRow => ({
+      row: "start", id, name: "nightly", prompt: "one", repeat, limits: { rounds: 5, time: null, requests: null, cost: null },
+      options: {
+        lead: "fake:a", fallback: null, worker: null, judge: null, workers: [], effort: null, mode: "auto", sandbox, network: "off",
+        allowedSites: [], sandboxLimits: null, dangerousCommands: null, maxTasks: 4, memory: "off", search: false, timeCounts: "working",
+      },
+    });
+
+    // One project and one copy of it, made once, as each folder made private starts PowerShell on Windows.
+    let root: string, data: string, own: string, copies: string, made: string;
+    beforeAll(async () => {
+      const base = realpathSync.native(fileTempDir("tachi-clilib-keptcopy-"));
+      [root, data, made] = [path.join(base, "project"), path.join(base, "data"), path.join(base, "made")];
+      [own, copies] = [sessionsDir(root, data), path.join(data, "copies")];
+      mkdirSync(root);
+      writeFileSync(path.join(root, "a.txt"), "made-up a\n");
+      renameSync(path.dirname((await snapshot(root, "made", data)).work), made);
+      mkdirSync(own, { recursive: true });
+    }, 30_000);
+
+    const talked = (id: string) => saved(own, id, [{ ...start(id), project: root }, message(prompt("one")), message(said("Done."))]);
+    // The copy a launch of that session kept.
+    const keep = (id: string) => {
+      const folder = path.join(copies, id);
+      cpSync(made, folder, { recursive: true });
+      const manifest = JSON.parse(read(path.join(folder, "manifest.pending.json")));
+      writeFileSync(path.join(folder, "manifest.json"), JSON.stringify({ ...manifest, session: id }));
+      return folder;
+    };
+    // An unfinished until-done loop: its record, its conversation and its kept copy.
+    const world = () => {
+      const id = randomUUID();
+      const record = recordFile(recordFolder(loopsDir(root, data), id));
+      // The loop's record, made anew: it ran, unless `ran` says not.
+      const recorded = (first: StartRow, ran = true) => {
+        if (existsSync(record)) unlinkSync(record);
+        createRecord(loopsDir(root, data), id, first);
+        if (ran) addRow(path.dirname(record), { row: "running", time: 0 });
+      };
+      recorded(loopStart(id));
+      talked(id);
+      return { id, record, recorded, folder: keep(id) };
+    };
+    type World = ReturnType<typeof world>;
+    // What a resume of the session says, opened as the launch opens it, and let go.
+    const says = (id: string, o: { fork?: boolean; loop?: string } = {}) => {
+      const s = openSaved(own, id, { fork: false, ...o });
+      if ("problem" in s) throw new Error(s.problem);
+      try {
+        return resumed(s, { tools, lead: "fake:a", prompt: SAVED, interactive: true }).lines.map((l) => l.text);
+      } finally {
+        s.release();
+      }
+    };
+
+    it("says so, by the launch and by a window's /resume, with the loop's id, its record and its copy left as they were", () => {
+      const { id, record, folder } = world();
+      const all = () => [read(record), readdirSync(folder, { recursive: true }).sort(), read(path.join(folder, "manifest.json"))];
+      const before = all();
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+      const window = new WindowSessions(own, { project: root, version: "0.8.0", tools: () => tools }, SAVED);
+      const o = window.resume(id, (lead) => lead);
+      if ("problem" in o) throw new Error(o.problem);
+      o.release();
+      expect(o.lines).toEqual([{ text: RESUMED, oneLine: true }, { text: line(id) }]); // the new one never cut to one row
+      expect(all()).toEqual(before);
+    });
+
+    it.each<[string, (w: World) => void]>([
+      ["its copy is gone", (w) => renameSync(w.folder, path.join(data, w.id))],
+      ["the copy there names another loop", (w) => {
+        const file = path.join(w.folder, "manifest.json");
+        writeFileSync(file, JSON.stringify({ ...JSON.parse(read(file)), session: randomUUID() }));
+      }],
+      ["the copy's manifest cannot be read", (w) => writeFileSync(path.join(w.folder, "manifest.json"), "{")],
+      ["the loop is finished", (w) => {
+        const rows = [
+          { row: "round", n: 1, id: null, time: 0 }, { row: "check begun", time: 0 }, { row: "check ended", result: { code: 0 }, time: 0 },
+        ] as const;
+        for (const row of rows) addRow(path.dirname(w.record), row);
+      }],
+      ["the loop never ran", (w) => w.recorded(loopStart(w.id), false)],
+      ["the loop had its sandbox off", (w) => w.recorded(loopStart(w.id, "off"))],
+      ["the loop ran in a live link", (w) => w.recorded(loopStart(w.id, "live"))],
+      ["it is a timer loop", (w) => w.recorded(loopStart(w.id, "copy", { every: { shortest: 60_000, longest: null }, typed: [] }))],
+      ["the loop's record is damaged", (w) => writeFileSync(w.record, `${read(w.record)}not a row\n`)],
+      ["the loop's record names another loop", (w) => w.recorded(loopStart(randomUUID()))],
+    ])("does not say so when %s", (_, change) => {
+      const w = world();
+      expect(says(w.id)).toEqual([RESUMED, line(w.id)]);
+      change(w);
+      expect(says(w.id)).toEqual([RESUMED]);
+    });
+
+    it("does not say so of a fork, of a copy opened as the session is held, or to the loop's own resume", () => {
+      const { id } = world();
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+      expect(says(id, { fork: true })).toEqual([RESUMED]);
+      expect(says(id, { fork: false, loop: id })).toEqual([RESUMED]);
+      const lock = openSession(own, id);
+      onTestFinished(() => lock?.release());
+      expect(says(id)).toEqual(["Opened a copy: that session is open in another window.", RESUMED]);
+    });
+
+    // As when the folder was moved to another disk by a link, and that disk is not connected for now (answers.md item 224).
+    it("opens without the line while the folder of copies cannot be listed, and says so once it can", () => {
+      const { id } = world();
+      const [there, away] = [path.join(data, "there"), path.join(data, "away")];
+      renameSync(copies, away);
+      onTestFinished(() => {
+        unlinkSync(copies); // the link alone
+        renameSync(existsSync(there) ? there : away, copies);
+      });
+      symlinkSync(there, copies, "junction");
+      expect(() => copyOfLoop(data, loopsDir(root, data), id)).toThrow("ENOENT");
+      expect(says(id)).toEqual([RESUMED]);
+      renameSync(away, there);
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+    });
+
+    it("is said in a launch with a new copy too, and not of an ordinary session with a copy; the new copy has the launch's id", async () => {
+      const { id } = world();
+      const [plain, launch] = [randomUUID(), randomUUID()];
+      talked(plain);
+      keep(plain);
+      vi.stubEnv("TACHI_DATA_DIR", data);
+      onTestFinished(() => void vi.unstubAllEnvs());
+      const got = await sandboxReady(root, {
+        out: () => {}, err: () => {}, note: () => {}, signal: new AbortController().signal,
+        run: async ([verb]) => ({ code: 0, out: verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "", err: "" }),
+        gitSettings: async () => ({ files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} }),
+      }, { session: launch });
+      expect(got).toMatchObject({ copy: { folder: path.join(copies, launch), manifest: { session: launch } } });
+      expect(says(plain)).toEqual([RESUMED]);
+      expect(says(id)).toEqual([RESUMED, line(id)]);
+    });
+  });
+
   // Release 8a plan, Task 6: the window's picture numbers are one counter, the session's and the screen's, so a picture
   // made after a resume never takes a saved one's number.
   it("makes the lead's session with the Pictures the screen is given, which a loaded conversation raises", async () => {
@@ -3127,15 +5557,15 @@ describe("a sites launch", () => {
     return { run, calls };
   }
 
-  async function launch(sites: { name: string; port: number }[], s = stand()) {
+  async function launch(sites: { name: string; port: number }[], s = stand(), stays?: string, limits?: { cpus: number }) {
     const root = tempDir("tachi-sites-launch-");
     const tag = "tachikoma-sandbox:0123456789ab";
     const ready: Ready = { tag, git: undefined, mounts: [], env: {}, gitOutside: false };
     const lines: string[] = [];
-    const io = { err: (l: string) => lines.push(l), run: s.run };
+    const io = { err: (l: string) => lines.push(l), run: s.run, ...(stays !== undefined && { stays }) };
     const waits = { setup: 1000, check: 1000 }; // the test's own limits
     // The box is started inside its folder's merge lock (release 12b plan, step 31), kept in a data folder of the test's own.
-    const opts = { network: "sites" as const, sites, limits: undefined, session: "s1", waits, data: tempDir("tachi-sites-data-") };
+    const opts = { network: "sites" as const, sites, limits, session: "s1", waits, data: tempDir("tachi-sites-data-") };
     const started = await sandboxStart(root, ready, opts, io);
     if (!("exit" in started)) onTestFinished(async () => void (await started.box.stop()));
     return { root, lines, started, calls: s.calls };
@@ -3209,6 +5639,34 @@ describe("a sites launch", () => {
     expect(r.started).toEqual({ exit: 1 });
     const net = r.calls.find((c) => c[1] === "create")!.at(-1)!;
     expect(r.lines[1]).toBe(`Left in Docker: ${net}. The next launch removes them.`);
+  });
+
+  // Release 13a, part 2b, piece 39: `stays` is a loop's carried on, which takes neither --sandbox nor --network. It is said right
+  // after each line that advises one of them, and after no other.
+  it("says `stays` after the lines that advise --sandbox or --network, and after no other", async () => {
+    const stays = "It stays.";
+    const answering = (at: (args: string[]) => Answer | undefined, o?: Parameters<typeof stand>[0]) => {
+      const s = stand(o);
+      const run: Run = (args, opts) => {
+        const answer = at(args);
+        return answer === undefined ? s.run(args, opts) : (s.calls.push(args), Promise.resolve(answer));
+      };
+      return { run, calls: s.calls };
+    };
+    const said = async (s: ReturnType<typeof stand>, limits?: { cpus: number }) => {
+      const r = await launch(SITES, s, stays, limits);
+      expect(r.started).toEqual({ exit: 1 });
+      return r.lines;
+    };
+    const held = expect.stringMatching(/^The sandbox's allowed sites cannot be held on this machine: .* Use --network off or --network on\.$/);
+    expect(await said(stand({ check: { direct: { connected: true } }, rmFails: true }))).toEqual([held, stays, expect.stringMatching(/^Left in Docker: /)]);
+    expect(await said(answering((args) => (args[1] === "create" ? { code: 1, out: "", err: "no such option\n" } : undefined)))).toEqual([held, stays]);
+    const small = JSON.stringify({ ...JSON.parse(INFO), MemTotal: 900 * 1024 ** 2 });
+    expect(await said(answering(([verb]) => (verb === "info" ? ok(small) : undefined)))).toEqual([expect.stringMatching(/ or launch with --sandbox off\.$/), stays]);
+    // A limit of the user's above Docker's, a proxy that cannot start, and a box without node advise neither.
+    expect(await said(stand(), { cpus: 32 })).toEqual([expect.stringMatching(/^settings\.json: "sandboxLimits": "cpus" is 32/)]);
+    expect(await said(answering((args) => (args.includes("/proxy/proxy.cjs") ? { code: 1, out: "", err: "boom\n" } : undefined)))).toEqual(["The sandbox's proxy could not start (boom)."]);
+    expect(await said(stand({ node: { code: 127, out: "", err: "bash: line 1: node: command not found\n" } }))).toEqual([expect.stringMatching(/has no node/)]);
   });
 
   it("the node check still comes first and keeps its own lines, with everything removed", async () => {
@@ -3356,4 +5814,471 @@ describe("Claude Code box: what the launch hands on", () => {
     expect(r.calls.filter((c) => c[0] === "run")).toHaveLength(2);
     await expect(got.stop()).resolves.toBe(true);
   });
+});
+
+// Release 13a plan, step 16: the launch hands a loop's box its name (executor.test.ts has what Docker is given).
+// Release 13a, part 2b, piece 39: a loop carried on in live link takes no --sandbox copy, which each refusal of live link advises.
+// The words of the refusals themselves are in tests/cli.test.ts and tests/sandbox/mounts.test.ts.
+describe("live link's refusals to a loop carried on", () => {
+  const GIT = { files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} };
+  const ADVICE = expect.stringMatching(/^Live link .*--sandbox copy/);
+  type Io = Partial<Parameters<typeof sandboxReady>[1]>;
+  const cases: [string, (root: string) => Io][] = [
+    ["a folder that ignores letter case", () => ({ ignoresCase: () => true })],
+    ["git's settings that cannot be read", () => ({ gitSettings: () => Promise.reject(new Error("git was ended by SIGKILL")) })],
+    ["no git", () => ({ gitSettings: async () => undefined })],
+    ["a settings file with a problem", (root) => ({ gitSettings: async () => ({ ...GIT, problems: [{ file: path.join(root, "x.cfg"), why: "it is a link" }] }) })],
+    ["submodules", () => ({ submodules: async () => true })],
+    ["a hooks folder that does not exist", (root) => ({ gitSettings: async () => ({ ...GIT, hooksPaths: [path.join(root, "hooks")] }) })],
+    ["a hard link", (root) => (linkSync(path.join(root, ".git", "config"), path.join(root, "other")), {})],
+  ];
+  const refused = async (root: string, more: Io) => {
+    const lines: string[] = [];
+    const say = (line: string) => lines.push(line);
+    const got = await sandboxReady(root, {
+      out: say, err: say, signal: new AbortController().signal, ignoresCase: () => false, submodules: async () => false, gitSettings: async () => GIT,
+      run: async ([verb]) => ({ code: 0, out: verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "", err: "" }), ...more,
+    });
+    expect(got).toEqual({ exit: 1 });
+    return lines;
+  };
+
+  it.each(cases)("%s: says `stays` after it", async (_what, more) => {
+    const root = path.join(realpathSync.native(tempDir("tachi-live-refused-")), "project");
+    mkdirSync(path.join(root, ".git"), { recursive: true });
+    writeFileSync(path.join(root, ".git", "config"), "");
+    const io = more(root);
+    expect(await refused(root, io)).toEqual([ADVICE]);
+    expect(await refused(root, { ...io, stays: "It stays." })).toEqual([ADVICE, "It stays."]);
+  });
+});
+
+describe("a named box: the launch's start", () => {
+  const start = async (more: { name?: string }) => {
+    const root = tempDir("tachi-named-box-");
+    const calls: string[][] = [];
+    const info = JSON.stringify({ NCPU: 24, MemTotal: 33518923776, SecurityOptions: [], MemoryLimit: true, CpuCfsQuota: true, PidsLimit: true });
+    const run: DockerRun = async (args) => {
+      calls.push(args);
+      const node = args[1] === "-w" && args.at(-1)!.startsWith("node -e");
+      return { code: 0, out: args[0] === "info" ? info : args[0] === "run" ? "b0x\n" : node ? "v24.22.2 function" : "", err: "" };
+    };
+    const ready: Ready = { tag: "tachikoma-sandbox:0123456789ab", git: undefined, mounts: [], env: {}, gitOutside: false };
+    const opts = { network: "off" as const, limits: undefined, session: "s1", data: tempDir("tachi-named-box-data-"), ...more };
+    const lines: string[] = [];
+    const got = await sandboxStart(root, ready, opts, { err: (l) => lines.push(l), run });
+    if ("exit" in got) throw new Error(lines.join("\n"));
+    await got.box.stop();
+    return calls.find((c) => c[0] === "run")!;
+  };
+
+  it("passes the name on, and none when none is given", async () => {
+    const named = await start({ name: "tachikoma-loop-l1" });
+    expect(named[named.indexOf("--name") + 1]).toBe("tachikoma-loop-l1");
+    expect((await start({})).includes("--name")).toBe(false);
+  });
+});
+
+// Release 13a, the plan of its part 2b, pieces 8 and 9: a launch over the copy a loop left, in place of a new one.
+describe("a kept copy", () => {
+  const ID = "4be0c1d2-6f3a-4b5c-8d7e-9fa0b1c2d3e4";
+  const DISCARDED = `Loop ${ID} cannot be carried on: its copy was discarded.`;
+  const GIT = { files: [], hooksPaths: [], gitDirs: [], problems: [], lineEndings: {} };
+  const ok = (out = "") => ({ code: 0, out, err: "" });
+  const docker: DockerRun = async ([verb]) => ok(verb === "version" ? "linux\n" : verb === "image" ? "sha256:0\n" : "");
+  type Said = { run?: DockerRun; gitSettings?: (stop: AbortController) => Promise<typeof GIT | undefined> };
+
+  // A project on a branch, and its loop's copy as a launch leaves it once its session has started, with an edit in it.
+  const world = async () => {
+    const top = realpathSync.native(tempDir("tachi-kept-copy-"));
+    const root = path.join(top, "project");
+    const data = path.join(top, "data");
+    vi.stubEnv("TACHI_DATA_DIR", data);
+    mkdirSync(path.join(root, ".git"), { recursive: true });
+    writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/made-up\n");
+    writeFileSync(path.join(root, "a.txt"), "made-up a\n");
+    const { manifest, work } = await snapshot(root, ID, data);
+    const folder = path.dirname(work);
+    renameSync(path.join(folder, "manifest.pending.json"), path.join(folder, "manifest.json"));
+    writeFileSync(path.join(work, "a.txt"), "edited\n");
+    // Everything there, each file with its bytes.
+    const all = () =>
+      readdirSync(top, { recursive: true, withFileTypes: true })
+        .map((e) => [path.join(e.parentPath, e.name), e.isFile() ? readFileSync(path.join(e.parentPath, e.name), "base64") : "no file"])
+        .sort();
+    const launch = async (copy: { session: string } | { loop: string; loops: string }, { run = docker, gitSettings = async () => GIT }: Said = {}) => {
+      const lines: string[] = [];
+      const notes: string[] = [];
+      const calls: string[][] = [];
+      const stop = new AbortController();
+      const got = await sandboxReady(root, {
+        out: (l) => lines.push(l),
+        err: (l) => lines.push(l),
+        note: (l) => notes.push(l),
+        signal: stop.signal,
+        run: (args, opts) => (calls.push(args), run(args, opts)),
+        gitSettings: () => gitSettings(stop),
+      }, copy);
+      return { got, lines, notes, calls };
+    };
+    // The launch over the kept copy, with everything on disk as before.
+    const kept = async (said?: Said) => {
+      const before = all();
+      const r = await launch({ loop: ID, loops: loopsDir(root, data) }, said);
+      expect(all()).toEqual(before);
+      return r;
+    };
+    return { root, data, folder, manifest: JSON.parse(JSON.stringify(manifest)), all, launch, kept };
+  };
+
+  it.each<[string, Said]>([
+    ["", {}],
+    [", also when git's settings cannot be read", { gitSettings: () => Promise.reject(new Error("git was ended by SIGKILL")) }],
+  ])("is used as it is, with nothing copied or said of copying, and the rest as with a new copy%s", async (_, said) => {
+    const w = await world();
+    const fresh = await w.launch({ session: "s1" }, said);
+    expect(fresh.notes).toEqual([`Copying ${w.root} for the sandbox...`]);
+    expect(fresh.got).toMatchObject({ copy: { ms: expect.any(Number), branch: "made-up" } });
+    expect(await w.kept(said)).toEqual({ ...fresh, notes: [], got: { ...fresh.got, copy: { kept: true, folder: w.folder, manifest: w.manifest } } });
+  });
+
+  // Also over a copy that is not there any more: Docker and the image come first.
+  it.each<[string, number, Said]>([
+    ["Docker is not running", 1, { run: async () => ({ code: 1, out: "", err: "Cannot connect to the Docker daemon (made up)\n" }) }],
+    ["Docker is not installed", 1, { run: async () => "missing" }],
+    ["the image is not built", 1, { run: async (args, opts) => (args[0] === "image" ? { code: 1, out: "", err: "No such image\n" } : docker(args, opts)) }],
+    ["Ctrl-C comes as git's settings are read", 130, { gitSettings: async (stop) => (stop.abort(), undefined) }],
+  ])("ends as a launch with a new copy does when %s", async (_, exit, said) => {
+    const w = await world();
+    const before = w.all();
+    const fresh = await w.launch({ session: "s1" }, said);
+    expect(fresh.got).toEqual({ exit });
+    expect(fresh.lines.length).toBe(exit === 1 ? 1 : 0);
+    expect(w.all()).toEqual(before); // stopped before anything was copied
+    expect(await w.kept(said)).toEqual(fresh);
+    renameSync(w.folder, `${w.folder}-away`);
+    expect(await w.kept(said)).toEqual(fresh);
+  });
+
+  it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void]>([
+    ["is gone", (w) => renameSync(w.folder, `${w.folder}-away`)],
+    ["names another session", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" }))],
+    ["names another project", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, root: w.data }))],
+  ])("is refused as discarded when it %s", async (_, change) => {
+    const w = await world();
+    change(w);
+    const r = await w.kept();
+    expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [DISCARDED], []]);
+  });
+
+  // What can stand in the place of the folder of copies when it cannot be looked into.
+  const AWAY: [string, (copies: string) => void][] = [
+    ["a file", (copies) => writeFileSync(copies, "a file in the folder's place\n")],
+    ["a link whose place is away", (copies) => symlinkSync(`${copies}-nowhere`, copies, "junction")],
+  ];
+  it.each(AWAY)("is not called discarded when %s is where the copies were: the launch ends with the system's own words", async (_, put) => {
+    const w = await world();
+    const copies = path.dirname(w.folder);
+    renameSync(copies, `${copies}-away`);
+    put(copies);
+    let words = "";
+    try {
+      readdirSync(copies, { withFileTypes: true });
+    } catch (err) {
+      words = (err as Error).message;
+    }
+    expect(words).toMatch(/^E[A-Z]+: .*scandir/);
+    const r = await w.kept();
+    expect([r.got, r.lines, r.notes]).toEqual([{ exit: 1 }, [words], []]);
+  });
+
+  // Piece 9: the box's start over that copy. `answer` speaks for Docker first; what it leaves is answered as by a Docker
+  // where all goes well, a sites launch's network and proxy included.
+  const NAME = `tachikoma-loop-${ID}`;
+  const SITES = [{ name: "github.com", port: 443 }];
+  type Answer = (args: string[]) => ReturnType<DockerRun> | undefined;
+  const failed = (err: string, code = 1) => Promise.resolve({ code, out: "", err });
+  const byName = (args: string[]) => args[0] === "rm" && args.includes(NAME);
+  const starting = async (w: Awaited<ReturnType<typeof world>>, network: "off" | "sites" = "off", answer: Answer = () => undefined, fresh = false) => {
+    const { got: ready } = await w.kept();
+    if ("exit" in ready) throw new Error("the launch stopped");
+    if (fresh) ready.copy = { folder: w.folder, manifest: w.manifest, ms: 0 };
+    const mergeLock = mergeLockFile(path.join(w.folder, "work"), w.data);
+    // Everything on disk, but for the folder the merge locks are kept in; a lock left behind would show.
+    const disk = () => w.all().filter(([file]) => file !== path.dirname(mergeLock));
+    const before = disk();
+    const calls: { args: string[]; locks: string }[] = [];
+    const run: DockerRun = async (args, opts) => {
+      const locks = [...(existsSync(`${w.folder}.lock`) ? ["copy"] : []), ...(existsSync(mergeLock) ? ["merge"] : [])].join(" and ");
+      calls.push({ args, locks });
+      const said = answer(args);
+      if (said) return said;
+      const [verb, sub] = args;
+      if (verb === "info") return ok(JSON.stringify({ NCPU: 24, MemTotal: 33518923776, SecurityOptions: [], MemoryLimit: true, CpuCfsQuota: true, PidsLimit: true }));
+      if (verb === "run") return ok("b0x\n");
+      if (verb === "inspect") return ok(args[2]!.startsWith("{{(index") ? "172.23.0.2\n" : "true\n"); // the proxy's address, or that the box runs
+      if (verb === "exec" && args.at(-1)!.startsWith("node -e")) return ok("v24.22.2 function");
+      if (verb === "logs" && sub === "--follow") opts?.line?.('{"port":40103}'); // which stops the follow at once
+      return ok();
+    };
+    const lines: string[] = [];
+    const notes: string[] = [];
+    const start = (named: { name?: string } = { name: NAME }) =>
+      sandboxStart(
+        w.root,
+        ready,
+        { network, sites: SITES, limits: undefined, session: ID, waits: { setup: 1000, check: 1000 }, data: w.data, ...named },
+        { err: (l) => lines.push(l), note: (l) => notes.push(l), run },
+      );
+    // Refused in the start's own way: one line, exit code 1, no box started, a sites launch's network taken down, and
+    // everything on disk as it was before (`now`, for a test that changes it on the way).
+    const refused = async (line: string | RegExp, now = () => before) => {
+      expect(await start()).toEqual({ exit: 1 });
+      expect(lines).toEqual([typeof line === "string" ? line : expect.stringMatching(line)]);
+      expect(calls.filter((c) => c.args[0] === "run" && !c.args.includes("/proxy/proxy.cjs"))).toEqual([]);
+      const net = calls.find((c) => c.args[1] === "create")?.args.at(-1);
+      expect(net === undefined).toBe(network === "off");
+      const removed = calls.map((c) => c.args.join(" ")).filter((c) => /^(rm|network rm)/.test(c) && !c.includes(NAME));
+      expect(removed).toEqual(net === undefined ? [] : [expect.stringMatching(/^rm -f tachikoma-proxy-/), `network rm ${net}`]);
+      expect(disk()).toEqual(now());
+    };
+    return { ready, start, refused, calls, lines, notes, disk, before, mergeLock };
+  };
+
+  it("gets its box as a new copy does, with no git step, once the loop's container is removed by name under both locks", async () => {
+    const w = await world();
+    w.manifest.leftOut.push({ path: "made-up.lnk", why: "made up" });
+    writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify(w.manifest));
+    const fresh = await starting(w, "off", undefined, true);
+    const s = await starting(w);
+    for (const it of [fresh, s]) {
+      const got = await it.start();
+      if ("exit" in got) throw new Error(it.lines.join("\n"));
+      onTestFinished(async () => void (await got.box.stop()));
+      expect(got.copy).toBe(it.ready.copy);
+      expect(got.lines[0]).toBe(
+        it === fresh
+          ? `Sandbox: copy of ${w.root} (1 file, 0.0 s), network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`
+          : `Sandbox: the loop's kept copy of ${w.root}, network off, limits 4g, 4 CPUs, 1024 processes. Your folder is not touched until you review the changes.`,
+      );
+      expect(got.lines.slice(1)).toEqual(["Left out, never applied: made-up.lnk (made up)"]);
+      expect([it.lines, it.notes]).toEqual([[], []]);
+      expect(it.disk()).toEqual(it.before);
+    }
+    const locked = s.calls.filter((c) => c.locks !== "");
+    expect(locked.map((c) => c.locks)).toEqual(locked.map(() => "copy and merge"));
+    expect(locked[0]!.args).toEqual(["rm", "-f", NAME]);
+    expect(locked[1]!.args.slice(0, 7)).toEqual(["run", "-d", "--pull", "never", "--init", "--name", NAME]);
+    // Each command in the box has an id of its own.
+    const others = (calls: { args: string[] }[]) =>
+      calls.map((c) => c.args).filter((args) => !byName(args) && !args.includes("git")).map((args) => args.join(" ").replace(/tachikoma-[\da-f]{8}-[-\da-f]{27}/g, "<id>"));
+    expect(others(s.calls)).toEqual(others(fresh.calls));
+    expect([fresh, s].map((it) => it.calls.filter((c) => c.args.includes("git")).length)).toEqual([3, 0]);
+  });
+
+  const CONTAINER = (docker: string) =>
+    `Loop ${ID} cannot be carried on yet: Docker could not remove the container an earlier run may have left over its copy (${docker}). The copy is untouched; try again once Docker answers.`;
+  describe.each(["off", "sites"] as const)("with the network %s", (network) => {
+    it.each<[string, () => ReturnType<DockerRun>, string]>([
+      ["is answered with an error", () => failed("Error response from daemon: made up\n"), "Error response from daemon: made up"],
+      ["is answered with an exit code alone", () => failed("", 3), "exit code 3"],
+      ["finds no docker any more", async () => "missing", "no docker program is on PATH any more"],
+      ["cannot be run", () => Promise.reject(new Error("spawn made up")), "spawn made up"],
+    ])("starts nothing when the removal by name %s", async (_, answer, words) => {
+      const s = await starting(await world(), network, (args) => (byName(args) ? answer() : undefined));
+      await s.refused(CONTAINER(words));
+      expect(s.calls.filter((c) => byName(c.args))).toHaveLength(1);
+    });
+
+    it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void, RegExp | undefined]>([
+      ["another loop's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" })), undefined],
+      ["another project's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, root: w.data })), undefined],
+      ["gone", (w) => renameSync(w.folder, `${w.folder}-away`), undefined],
+      ...AWAY.map(([what, put]): [string, (w: Awaited<ReturnType<typeof world>>) => void, RegExp] => [
+        `not to be looked for, with ${what} where the copies were`,
+        (w) => (renameSync(path.dirname(w.folder), `${path.dirname(w.folder)}-away`), put(path.dirname(w.folder))),
+        /^E[A-Z]+: /,
+      ]),
+    ])("removes and starts nothing over a copy that has become %s since it was first looked at", async (_, change, words) => {
+      const w = await world();
+      let changed: ReturnType<typeof w.all> = [];
+      // As Docker's room is asked for, before the locks.
+      const s = await starting(w, network, (args) => void (args[0] === "info" && (change(w), (changed = s.disk()))));
+      await s.refused(words ?? DISCARDED, () => changed);
+      expect(s.calls.filter((c) => byName(c.args))).toEqual([]);
+    });
+
+    it.each<[string, (w: Awaited<ReturnType<typeof world>>) => void, string | RegExp]>([
+      ["another loop's", (w) => writeFileSync(path.join(w.folder, "manifest.json"), JSON.stringify({ ...w.manifest, session: "s1" })), DISCARDED],
+      ["out of reach, its folder of copies a link whose place is away", (w) => {
+        const copies = path.dirname(w.folder);
+        renameSync(copies, `${copies}-away`);
+        AWAY[1]![1](copies);
+      }, /^ENOENT: .*scandir/],
+    ])("is looked at again only once both locks are held, and refused when it has become %s", async (_, change, words) => {
+      const w = await world();
+      const s = await starting(w, network);
+      mkdirSync(path.dirname(s.mergeLock));
+      writeFileSync(s.mergeLock, String(process.ppid)); // running, and not this process
+      // The copy's own lock goes with its folder when that is moved.
+      const bare = (all: ReturnType<typeof s.disk>) => all.filter(([file]) => !file!.endsWith(`${ID}.lock`));
+      let changed: ReturnType<typeof s.disk> = [];
+      const refused = s.refused(words, () => (expect(bare(s.disk())).toEqual(changed), s.disk()));
+      await vi.waitFor(() => expect(s.notes).toEqual([mergeUnderWay(path.join(w.folder, "work"))]));
+      expect(existsSync(`${w.folder}.lock`)).toBe(true);
+      change(w);
+      unlinkSync(s.mergeLock);
+      changed = bare(s.disk());
+      await refused;
+      expect(s.calls.filter((c) => byName(c.args))).toEqual([]);
+    });
+  });
+
+  it("gets no box without the container's name, which Docker keeps a second box off the copy by", async () => {
+    const s = await starting(await world());
+    expect(await s.start({})).toEqual({ exit: 1 });
+    expect(s.lines).toEqual(["A box over a loop's kept copy needs a name."]);
+    expect(s.calls.filter((c) => c.args[0] === "rm" || c.args[0] === "run")).toEqual([]);
+  });
+
+  it("ends as any launch when the box has no node, the box removed and the copy as it was", async () => {
+    const s = await starting(await world(), "off", (args) => (args.at(-1)!.startsWith("node -e") ? failed("bash: line 1: node: command not found\n", 127) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual(["The sandbox's image has no node, which Tachikoma's file tools need in the box."]);
+    expect(s.calls.map((c) => c.args).filter((args) => args[0] === "rm")).toEqual([["rm", "-f", NAME], ["rm", "-f", "b0x"]]);
+    expect(s.disk()).toEqual(s.before);
+  });
+
+  it("ends as any launch when the sites check fails, with all that was made taken down and the copy as it was", async () => {
+    const s = await starting(await world(), "sites", (args) => (args[1] === "inspect" ? Promise.resolve(ok("[null]")) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual([expect.stringMatching(/^The sandbox's allowed sites cannot be held on this machine: the check could not run/)]);
+    const net = s.calls.find((c) => c.args[1] === "create")!.args.at(-1)!;
+    const removed = s.calls.map((c) => c.args.join(" ")).filter((c) => /^(rm|network rm)/.test(c));
+    expect(removed).toEqual([`rm -f ${NAME}`, "rm -f b0x", expect.stringMatching(/^rm -f tachikoma-proxy-/), `network rm ${net}`]);
+    expect(s.disk()).toEqual(s.before);
+  });
+
+  it("is refused with Docker's words while an earlier start still has the name, and a second call works", async () => {
+    let taken = true;
+    const conflict = `docker: Error response from daemon: Conflict. The container name "/${NAME}" is already in use (made up).`;
+    const s = await starting(await world(), "off", (args) => (args[0] === "run" && taken ? ((taken = false), failed(`${conflict}\n`, 125)) : undefined));
+    expect(await s.start()).toEqual({ exit: 1 });
+    expect(s.lines).toEqual([`The sandbox could not start: ${conflict}`]);
+    expect(s.disk()).toEqual(s.before);
+    const got = await s.start();
+    if ("exit" in got) throw new Error(s.lines.join("\n"));
+    onTestFinished(async () => void (await got.box.stop()));
+    expect(s.calls.map((c) => c.args).filter((args) => args[0] === "rm" || args[0] === "run").map((args) => args[0])).toEqual(["rm", "run", "rm", "run"]);
+    expect(s.disk()).toEqual(s.before);
+  });
+});
+
+// Release 13a plan, step 16 (R4): what a -p run does with its session copy once the rest of its ending is over. The box is a
+// real DockerExecutor over a stand-in for Docker, so its own stop() says whether it is known gone.
+describe("the copy at a -p run's end", () => {
+  const world = async (change?: string) => {
+    const dir = realpathSync.native(tempDir("tachi-copy-end-"));
+    const root = path.join(dir, "project");
+    const data = path.join(dir, "data");
+    mkdirSync(root);
+    writeFileSync(path.join(root, "a.txt"), "a\n");
+    const { manifest, work } = await snapshot(root, "s1", data);
+    if (change !== undefined) writeFileSync(path.join(work, "a.txt"), change);
+    return { root, data, work, copy: { session: "s1", folder: path.dirname(work), manifest } };
+  };
+  type World = Awaited<ReturnType<typeof world>>;
+  const FAILS = { code: 1, out: "", err: "Error response from daemon: made-up failure\n" };
+  const ok = (out = "") => ({ code: 0, out, err: "" });
+  // The box started over the copy's work/, then the end's own calls to Docker, each by its verb, and what was said.
+  const ended = async (w: World, loop?: "finished" | "unfinished", answer: (verb: string, args: string[]) => typeof FAILS = () => ok()) => {
+    const calls: string[] = [];
+    const run: DockerRun = async (args) => (calls.push(args[0]!), args[0] === "run" ? ok("b0x\n") : answer(args[0]!, args));
+    const box = await DockerExecutor.start({ image: "i", folder: w.work, network: "off", limits: { memory: 2 ** 30, cpus: 1, pids: 64 }, mounts: [], session: "s1", user: "1000:1000" }, run);
+    calls.length = 0;
+    const said: string[] = [];
+    try {
+      const last = await copyEnd(box, w.copy, { err: (l) => said.push(l), run, data: w.data }, loop);
+      return { last, said, calls, kept: existsSync(w.copy.folder) };
+    } finally {
+      atExit.boxes.delete("b0x"); // a removal the stand-in failed is not for this process's exit to try in Docker
+    }
+  };
+  const KEPT = "Changes kept for review: tachi review s1";
+  const REMOVED = { last: "Nothing changed in the copy, so it was removed.", said: ["Removing the copy (1 file)..."], kept: false };
+  const NOT_GONE = "The box could not be removed, so the copy was not reviewed.";
+
+  it("an ordinary run removes the copy when nothing changed, and keeps it when something did, asking Docker of the box first", async () => {
+    const w = await world();
+    expect(await ended(w)).toEqual({ ...REMOVED, calls: ["rm", "ps", "ps"] });
+    expect(existsSync(path.join(w.data, "merge-locks"))).toBe(false); // that lock is a loop's alone
+    expect(await ended(await world("b\n"))).toEqual({ last: KEPT, said: [], calls: ["rm", "ps", "ps"], kept: true });
+  });
+
+  it("an ordinary run whose copy cannot be locked, or whose box is stuck, says why and keeps it", async () => {
+    const w = await world();
+    mkdirSync(`${w.copy.folder}.lock.${process.pid}`); // where the lock's own temporary file goes
+    const got = await ended(w);
+    expect(got).toEqual({ last: KEPT, said: [expect.stringMatching(/^E\w+: /)], calls: ["rm", "ps", "ps"], kept: true });
+    // Still listed, and no writer's.
+    const stuck = await ended(await world(), undefined, (verb, args) =>
+      verb === "ps" ? ok(args.some((a) => a.startsWith("label=tachikoma.subagent")) ? "" : "b0x\n") : verb === "rm" ? FAILS : ok("true\n"),
+    );
+    expect([stuck.last, stuck.said, stuck.kept]).toEqual([KEPT, [NOT_GONE], true]);
+  });
+
+  it("an unfinished loop keeps its copy with nothing changed; its box is stopped, and nothing else is asked or said", async () => {
+    expect(await ended(await world(), "unfinished")).toEqual({ last: KEPT, said: [], calls: ["rm"], kept: true });
+  });
+
+  it("a finished loop whose box's removal worked follows the ordinary rule, without Docker's list", async () => {
+    expect(await ended(await world(), "finished")).toEqual({ ...REMOVED, calls: ["rm"] });
+    expect(await ended(await world("b\n"), "finished")).toEqual({ last: KEPT, said: [], calls: ["rm"], kept: true });
+  });
+
+  it("a finished loop whose box's removal and inspect both fail keeps the copy uncounted; an ordinary run then does as today", async () => {
+    const fails = () => FAILS;
+    expect(await ended(await world(), "finished", fails)).toEqual({ last: KEPT, said: [NOT_GONE], calls: ["rm", "inspect"], kept: true });
+    expect(await ended(await world(), undefined, fails)).toEqual({ ...REMOVED, calls: ["rm", "inspect", "ps"] });
+  });
+
+  it("a finished loop whose box's removal fails but which Docker says is not running follows the ordinary rule", async () => {
+    const answer = (verb: string) => (verb === "inspect" ? ok("false\n") : FAILS);
+    expect(await ended(await world(), "finished", answer)).toEqual({ ...REMOVED, calls: ["rm", "inspect"] });
+    const running = (verb: string) => (verb === "inspect" ? ok("true\n") : FAILS);
+    expect(await ended(await world(), "finished", running)).toEqual({ last: KEPT, said: [NOT_GONE], calls: ["rm", "inspect"], kept: true });
+  });
+
+  it("a finished loop's count and removal wait while another process holds the merge lock of the copy's work folder", async () => {
+    const w = await world();
+    const go = path.join(w.data, "go");
+    const code = `import { existsSync } from "node:fs";
+      const { inMergeLock } = await import(${JSON.stringify(pathToFileURL(path.resolve("src/sandbox/mergeLock.ts")).href)});
+      process.stdin.on("close", () => process.exit()).resume();
+      await inMergeLock(${JSON.stringify(w.work)}, async () => {
+        console.log("took");
+        while (!existsSync(${JSON.stringify(go)})) await new Promise((r) => setTimeout(r, 20));
+      }, { data: ${JSON.stringify(w.data)} });
+      process.exit();`;
+    const helper = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { stdio: ["pipe", "pipe", "inherit"] });
+    const closed = new Promise<void>((resolve) => helper.on("close", () => resolve()));
+    onTestFinished(async () => {
+      helper.kill("SIGKILL");
+      await closed;
+    });
+    await new Promise<void>((resolve, reject) => {
+      helper.stdout.once("data", () => resolve());
+      void closed.then(() => reject(new Error("the helper ended before it had the lock")));
+    });
+    const said: string[] = [];
+    let waits!: () => void;
+    const waiting = new Promise<void>((resolve) => (waits = resolve));
+    const done = copyEnd({ stop: async () => true }, w.copy, { err: (l) => (said.push(l), waits()), data: w.data }, "finished");
+    await waiting;
+    // The copy's own lock is held already, and nothing was counted or removed.
+    expect([said, existsSync(`${w.copy.folder}.lock`), existsSync(w.copy.folder)]).toEqual([[mergeUnderWay(w.work)], true, true]);
+    writeFileSync(go, "");
+    expect(await done).toBe(REMOVED.last);
+    expect([said, existsSync(w.copy.folder)]).toEqual([[mergeUnderWay(w.work), ...REMOVED.said], false]);
+  }, 30_000);
 });

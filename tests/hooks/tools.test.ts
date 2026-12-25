@@ -47,6 +47,8 @@ const CASES: [string, Record<string, unknown>, string, Record<string, unknown>][
   ["record_lesson", { lesson: "a lesson" }, "record_lesson", { lesson: "a lesson" }],
   // Release 10 plan, step 9: Claude Code's Skill tool, its input `skill` and `args`.
   ["skill", { skill: "deploy", args: "staging v2" }, "Skill", { skill: "deploy", args: "staging v2" }],
+  // Release 13a plan-stage2c, piece 15a-1: a round's skill's own files, by its own name, as shell_output.
+  ["skill_file", { file: "docs/steps.md" }, "skill_file", { file: "docs/steps.md" }],
 ];
 
 describe("toClaude and fromClaude: every tool both ways", () => {
@@ -65,6 +67,17 @@ describe("toClaude and fromClaude: every tool both ways", () => {
     expect(fromClaude("skill", { skill: "deploy", args: 2 }, HOST))
       .toEqual({ problem: '"args" must be text in quotes' });
     expect(tachikomaName("Skill")).toBe("skill");
+  });
+
+  // Release 13a plan-stage2c, piece 15a-1: `file` is a path in the skill's folder, not the project's, so it goes as given.
+  it("sends skill_file's file as given and takes a rewrite of it, with file required and text", () => {
+    for (const paths of [HOST, WINDOWS, LIVE, COPY]) {
+      expect(toClaude({ name: "skill_file", input: { file: "docs/../ref.md", skill: "other" } }, paths)).toEqual({ tool_name: "skill_file", tool_input: { file: "docs/../ref.md" } });
+      expect(fromClaude("skill_file", { file: "../other/SKILL.md" }, paths)).toEqual({ input: { file: "../other/SKILL.md" } });
+    }
+    expect(fromClaude("skill_file", {}, HOST)).toEqual({ problem: '"updatedInput" has no "file"' });
+    expect(fromClaude("skill_file", { file: 3 }, HOST)).toEqual({ problem: '"file" must be text in quotes' });
+    expect(fromClaude("skill_file", { file: "a.md", skill: "other" }, HOST)).toEqual({ problem: '"skill" is not a field Tachikoma can take' });
   });
 
   it("leaves out the optional fields the model left out", () => {
@@ -396,7 +409,7 @@ describe("outputFrom: a hook's updatedToolOutput, turned back into what the mode
     for (const name of ["read_file", "edit_file", "find_files", "search_files", "todo", "shell_output", "stop_task"]) {
       expect(outputFrom(name, "new text")).toBe("new text");
     }
-    for (const name of ["memory_search", "memory_save", "record_lesson"]) {
+    for (const name of ["memory_search", "memory_save", "record_lesson", "skill_file"]) {
       expect(outputFrom(name, "new text")).toBe("new text");
     }
   });
@@ -412,6 +425,7 @@ describe("outputFrom: a hook's updatedToolOutput, turned back into what the mode
 
   it("uses nothing of a shape that does not match", () => {
     expect(outputFrom("read_file", { text: "x" })).toBeNull();
+    expect(outputFrom("skill_file", { text: "x" })).toBeNull();
     expect(outputFrom("shell", "plain")).toBeNull();
     expect(outputFrom("shell", { stdout: "out" })).toBeNull();
     expect(outputFrom("delegate", { content: [{ type: "image" }] })).toBeNull();

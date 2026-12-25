@@ -1,6 +1,7 @@
 // Copy mode's apply (release 7 plan, Task 19; main design, "Applying a copy-then-review session" and "Links"; choices
 // 23, 25, 26 and 109): one change from the review, applied to the real project only when the real file is still as the
-// snapshot found it, or, for an added file, still not there. Otherwise it is a conflict, which can be merged with git
+// snapshot found it, or, for an added file, still not there; or, for one applied before and listed again as the copy's
+// file has changed since, still as that apply left it. Otherwise it is a conflict, which can be merged with git
 // or skipped. Nothing is written or deleted through a link, and every replacement is backed up and logged first, so
 // after a crash appliedSoFar can tell which files were applied. The box has stopped by now (release 7 design, "Copy
 // mode's review and apply run on the host only after the box has stopped"), so nothing in work/ changes meanwhile.
@@ -12,7 +13,7 @@ import path from "node:path";
 import { dataDir } from "../core/datadir.js";
 import { commandEnv, onPath } from "../exec/env.js";
 import { leaves } from "../tools/files.js";
-import { type Change, type Changes, changes, NEVER_APPLIED } from "./changes.js";
+import { binaryAt, type Change, type Changes, changes, NEVER_APPLIED } from "./changes.js";
 import { hashFile, type Manifest, reserved } from "./snapshot.js";
 
 // `mergedTo`: for a merge with conflicts, the file of conflict markers beside the real one, relative to the project.
@@ -56,8 +57,9 @@ const KEPT = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
 type Now = { kind: "none" } | { kind: "file"; sha256: string; exec: boolean; mode: number } | { kind: "other" };
 
 // One change on its way in: the project's real place, the change's path, where it is logged, and whether the project's
-// folder ignores letter case (the manifest's).
-type Job = { root: string; rel: string; session: string; log: string; opts: ApplyOptions; folds: boolean };
+// folder ignores letter case (the manifest's). `copy`: what the copy holds there (heldAs), for the log. `again`: the
+// project still holds what an earlier apply put there, so a backup that apply made is kept.
+type Job = { root: string; rel: string; session: string; log: string; opts: ApplyOptions; folds: boolean; copy?: string; again: boolean };
 
 // Applies `c` to the real project, or says why not. With `merge`, a conflict is merged with git (choice 25). A failure
 // to read or write, such as a full disk, rejects; what was logged then tells appliedSoFar what happened.
@@ -76,10 +78,16 @@ export async function applyChange(c: Change, ctx: ApplyContext, merge = false, o
   if ("why" in at) return refused(at.why);
   const now: Now = at.blocked ? { kind: "other" } : await stateOf(at.file);
   const was = Object.hasOwn(ctx.manifest.entries, c.path) ? ctx.manifest.entries[c.path] : undefined;
+  // One listed again is compared with what the earlier apply put there, not with the snapshot, so an edit of the user's
+  // since is a conflict, as is a file that apply merged, which holds the user's side too.
+  const again = c.applied !== undefined && heldAs(now) === c.applied;
   const same =
-    c.kind === "added" ? now.kind === "none" : now.kind === "file" && was?.type === "file" && now.sha256 === was.sha256 && now.exec === was.exec;
+    c.applied !== undefined
+      ? again
+      : c.kind === "added" ? now.kind === "none" : now.kind === "file" && was?.type === "file" && now.sha256 === was.sha256 && now.exec === was.exec;
   const from = path.join(ctx.work, ...c.path.split("/"));
-  const job: Job = { root, rel: c.path, session: ctx.session, log: path.join(path.dirname(ctx.work), "applied.jsonl"), opts, folds };
+  const log = path.join(path.dirname(ctx.work), "applied.jsonl");
+  const job: Job = { root, rel: c.path, session: ctx.session, log, opts, folds, copy: await heldIn(from, c), again };
   if (same) return replace(job, now, c.kind === "deleted" ? undefined : { file: await boxFile(from), mode: modeFor(now, c.execAfter ?? false) });
   if (c.binary) return conflict(BINARY);
   if (!merge) return conflict(CHANGED_SINCE);
@@ -89,12 +97,14 @@ export async function applyChange(c: Change, ctx: ApplyContext, merge = false, o
 
   // Three copies, in a fresh folder of the copy's own in the data folder, which is outside every project the sandbox
   // accepts (choice 13): the real file as it is now, the snapshot's (empty for an added file) and the box's. Git
-  // merges into the first. Its folder is removed after, by the names made in it.
+  // merges into the first. Its folder is removed after, by the names made in it. The snapshot's is empty for one listed
+  // again too: with the project holding the earlier apply's lines, git would take a line the copy has since put back as
+  // it was for one only the user changed, and leave that out unsaid; so each line that differs gets markers.
   const folder = await mkdtemp(path.join(path.dirname(ctx.work), "merge-"));
   const [yours, snap, box] = MERGE_FILES.map((name) => path.join(folder, name)) as [string, string, string];
   try {
     const before = await copyTo(at.file, yours, undefined);
-    if (c.kind === "changed") await copyTo(path.join(ctx.base, ...c.path.split("/")), snap, undefined);
+    if (c.kind === "changed" && c.applied === undefined) await copyTo(path.join(ctx.base, ...c.path.split("/")), snap, undefined);
     else await (await open(snap, "wx")).close();
     await copyTo(await boxFile(from), box, undefined);
     const ran = await threeWay(run, folder, before);
@@ -143,7 +153,7 @@ async function replace(job: Job, now: Now, source: { file: string; mode: number 
     return { path: rel, result, why };
   };
   const after = source ? await hashFile(source.file) : "";
-  await logRow(log, { path: rel, state: "pending", before, after });
+  await logRow(log, { path: rel, state: "pending", before, after, copy: job.copy });
   // An added file's folders are made now, each checked as it is.
   const at = await placeOf(root, rel, source !== undefined, folds);
   if ("why" in at) return stopped("refused", at.why);
@@ -174,7 +184,8 @@ async function replace(job: Job, now: Now, source: { file: string; mode: number 
 }
 
 // Copies the real file to `.tachikoma/backups/<session>/<path>`, checked as any path written is. A backup already
-// there from an apply a crash stopped is kept when it holds this file as it is now; anything else there is refused. The
+// there from an apply a crash stopped is kept when it holds this file as it is now, and one from an earlier apply when
+// the project still holds what that put there (`again`), as it is the user's own; anything else there is refused. The
 // copy is hashed as it is made: if the file changed meanwhile, the copy is removed and the change is a conflict.
 // `made`: the backup, when this call made it.
 async function backUp(job: Job, before: string, mode: number): Promise<{ result: "refused" | "conflict"; why: string } | { made?: string }> {
@@ -186,7 +197,7 @@ async function backUp(job: Job, before: string, mode: number): Promise<{ result:
   const copied = await copyTo(real, file, windows ? undefined : mode).catch(taken);
   if (copied === undefined) {
     const there = await lstat(file);
-    return there.isFile() && (await hashFile(file)) === before ? {} : { result: "refused", why: backupTaken(rel) };
+    return there.isFile() && (job.again || (await hashFile(file)) === before) ? {} : { result: "refused", why: backupTaken(rel) };
   }
   if (copied === before) return { made: file };
   await unlink(file);
@@ -259,6 +270,18 @@ export async function stateOf(file: string | undefined): Promise<Now> {
 
 // What a log row records for a real path: a file's hash, or empty for nothing there; undefined for anything else.
 const hashOf = (now: Now) => (now.kind === "file" ? now.sha256 : now.kind === "none" ? "" : undefined);
+// What a log row records of the copy's own path: the same, and " x" after the hash of an executable file.
+const marked = (sha256: string, exec: boolean) => (exec ? `${sha256} x` : sha256);
+const heldAs = (now: Now) => (now.kind === "file" ? marked(now.sha256, now.exec) : hashOf(now));
+// The same of the copy's file of a change, `file`. A deleted one is not looked for: where names differ only in letter
+// case, a disk that ignores it gives the file of the new name, which the box added, for the old.
+const heldIn = async (file: string, c: Change) => (c.kind === "deleted" ? "" : heldAs(await stateOf(file)));
+// In heldAs's place where the log cannot tell what the project was last given: an apply after the first was begun and not
+// logged done, as after a crash or when another program held the file open, and the user changed the file since. Nothing
+// is held as this, so the path stays listed, also with the copy's file as the snapshot had it, and is a conflict, which a
+// merge marks line by line. Taken as never applied, a merge from the snapshot would say "applied" and leave out a line
+// the copy put back.
+const UNTOLD = "?";
 
 // The permission bits of the file apply writes, set only as it is made (no file's permissions are ever changed after):
 // none on Windows; a replaced file's own, with the executable bits set where it can be read, or cleared; an added
@@ -374,7 +397,7 @@ export async function stagedWrite(target: string, rel: string, source: { file: s
 }
 
 // One row of applied.jsonl, appended and flushed to disk before the step it records goes on.
-async function logRow(file: string, row: { path: string; state: "pending" | "done"; before?: string; after?: string }): Promise<void> {
+async function logRow(file: string, row: { path: string; state: "pending" | "done"; before?: string; after?: string; copy?: string }): Promise<void> {
   const out = await open(file, "a", 0o600);
   try {
     await out.appendFile(`${JSON.stringify(row)}\n`, "utf8");
@@ -437,40 +460,98 @@ function git(exe: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): 
 // applied, `before` not applied, and anything else that it changed since, which is reported and never rolled back. One
 // outcome per path, in the order they were begun. A half-written row, as a crash leaves, is passed over.
 export async function appliedSoFar(session: string, data = dataDir()): Promise<Outcome[]> {
+  return (await begunSoFar(session, data)).map((b) => b.outcome);
+}
+
+// appliedSoFar's outcomes, each with what the copy held when the project was last given it (`copy`, heldAs): none when
+// nothing was applied or the row is an earlier version's, which does not say, and UNTOLD when a later apply was begun
+// and, after a crash or a failure, never logged done, and the file now holds neither what was there before it nor what it
+// was to put there. A later apply that never happened leaves the earlier one's outcome.
+async function begunSoFar(session: string, data: string): Promise<{ outcome: Outcome; copy?: string }[]> {
   const copies = path.join(data, "copies", session);
   const text = await readFile(path.join(copies, "applied.jsonl"), "utf8").catch(missing);
   if (text === undefined) return [];
   const { root } = JSON.parse(await readFile(path.join(copies, "manifest.json"), "utf8")) as Manifest;
-  const rows = new Map<string, { before: string; after: string; done: boolean }>();
+  const rows = new Map<string, { done?: Pending; open?: Pending }>();
   for (const line of text.split("\n")) {
     const row = parse(line);
-    if (row?.state === "pending") rows.set(row.path, { before: row.before, after: row.after, done: false });
-    else if (row?.state === "done" && rows.has(row.path)) rows.get(row.path)!.done = true;
+    if (!row) continue;
+    const was = rows.get(row.path);
+    // One begun on what the row before it was to put there shows that one was finished, its done row lost in a crash.
+    if (row.state === "pending") rows.set(row.path, { done: was?.open?.after === row.before ? was.open : was?.done, open: row });
+    else if (was?.open) rows.set(row.path, { done: was.open });
   }
-  const out: Outcome[] = [];
-  for (const [rel, row] of rows) {
-    if (row.done) {
-      out.push({ path: rel, result: "applied" });
+  const out: { outcome: Outcome; copy?: string }[] = [];
+  for (const [rel, { done, open: row }] of rows) {
+    if (!row) {
+      out.push({ outcome: { path: rel, result: "applied" }, copy: done?.copy });
       continue;
     }
     const file = path.join(root, ...rel.split("/"));
     const st = await lstat(file).catch(missing);
-    const now = !st ? "" : st.isFile() ? await hashFile(file) : undefined;
-    if (now === row.after) out.push({ path: rel, result: "applied" });
-    else if (now === row.before) out.push({ path: rel, result: "skipped", why: NOT_APPLIED });
-    else out.push({ path: rel, result: "conflict", why: CHANGED_AFTER });
+    // A folder where a delete was begun: the file is gone, whoever took it away. A link there is not a folder.
+    const now = !st || (row.after === "" && st.isDirectory()) ? "" : st.isFile() ? await hashFile(file) : undefined;
+    if (now === row.after) out.push({ outcome: { path: rel, result: "applied" }, copy: row.copy });
+    else if (now === row.before && done) out.push({ outcome: { path: rel, result: "applied" }, copy: done.copy });
+    else if (now === row.before) out.push({ outcome: { path: rel, result: "skipped", why: NOT_APPLIED } });
+    else out.push({ outcome: { path: rel, result: "conflict", why: CHANGED_AFTER }, copy: done?.copy === undefined ? undefined : UNTOLD });
   }
   return out;
 }
 
 // What a review of the copy in `folder` (`<data>/copies/<session>/`) lists, for the review (Review.tsx) and `tachi
 // review`'s count (copies.ts) alike: its changes less what git ignores, which are only counted (choice 109), and less what
-// an earlier apply applied (a copy reopened after a crash lists them again); and what work/ left out.
+// an earlier apply applied (a copy reopened after a crash lists them again); and what work/ left out. A file applied
+// whose copy is no longer what was applied, as after a writer's merge into the copy, is listed again, with `applied`
+// (release 13a, piece 2b-35); one whose row is an earlier version's never is.
 export async function toReview(manifest: Manifest, folder: string, session: string): Promise<{ changes: Change[]; ignored: number; leftOut: Changes["leftOut"] }> {
-  const [found, before] = await Promise.all([changes(manifest, path.join(folder, "work")), appliedSoFar(session, path.dirname(path.dirname(folder)))]);
-  const applied = new Set(before.filter((o) => o.result === "applied").map((o) => o.path));
+  const work = path.join(folder, "work");
+  const [found, before] = await Promise.all([changes(manifest, work), begunSoFar(session, path.dirname(path.dirname(folder)))]);
+  const at = (rel: string) => path.join(work, ...rel.split("/"));
+  const begun = new Map(before.map((b) => [b.outcome.path, b]));
+  // The snapshot's files the copy still has under their own names, less those whose delete was applied: in lower case.
+  const away = new Set([...found.changes.filter((c) => c.kind !== "changed").map((c) => c.path), ...before.filter((b) => b.copy === "").map((b) => b.outcome.path)]);
+  const kept = new Set(Object.entries(manifest.entries).filter(([p, was]) => was.type === "file" && !away.has(p)).map(([p]) => p.toLowerCase()));
+  // Whether the copy's file of that path was renamed only in letter case and its new name applied, or begun on, or is the
+  // snapshot's own, never deleted, where the project ignores letter case: it holds one file for both, which a delete of
+  // the old name would take. An early manifest does not say whether it does; the copy's own disk is then asked.
+  const isFile = async (rel: string) => (await lstat(at(rel)).catch(missing))?.isFile() === true;
+  const renamed = async (rel: string) => {
+    if (!(manifest.ignoresCase ?? (await isFile(rel)))) return false;
+    // A name the snapshot had is a file of its own, beside the one of the other spelling.
+    if (!Object.hasOwn(manifest.entries, rel) && kept.has(rel.toLowerCase())) return true;
+    for (const { outcome: o, copy } of before) {
+      if (copy !== "" && o.path !== rel && o.path.toLowerCase() === rel.toLowerCase() && (await isFile(o.path))) return true;
+    }
+    return false;
+  };
+  const listed: Change[] = [];
+  for (const c of found.changes) {
+    const b = begun.get(c.path);
+    begun.delete(c.path);
+    if (c.ignored || (c.kind === "deleted" && (await renamed(c.path)))) continue;
+    if (b?.copy === undefined) {
+      if (b?.outcome.result !== "applied") listed.push(c);
+    } else if ((await heldIn(at(c.path), c)) !== b.copy) listed.push({ ...c, applied: b.copy });
+  }
+  // What was applied and is no change now: the copy's file is as the snapshot had it, or, for one the snapshot did not
+  // have, gone. Told by the manifest, as changes() goes by the exact names in work/ (heldIn). Nothing under a path that
+  // became a link or changed its type is listed, as that is applied by hand, whole, in any letter case where the project
+  // ignores it.
+  const cased = (rel: string) => (manifest.ignoresCase ? `${rel}/`.toLowerCase() : `${rel}/`);
+  const byHand = found.changes.filter((c) => !("binary" in c)).map((c) => cased(c.path));
+  for (const [rel, { copy }] of begun) {
+    if (copy === undefined || byHand.some((p) => cased(rel).startsWith(p))) continue;
+    const was = Object.hasOwn(manifest.entries, rel) ? manifest.entries[rel] : undefined;
+    const file = was?.type === "file" ? was : undefined;
+    if ((file ? marked(file.sha256, file.exec) : "") === copy) continue;
+    if (!file && (await renamed(rel))) continue;
+    const execBefore = copy === "" ? undefined : copy.endsWith(" x");
+    if (!file) listed.push({ kind: "deleted", path: rel, binary: false, execBefore, ignored: false, applied: copy });
+    else listed.push({ kind: copy === "" ? "added" : "changed", path: rel, binary: await binaryAt(at(rel)), execBefore, execAfter: file.exec, ignored: false, applied: copy });
+  }
   return {
-    changes: found.changes.filter((c) => !c.ignored && !applied.has(c.path)),
+    changes: listed.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
     ignored: found.changes.filter((c) => c.ignored).length,
     leftOut: found.leftOut,
   };
@@ -478,14 +559,15 @@ export async function toReview(manifest: Manifest, folder: string, session: stri
 // What toReview gives, which leave() reads once and hands to the review (copies.ts, dropIfNothing; choice 121).
 export type ToReview = Awaited<ReturnType<typeof toReview>>;
 
-type Row = { path: string; state: "pending"; before: string; after: string } | { path: string; state: "done" };
+type Pending = { path: string; state: "pending"; before: string; after: string; copy?: string };
+type Row = Pending | { path: string; state: "done" };
 
 function parse(line: string): Row | undefined {
   try {
     const r = JSON.parse(line);
     if (typeof r?.path !== "string") return undefined;
     if (r.state === "done") return r;
-    if (r.state === "pending" && typeof r.before === "string" && typeof r.after === "string") return r;
+    if (r.state === "pending" && typeof r.before === "string" && typeof r.after === "string" && (r.copy === undefined || typeof r.copy === "string")) return r;
   } catch {}
   return undefined;
 }

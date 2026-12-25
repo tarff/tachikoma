@@ -52,7 +52,7 @@ export function hasPrice(provider: string): boolean {
 
 // A model run locally, at $0: any Ollama model, and llama.cpp's, alone (the one name with no colon) or named (release
 // 12c plan, step 23).
-const local = (provider: string) => provider.startsWith("ollama:") || provider === "llamacpp" || provider.startsWith("llamacpp:");
+export const local = (provider: string) => provider.startsWith("ollama:") || provider === "llamacpp" || provider.startsWith("llamacpp:");
 
 // What a request cost in dollars for the status line and the task panel: the cost its reply reported when it has one
 // (OpenRouter's), unknown when that is not a finite figure of zero or more, as the budget counts it (release 12a plan,

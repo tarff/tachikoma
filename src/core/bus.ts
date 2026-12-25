@@ -24,6 +24,19 @@ export interface ErrorEvent {
   sent?: true;
 }
 
+// Whether an error of this kind fails a -p run (cli.tsx).
+// A judge that cannot be reached refuses one action, as a no does, and fails no run (release 7 plan, choice 65); nor
+// does a transcript that cannot be saved (release 8a plan, Task 5), nor a shortening's line after which the request was
+// sent as it is (Task 13): a later line that ends the turn has no mark, and still fails it. Nor does a hook that failed
+// (release 8b design, "What the user sees"), nor an MCP server, nor the project's answers (release 8c plan, choice 26).
+// Nor long-term memory: work never stops for memory (8d plan, Q15). Nor search, which is off rather than
+// half-working (release 11 design).
+const HARMLESS = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
+export const failsRun = (e: ErrorEvent): boolean => !HARMLESS.includes(e.kind) && !(e.kind === "shortening" && e.sent);
+// Whether it ends a loop that runs until a command passes, with -p (cli.tsx) and in the window (tui/app/loop.ts): the same,
+// but for one that a subagent passed on, which names it (tasks.ts), as the lead is told of that and goes on.
+export const failsTurn = (e: ErrorEvent): boolean => failsRun(e) && !/^t\d+: /.test(e.attempted);
+
 // How a tool call ended. "declined": the user said no, the mode refused it, or a skill's disallowed-tools took the tool
 // away (release 10 plan, step 11). "cancelled": the turn
 // was stopped (Esc or Ctrl-C) while the call ran, waited at its question, or had not started.
@@ -43,7 +56,10 @@ export interface Events {
   "tool-end": [{ id: string; outcome: ToolOutcome }];
   todo: [TodoItem[]]; // the lead's new to-do list
   tasks: []; // a subagent started, changed or finished
-  note: [string]; // a line for the user that is neither a failure nor the conversation, such as pictures left out
+  // A line for the user that is neither a failure nor the conversation, such as pictures left out. `failed`: it says why
+  // the skill of a loop's round failed, which the window shows in red as a typed skill's, and nothing logs or counts as an
+  // error (release 13a plan-stage2c, piece 15b).
+  note: [line: string, failed?: boolean];
   shortened: [string]; // the history was shortened into one message; the summary (release 8a plan, Task 12)
   // A hook's grey line, such as its systemMessage (release 8b plan, choice 23). `named`: a subagent's line that names it
   // already, so Tasks passes it on without its id in front (the user's choice, 2026-11-09).

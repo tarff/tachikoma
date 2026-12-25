@@ -29,7 +29,7 @@ import {
 } from "../../src/sandbox/executor.js";
 import { imageFor } from "../../src/sandbox/image.js";
 import { mergeLockFile } from "../../src/sandbox/mergeLock.js";
-import { RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
+import { NO_PID, RETRY_LIMIT_MS, RETRY_PAUSE_MS, tempDir } from "../helpers.js";
 import { cleanUp } from "./cleanUp.js";
 
 type Answer = Awaited<ReturnType<DockerRun>>;
@@ -132,15 +132,15 @@ describe("the box's limits (choices 75, 76, 80, 82 and 83)", () => {
   it("stops when Docker has no more than the 1 GiB it keeps free", async () => {
     const stop = (has: string) =>
       `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.`;
-    expect(boxLimits(undefined, await room(info(2, 1 * GB)))).toEqual({ problem: stop("1g") });
-    expect(boxLimits(undefined, await room(info(2, 900 * MB)))).toEqual({ problem: stop("900m") });
+    expect(boxLimits(undefined, await room(info(2, 1 * GB)))).toEqual({ problem: stop("1g"), advises: true });
+    expect(boxLimits(undefined, await room(info(2, 900 * MB)))).toEqual({ problem: stop("900m"), advises: true });
   });
 
   it("stops when what is left is under Docker's 6 MiB minimum, and gives exactly 6 MiB at it (choice 86)", async () => {
     const stop = (has: string) =>
       `The sandbox needs more than 1 GiB of Docker's memory, and Docker has ${has}. Give Docker more memory, or launch with --sandbox off.`;
-    expect(boxLimits(undefined, await room(info(2, 1 * GB + 1)))).toEqual({ problem: stop("1024m") });
-    expect(boxLimits(undefined, await room(info(2, 1 * GB + 5 * MB)))).toEqual({ problem: stop("1029m") });
+    expect(boxLimits(undefined, await room(info(2, 1 * GB + 1)))).toEqual({ problem: stop("1024m"), advises: true });
+    expect(boxLimits(undefined, await room(info(2, 1 * GB + 5 * MB)))).toEqual({ problem: stop("1029m"), advises: true });
     expect(boxLimits(undefined, await room(info(2, 1 * GB + 6 * MB)))).toEqual({ limits: { memory: 6 * MB, cpus: 1, pids: 1024 } });
   });
 
@@ -806,10 +806,7 @@ describe("boxOver", () => {
 
 describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
   it("removes this machine's boxes whose process is gone, and keeps the rest", async () => {
-    const gone = await new Promise<number>((resolve) => {
-      const child = spawn(process.execPath, ["-e", ""]);
-      child.on("close", () => resolve(child.pid!));
-    });
+    const gone = NO_PID;
     // Only the whole label is this process space (choice 93): the same computer's name for another system, as a WSL
     // distro beside Windows has, or with no system at all, is not.
     const other = `${os.hostname()}/${process.platform === "linux" ? "win32" : "linux"}`;
@@ -830,11 +827,6 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
   // proxy carries the box's labels, so the part above removes it), under the sweep's own limit.
   const LS = ["network", "ls", "--filter", "label=tachikoma.session", "--format",
     '{{.ID}}\t{{.Label "tachikoma.host"}}\t{{.Label "tachikoma.pid"}}'];
-  const gonePid = () =>
-    new Promise<number>((resolve) => {
-      const child = spawn(process.execPath, ["-e", ""]);
-      child.on("close", () => resolve(child.pid!));
-    });
   const hang = (o: Parameters<DockerRun>[1]) =>
     new Promise<Answer>((_, reject) => {
       const stopped = () => reject(new Error("docker was stopped"));
@@ -843,7 +835,7 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
     });
 
   it("removes a dead launch's proxy and network, containers first, and leaves a live one's and another's", async () => {
-    const gone = await gonePid();
+    const gone = NO_PID;
     const containers = [`pr0xy\t${HOST}\t${gone}`, `l1ve\t${HOST}\t${process.pid}`];
     const nets = [`n3t\t${HOST}\t${gone}`, `l1venet\t${HOST}\t${process.pid}`, `0thernet\tanother-pc\t${gone}`];
     const fake = fakeDocker((args) =>
@@ -856,7 +848,7 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
   // tests/sandbox/writerBox.test.ts and writerNet.test.ts), so the same sweep removes a dead session's, containers first,
   // and leaves a live session's writer's.
   it("removes a dead session's writer boxes and writer networks, and leaves a live one's", async () => {
-    const gone = await gonePid();
+    const gone = NO_PID;
     const containers = [`l3ad\t${HOST}\t${gone}`, `wr1ter\t${HOST}\t${gone}`, `l1vewr1ter\t${HOST}\t${process.pid}`];
     const nets = [`tachikoma-writer-0123456789ab\t${HOST}\t${gone}`, `tachikoma-writer-ba9876543210\t${HOST}\t${process.pid}`];
     const fake = fakeDocker((args) =>
@@ -866,7 +858,7 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
   });
 
   it("gives its network commands the sweep's own signal, its container commands none, as today", async () => {
-    const gone = await gonePid();
+    const gone = NO_PID;
     const fake = fakeDocker((args) =>
       args[0] === "ps" ? ok(`c1\t${HOST}\t${gone}\n`) : args[1] === "ls" ? ok(`n1\t${HOST}\t${gone}\n`) : ok());
     await sweepBoxes(fake.run);
@@ -885,7 +877,7 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
   });
 
   it("a network removal that never returns is cut at the limit, and the networks after it are left", async () => {
-    const gone = await gonePid();
+    const gone = NO_PID;
     const fake = fakeDocker((args) => (args[1] === "ls" ? ok(`n1\t${HOST}\t${gone}\nn2\t${HOST}\t${gone}\n`) : ok()));
     const run: DockerRun = (args, o) => (args[1] === "rm" ? (fake.run(args, o), hang(o)) : fake.run(args, o));
     await sweepBoxes(run, 50);
@@ -893,7 +885,7 @@ describe("sweepBoxes (the boxes of sessions whose process is gone)", () => {
   });
 
   it("a listing or a removal that fails says nothing, and the rest is given up", async () => {
-    const gone = await gonePid();
+    const gone = NO_PID;
     const failing = fakeDocker((args) => (args[1] === "ls" ? { code: 1, out: "", err: "boom\n" } : ok()));
     await expect(sweepBoxes(failing.run)).resolves.toBeUndefined();
     const nets = `n1\t${HOST}\t${gone}\nn2\t${HOST}\t${gone}\n`;
@@ -1298,5 +1290,37 @@ const box = await DockerExecutor.start({ ...${JSON.stringify(opts)}, session: "t
       const got = await docker(["inspect", id]);
       expect(got !== "missing" && got.code).toBe(1);
     }
+  });
+});
+
+// Release 13a plan, step 16 (R4, A12): the box of a loop's copy is started under a fixed name, which Docker gives to one
+// container at a time.
+describe("a named box:", () => {
+  const started = async (more: Partial<BoxOptions>) => {
+    const fake = fakeDocker((args) => (args[0] === "run" ? ok("b0x\n") : ok()));
+    await (await DockerExecutor.start({ ...OPTS, ...more }, fake.run)).stop();
+    return fake.calls;
+  };
+
+  it("a start given a name puts --name and it in the command, and changes nothing else in it", async () => {
+    const plain = await started({});
+    const named = await started({ name: "tachikoma-loop-l1" });
+    const run = named[0]!;
+    const at = run.indexOf("--name");
+    expect(run.slice(at, at + 2)).toEqual(["--name", "tachikoma-loop-l1"]);
+    expect([[...run.slice(0, at), ...run.slice(at + 2)], ...named.slice(1)]).toEqual(plain);
+  });
+
+  it("a start given none has no --name", async () => {
+    const [run] = await started({});
+    expect(run!.some((a) => a.startsWith("--name"))).toBe(false);
+  });
+
+  it("a start refused because the name is taken gives Docker's words, and nothing is left for the exit's removal", async () => {
+    const words = 'docker: Error response from daemon: Conflict. The container name "/tachikoma-loop-l1" is already in use.';
+    const fake = fakeDocker(() => ({ code: 125, out: "", err: `${words}\n` }));
+    const before = [...atExit.boxes];
+    await expect(DockerExecutor.start({ ...OPTS, name: "tachikoma-loop-l1" }, fake.run)).rejects.toThrow(`The sandbox could not start: ${words}`);
+    expect([fake.calls.length, [...atExit.boxes]]).toEqual([1, before]);
   });
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { type Dirent, readdirSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -27,6 +27,21 @@ export function projectFile(folder: string, root: string, data = dataDir()): str
   }
   return path.join(data, folder, `${createHash("sha256").update(real).digest("hex")}.jsonl`);
 }
+
+// What a folder in the data folder `top`, or `top` itself, lists: nothing only when it is not there. One whose name is still
+// listed, a link whose place is away, is there, so the error comes out. The listing tells that, as lstat can follow a link.
+export function listed(folder: string, top: string): Dirent[] {
+  try {
+    return readdirSync(folder, { withFileTypes: true });
+  } catch (err) {
+    const gone = (err as NodeJS.ErrnoException).code === "ENOENT" && (folder === top || !named(listed(path.dirname(folder), top), path.basename(folder)).length);
+    if (gone) return [];
+    throw err;
+  }
+}
+
+// The entries of this name in any letter case, as on Windows and macOS each leads there.
+export const named = (entries: Dirent[], name: string) => entries.filter((e) => e.name.toLowerCase() === name.toLowerCase());
 
 // The settings file (release 6 design, "The settings file"): ~/.tachikoma/settings.json, the only one read, so a
 // repository the user clones can never change how Tachikoma behaves. The keys file is beside it.

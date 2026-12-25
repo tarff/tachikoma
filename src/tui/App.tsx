@@ -2,7 +2,7 @@ import path from "node:path";
 import { Box, Static, Text, useInput, usePaste } from "ink";
 import { useContext, useEffect, useRef } from "react";
 import { checkOffLine, type Given, type WindowSessions } from "../clilib.js";
-import type { Budget } from "../core/budget.js";
+import { Budget } from "../core/budget.js";
 import { limitLine, stopFault } from "../core/budgetText.js";
 import type { Bus, ErrorEvent, Events } from "../core/bus.js";
 import { type Ask, type MergeChanges, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
@@ -33,11 +33,12 @@ import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Questio
 import { handover } from "./app/handover.js";
 import { keyRouting } from "./app/keyRouting.js";
 import { configChanges, liveEdits } from "./app/liveEdits.js";
+import { type LoopParts, windowLoops } from "./app/loop.js";
 import { mouse } from "./app/mouse.js";
 import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
 import { promptKeys } from "./app/promptKeys.js";
-import { queue } from "./app/queue.js";
+import { type LoopWindow, queue, takingPart } from "./app/queue.js";
 import { review } from "./app/review.js";
 import { rewind } from "./app/rewind.js";
 import { useAppState } from "./app/state.js";
@@ -124,6 +125,9 @@ export interface AppProps {
   segments: Segment[];
   makeProvider: (spec: string) => Provider;
   bindAsk: (ask: Ask) => void;
+  // Takes what the window hands a loop (queue.ts, LoopWindow; release 13a plan, part 2c, piece 3a), once, as the window
+  // opens: the tests' alone, as the window's own loop is given it without this (below, windowLoops).
+  bindLoop?: (w: LoopWindow) => void;
   // `/login …` and `/logout …`: the words after the command, where to show what it says, a signal
   // Ctrl-C aborts, and how a command is typed here ("/").
   login: (verb: "login" | "logout", words: string[], say: (line: string) => void, signal: AbortSignal, prefix: string) => Promise<void>;
@@ -176,7 +180,7 @@ export interface AppProps {
   // names (release 8a plan, Task 7).
   saved: WindowSessions;
   // Takes the lines SessionEnd's hooks said as the user left where the window could not show them, in full screen or copy
-  // mode, escaped, to print once Ink has ended (queue.ts, leave; release 8b plan, Task 10).
+  // mode, escaped, to print once Ink has ended (queue.ts, leave; release 8b plan, Task 10). A loop's too.
   leftLines?: (lines: string[]) => void;
   // Long-term memory's closing as the window is left, once SessionEnd is done (queue.ts, leave; 8d plan, step 27);
   // without it, as in most tests and with memory switched off, leaving only exits.
@@ -205,9 +209,8 @@ export interface AppProps {
   // The skills (cli.tsx), for the `/` menu and a typed `/name args` (release 10 plan, step 15): the registry's look-up
   // of a typed name and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be
   // typed. A draft's save (step 25) takes the skills folders kept at launch, the exact look-up of a name, the read of
-  // the three places again after it, and the lines the last read gave; without them a draft can only be edited or
-  // dropped.
-  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "lines" | "projectTaken"> &
+  // the three places again after it, which gives the lines to say; without them a draft can only be edited or dropped.
+  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "projectTaken"> &
     Pick<SkillTool, "typed">;
   // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
   // starts a real editor; the system's when not given.
@@ -217,6 +220,9 @@ export interface AppProps {
   // being the launch's; and the budget's stop of the tasks while it has not settled, which the window's close waits
   // for (queue.ts, leave). Without it, as in most tests, there are no limits and no /budget.
   budget?: { controller: Budget; judge: string | undefined; stopping: () => Promise<void> | undefined };
+  // What a loop in the window needs that only the launch has (loop.ts, LoopParts; release 13a plan, part 2c, piece 6a):
+  // what starts its check, as a -p loop's, the folder the check runs in, and whether the sandbox is on.
+  loop: Pick<LoopParts, "executor" | "cwd" | "sandbox">;
 }
 
 type OutputArea = ReturnType<typeof output>;
@@ -237,8 +243,10 @@ export interface Fns {
   endRun: OutputArea["endRun"]; make: OutputArea["make"]; lookUpWindow: OutputArea["lookUpWindow"];
   submit: QueueArea["submit"]; next: QueueArea["next"]; recordToOpen: QueueArea["recordToOpen"]; leave: QueueArea["leave"];
   perform: QueueArea["perform"]; tasksCommand: QueueArea["tasksCommand"]; recordOf: QueueArea["recordOf"];
-  recordPrinted: QueueArea["recordPrinted"];
+  recordPrinted: QueueArea["recordPrinted"]; sendParts: QueueArea["sendParts"]; goesNext: QueueArea["goesNext"];
+  sendRound: QueueArea["sendRound"]; loopDoing: QueueArea["loopDoing"]; hold: QueueArea["hold"]; typable: QueueArea["typable"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
+  readAtOnce: QueueArea["readAtOnce"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
   rename: QueueArea["rename"]; exportTo: QueueArea["exportTo"]; mcpAction: QueueArea["mcpAction"]; closeMcp: QueueArea["closeMcp"];
@@ -449,6 +457,44 @@ export function App(props: AppProps) {
       });
     };
     ui.bindAsk(ask);
+    const loopWindow: LoopWindow = {
+      sendParts: (parts) => latest.current.sendParts(parts),
+      perform: (d, answers) => latest.current.perform(d, answers),
+      hold: (work) => latest.current.hold(work),
+      next: () => latest.current.goesNext(),
+      listen: (wake) => ui.foreground.listen(wake),
+      changing: () => ui.foreground.changing,
+      atWork: (on) => void (ui.foreground.atWork = on),
+    };
+    ui.bindLoop?.(loopWindow);
+    // The window's one loop, kept across drawings (release 13a plan, part 2c, piece 6b). Each of its lines ends the open run
+    // of quiet calls and is a block, but for one right after another of its own.
+    let own: Line | null = null;
+    ui.loops.current = windowLoops({
+      ...ui.loop,
+      send: (what, stop) => latest.current.sendRound(what, stop),
+      next: loopWindow.next,
+      listen: loopWindow.listen,
+      changing: loopWindow.changing,
+      doing: (label) => latest.current.loopDoing(label),
+      tasks: ui.tasks,
+      budget: ui.budget?.controller ?? new Budget(),
+      models: () => takingPart(ui),
+      skill: (first) => latest.current.typable(first),
+      // Asked for only with a skill as a timer loop's prompt. Its lines are said also when the loop no longer waits for it.
+      readSkills: async () => {
+        for (const line of await ui.skills!.read()) ui.bus.emit("note", line);
+      },
+      bus: ui.bus,
+      say: (line) => {
+        latest.current.endRun();
+        latest.current.say(own && ui.lastSaid.current === own ? line : { ...line, block: true });
+        own = ui.lastSaid.current;
+        // Full screen goes with the window, and copy mode's leaving is drawn in place of the conversation, so a line said
+        // while leaving either is handed back too, as SessionEnd's are (queue.ts, endSession).
+        if (ui.leaving.current && (ui.fullNow.current || ui.copy)) ui.leftLines?.([line.text]);
+      },
+    });
     // A message ending in its one tool call with a row of its own leaves that call's tool line the last said, for its
     // question's answer to go under (release 7 plan, choice 66). With more such calls than one, none does: an earlier call
     // that asks nothing prints nothing before the last one's question, and its result comes first, so each answer names its
@@ -511,7 +557,8 @@ export function App(props: AppProps) {
     };
     // A background subagent's or command's ending is shown when it comes, in the same words (background commands plan,
     // Task 9): a command is `done` (finished) at exit code 0, `failed` at any other end of its own, `stopped` when stopped.
-    // Its answer or output is read at once when idle.
+    // Its answer or output is read at once when idle. A loop's round is not among them: the loop says how it ended (release
+    // 13a plan, part 2c, D8).
     // Each report numbered as it arrives, as Tasks says on the bus at each (#step); a task no longer running is dropped
     // (step 19's review, answers.md item 48).
     const numberReports = () => {
@@ -527,7 +574,7 @@ export function App(props: AppProps) {
     const onTasks = () => {
       numberReports();
       for (const t of ui.tasks.all) {
-        if (!t.background || t.state === "running" || t.state === "waiting" || ui.announced.current.has(t.id)) continue;
+        if (!t.background || (t.kind === "subagent" && t.round) || t.state === "running" || t.state === "waiting" || ui.announced.current.has(t.id)) continue;
         ui.announced.current.add(t.id);
         latest.current.endRun();
         sayNotice({ text: `${t.id} ${t.state === "done" ? "finished" : t.state}`, color: "muted" });
@@ -540,9 +587,10 @@ export function App(props: AppProps) {
       ui.todos.current = { items, hidden: false };
       ui.rerender((n) => n + 1);
     };
-    const onNote = (text: string) => {
+    // Red when it says why a loop's round's skill failed, as a typed skill's line is (queue.ts, perform).
+    const onNote = (text: string, failed?: boolean) => {
       latest.current.endRun();
-      sayNotice(gray(text));
+      sayNotice(failed ? { text, color: "error" } : gray(text));
     };
     // A hook's grey line (release 8b plan, choice 23), escaped whole: it carries the hook's own words, raw, and its command,
     // so a line break in them cannot pass for a line of the window's own (Task 6's review).
@@ -710,6 +758,8 @@ export function App(props: AppProps) {
     ui.mouse?.on("mouse", onReport);
     return () => {
       ui.ended.current = true;
+      ui.loops.current?.stop("closing"); // its turn, round, check or wait, unless the close has told it already (queue.ts, leave)
+      ui.foreground.wake(); // a loop asleep in the foreground hears that the window is gone
       // Ink ending (a crash, or a signal) lets the keyboard go, so raw mode goes off and the process can end (input.ts,
       // hold), whatever held it: the view printed out, the rest of a paste dropped after it, or a switch, whose own ending
       // a signal never lets come. Letting go again later, as a switch or comeBack does, is harmless. Bracketed paste
@@ -762,25 +812,29 @@ export function App(props: AppProps) {
       // close has waited for them (queue.ts, closeAll); otherwise once each has (Tasks, finishing), so another window
       // cannot take the session up while a merge is still being written into the project (release 12b plan, step 21's
       // review). The teardown itself never waits: a write that never ends holds only the session, as long as this
-      // process lives.
+      // process lives. So for a loop's turn or check still being stopped, whose turn writes to the session.
       const ending = ui.tasks.all.some((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
-      if (!ending) ui.saved.release();
-      else void ui.tasks.finishing().finally(() => ui.saved.release());
+      const { over } = ui.foreground;
+      if (!ending && !over) ui.saved.release();
+      else void Promise.all([ui.tasks.finishing(), over]).finally(() => ui.saved.release());
     };
   }, []);
 
   // The working line's spinner and time, while something runs; the panel's times, once a second, while
   // only subagents or commands do; and the status line's time limit, once a second, while it is shown to the second and
   // its clock runs, whatever runs (release 12a plan, step 22; answers.md item 50: the controller says when its clock
-  // starts or stops). At minute precision the minute's redraw serves.
+  // starts or stops). At minute precision the minute's redraw serves. The countdown to a timer loop's next round too, once
+  // a second, while it waits (release 13a plan, part 2c, D14): the loop asks for no redraw of its own.
   const budget = ui.budget?.controller;
   const timeMax = budget?.snapshot().time.max;
   const seconds = budget !== undefined && budget.clockRunning && timeMax !== undefined && timeMax % 60_000 !== 0;
+  const loop = ui.loops.current?.running;
+  const waits = loop?.next !== undefined;
   useEffect(() => {
-    if (!ui.busy && !ui.running && !seconds) return;
+    if (!ui.busy && !ui.running && !seconds && !waits) return;
     const spin = setInterval(() => ui.setNow(Date.now()), ui.busy ? SPIN_MS : 1000);
     return () => clearInterval(spin);
-  }, [ui.busy, ui.running, seconds]);
+  }, [ui.busy, ui.running, seconds, waits]);
   useInput(fns.onInput);
 
   // A pasted block goes in whole, its line breaks as new lines: it is never sent by them; one of only paths to picture
@@ -821,6 +875,8 @@ export function App(props: AppProps) {
     say: fns.say, note: fns.note, noteAlone: fns.noteAlone, endRun: fns.endRun, closeDetail: fns.closeDetail, comeBack: fns.comeBack,
     next: fns.next, lookUpWindow: fns.lookUpWindow, onMouse: fns.onMouse, putFold: fns.putFold, onSettings: fns.onSettings,
     onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords, refreshDetail: fns.refreshDetail,
+    sendParts: fns.sendParts, perform: fns.perform, goesNext: fns.goesNext,
+    sendRound: fns.sendRound, loopDoing: fns.loopDoing, hold: fns.hold, typable: fns.typable,
   };
   const latest = useRef(handlers);
   latest.current = handlers;
@@ -1018,6 +1074,7 @@ export function App(props: AppProps) {
     ...memoryMarker(ui.memory?.service.state),
     ...indexProgress(ui.searchService?.state),
     ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
+    ...(loop && { loop: loop.next === undefined ? { round: loop.round, max: loop.max } : { nextIn: loop.next - Date.now() } }),
   };
   // The status line's rows, one or two as it wraps (StatusLine.tsx, statusLines), for the frame and the lists' rows.
   // Once it has needed two, it keeps two until the width changes (the user's "Stay two rows", release 12a, answers.md

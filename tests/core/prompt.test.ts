@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { gitLine, MEMORY_LINE, subagentPrompt, systemPrompt, UNATTENDED_LINE, writerSubagentPrompt } from "../../src/core/prompt.js";
+import { gitLine, MEMORY_LINE, readerTold, subagentPrompt, systemPrompt, UNATTENDED_LINE, writerSubagentPrompt } from "../../src/core/prompt.js";
 import type { Setup } from "../../src/core/types.js";
 import { writerPrompt } from "../../src/core/writerText.js";
 
@@ -293,6 +293,42 @@ describe("subagentPrompt", () => {
   });
 });
 
+// Release 13a plan-piece-15a, piece 15a-3: a reader's third line, by the tools it was given and those left to it.
+describe("readerTold", () => {
+  const READS = ["read_file", "find_files", "search_files"];
+  // A reader's instructions and the project's own after them, which may quote the very line.
+  const TODAY = "You can only read, with read_file, find_files and search_files. Call them directly.";
+  const system = (memory = false) => `${subagentPrompt("/proj", memory)}\n\n${TODAY}`;
+  const third = (memory: boolean, line: string) => {
+    const lines = system(memory).split("\n");
+    lines[2] = line;
+    return lines.join("\n");
+  };
+
+  it("leaves the instructions as they are for one that lost nothing", () => {
+    for (const memory of [false, true]) {
+      const names = memory ? [...READS, "memory_search"] : READS;
+      expect(readerTold(system(memory), names, names)).toBe(system(memory));
+    }
+  });
+
+  it("says that one with skill_file reads its skill's files too, with memory on as well", () => {
+    const own = [...READS, "skill_file"];
+    expect(readerTold(system(), own, own)).toBe(third(false,
+      "You can only read, with read_file, find_files and search_files, and read the files of the skill you were given with skill_file. Call them directly."));
+    const all = [...READS, "memory_search", "skill_file"];
+    expect(readerTold(system(true), all, all)).toBe(third(true,
+      "You can only read, with read_file, find_files and search_files, read the files of the skill you were given with skill_file, and search long-term memory with memory_search. Call them directly."));
+  });
+
+  it("names the tools left to one that lost any, by the writer's line, and none when none is left", () => {
+    expect(readerTold(system(), [...READS, "skill_file"], READS)).toBe(third(false, "Your tools include read_file, find_files and search_files. Call them directly."));
+    expect(readerTold(system(true), [...READS, "memory_search"], ["read_file"])).toBe(third(true, "Your tools include read_file. Call them directly."));
+    const lines = system().split("\n");
+    expect(readerTold(system(), READS, [])).toBe([...lines.slice(0, 2), ...lines.slice(3)].join("\n"));
+  });
+});
+
 // Release 12b plan, step 18: W63, a writer's prompt, its third line naming the tools it really has.
 describe("writerSubagentPrompt", () => {
   const NAMES = ["read_file", "find_files", "search_files", "write_file", "edit_file"];
@@ -302,9 +338,5 @@ describe("writerSubagentPrompt", () => {
       "You work in your own copy of the user's project, at /w. File paths are relative to it. A path outside the copy is refused.",
       "Your tools include read_file, find_files, search_files, write_file and edit_file. Call them directly.",
     ]);
-  });
-
-  it("leaves out of its names the tools a skill took away", () => {
-    expect(writerSubagentPrompt("/w", NAMES, ["write_file", "edit_file"])).toBe(writerPrompt("/w", ["read_file", "find_files", "search_files"]));
   });
 });

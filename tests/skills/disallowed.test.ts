@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { takes } from "../../src/core/session.js";
 import { toolsTaken } from "../../src/skills/disallowed.js";
 
 // A skill's `disallowed-tools` turned into the Tachikoma tools it takes away (release 10 plan, step 11; the design,
@@ -64,6 +65,25 @@ describe("toolsTaken", () => {
           `which is not a tool Tachikoma knows; nothing is taken away for it.`,
       ),
     });
+  });
+
+  // Release 13a plan-stage2c, piece 15a-1: the tool a round reads its skill's files with is a tool of its own.
+  it("takes skill_file by its own name, whole for a pattern on it, and with skill for skill*", () => {
+    expect(toolsTaken("deploy", ["skill_file"])).toEqual({ names: ["skill_file"], lines: [] });
+    expect(toolsTaken("deploy", ["skill_file(x)"])).toEqual({
+      names: ["skill_file"],
+      lines: ['/deploy takes the whole skill_file tool away for "skill_file(x)": Tachikoma cannot take away part of a tool.'],
+    });
+    const star = toolsTaken("deploy", ["skill*"]);
+    expect(star).toEqual({ names: ["skill*"], lines: [] });
+    expect(["skill", "skill_file"].map((name) => takes(star.names, name))).toEqual([true, true]);
+  });
+
+  it("leaves skill_file for Read, read_file, Skill and skill", () => {
+    for (const name of ["Read", "read_file", "Skill", "skill"]) {
+      const { names, lines } = toolsTaken("deploy", [name]);
+      expect([names.length, lines, takes(names, "skill_file")]).toEqual([1, [], false]);
+    }
   });
 
   it("shows a control character in the skill's name and in a tool's name as an escape", () => {

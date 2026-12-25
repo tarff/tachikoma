@@ -178,6 +178,9 @@ const TOOLS: Record<string, Spec> = {
       { ours: "args", theirs: "args", kind: "text" },
     ],
   },
+  // The tool a loop's round reads its skill's own files with (release 13a plan-stage2c, piece 15a-1): Claude Code has none,
+  // so hooks see it by its own name, as shell_output. `file` is a path in the skill's folder, not in the project: text.
+  skill_file: { claude: "skill_file", fields: [{ ours: "file", theirs: "file", kind: "text", required: true }] },
 };
 
 // The Tachikoma tool Claude Code's name stands for, or the name itself for a tool it does not know, for the lines, which
@@ -355,7 +358,7 @@ export function errorOf(name: string, text: string, parts?: unknown): string {
 
 // The tools whose result Claude Code's docs give no shape for, so hooks get the text (choice 11) and may give text back.
 const TEXT_RESULT = new Set(["read_file", "edit_file", "find_files", "search_files", "todo", "shell_output",
-  "stop_task", "memory_search", "memory_save", "record_lesson"]);
+  "stop_task", "memory_search", "memory_save", "record_lesson", "skill_file"]);
 
 // A hook's `updatedToolOutput` as the text the model reads (choice 13), or null where it does not match the tool's result
 // and is not used, as Claude Code ignores one. PostToolUse runs only after a call that succeeded, so a rebuilt shell

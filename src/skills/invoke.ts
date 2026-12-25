@@ -2,7 +2,8 @@ import { visible } from "../core/permissions.js";
 import { truncateLeaving } from "../core/session.js";
 import type { Result, Tasks } from "../core/tasks.js";
 import type { Provider } from "../core/types.js";
-import { type Expanded, type Expanding, expand } from "./commands.js";
+import type { Executor } from "../exec/executor.js";
+import { type Expanded, type Expanding, expand, hasCommands } from "./commands.js";
 import { toolsTaken } from "./disallowed.js";
 import { type Skill, writes } from "./load.js";
 import { type Chosen, type Choosing, turnModel } from "./models.js";
@@ -13,19 +14,24 @@ import { type Chosen, type Choosing, turnModel } from "./models.js";
 // its turn needs (step 16; models.ts), none where no model is chosen; `ask`: the caller's way to ask the user, none
 // with -p. `fork`: what a fork skill's subagent needs (step 17). `waiting`: the caller's way to say that, from now until
 // the call it returns is made, it only waits for a subagent, the tool call's when the model started the skill and the
-// turn's when the user typed it (release 12a plan, step 16; A14).
-export type Invoking = Omit<Expanding, "skill"> & {
+// turn's when the user typed it (release 12a plan, step 16; A14). No `executor`: no command may run, as in a loop's round
+// with the sandbox off, and a skill that has any is refused (release 13a plan-stage2c, D16). `subagent`: the skill runs in
+// a subagent of its caller's, that round, so its model's lines and question are in a subagent's words, and its text begins
+// without the line naming its folder, which a round cannot open (piece 15a-2).
+export type Invoking = Omit<Expanding, "skill" | "executor"> & {
   skill: Skill;
+  executor?: Executor;
   models?: Choosing;
   ask?: (question: string) => Promise<boolean>;
   fork?: Forking;
   waiting?: () => () => void;
+  subagent?: true;
 };
 
 // A fork skill's subagent (release 10 plan, step 17; Q10): started through the subagents' `tasks`, whose `worker` is
 // the model that would otherwise run it (the configured subagent model, or the session's lead); `wait`: with -p, which
-// has no later turn to read a background answer in, it is always waited for (as delegate.ts does). `tasks.writes`:
-// whether a writer can be started (release 12b plan, step 30).
+// has no later turn to read a background answer in, and in a loop's round (tools/skill.ts, roundSkills), it is always
+// waited for (as delegate.ts does). `tasks.writes`: whether a writer can be started (release 12b plan, step 30).
 export interface Forking {
   tasks: Pick<Tasks, "start" | "worker" | "writes">;
   wait: boolean;
@@ -42,12 +48,17 @@ export type Invoked =
   | { text: string; taken: string[]; notes: string[]; model?: Provider; followsEffort?: true; started?: string }
   | { refused: string; notes?: string[]; declined?: true };
 
+// Said before the skill's model is chosen, so no question comes first (the user's wording).
+const noCommands = (name: string) =>
+  `/${visible(name)} was not run: it has commands, and this loop's rounds cannot run commands, as the sandbox is off.`;
+
 export async function invoke(i: Invoking): Promise<Invoked> {
+  if (!i.executor && hasCommands(i.skill)) return { refused: noCommands(i.skill.name) };
   if (i.skill.context === "fork") return forked(i);
   // A skill the user typed has its turn's model chosen first, so a question about it comes before its commands run, and
   // a stop there runs none of them. The model's own call keeps the session's model, as in Claude Code.
   const chosen = i.invokedBy === "user" && i.models
-    ? await turnModel({ ...i.models, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal })
+    ? await turnModel({ ...i.models, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, ...(i.subagent && { fork: true }) })
     : { notes: [] };
   if (!chosen) throw new Error("Cancelled"); // as a stop while a command runs (commands.ts)
   const r = await expanded({ ...i, effort: effortOf(chosen, i.effort) });
@@ -70,10 +81,11 @@ const effortOf = (chosen: Chosen, otherwise: string) => (chosen.model ? (chosen.
 // Claude Code begins a skill's text, so the model can run the skill's scripts by their full paths (step 19b, the
 // user's choice after step 19). Before an inline skill's text, the model's call and a typed one alike, and a fork's
 // task; none before a file read with `file` (tools/skill.ts), which does not come here. In the sandbox the host's
-// folder is not there (sandbox/mounts.ts), so no line: `where` is "box" exactly when the sandbox is on (cli.tsx).
+// folder is not there (sandbox/mounts.ts), so no line: `where` is "box" exactly when the sandbox is on (cli.tsx). None in
+// a loop's round either (`subagent`), nor for the subagent its skill starts.
 async function expanded(i: Invoking): Promise<Expanded> {
-  const r = await expand(i);
-  if ("refused" in r || i.where === "box") return r;
+  const r = await expand({ ...i, executor: i.executor! }); // none only for a skill without commands (invoke)
+  if ("refused" in r || i.where === "box" || i.subagent) return r;
   return { ...r, text: `Base directory for this skill: ${visible(i.skill.folder)}\n\n${r.text}` };
 }
 
@@ -83,12 +95,14 @@ async function expanded(i: Invoking): Promise<Expanded> {
 // run through the ask and the hooks; then the filled text is the subagent's whole task, its `disallowed-tools` taken
 // from it for its whole run. The subagent writes, in its own copy, when `agent` is left out or is general-purpose and a
 // writer can be started, else it reads (release 12b plan, step 30; choice 8); its commands have run by then, on the
-// lead's side and through the lead's gate, before its copy is made (choice 18). In the background unless the skill
+// lead's side and through the lead's gate, before its copy is made (choice 18); for a loop's round, in the round's place
+// and through its gate (release 13a plan-stage2c, D16). In the background unless the skill
 // says otherwise or the caller must wait; a subagent waited for stops with the caller's turn, and its answer is given
 // as delegate gives one.
 async function forked(i: Invoking): Promise<Invoked> {
   const { tasks, wait } = i.fork!;
-  const choosing = i.models && { lead: tasks.worker, make: i.models.make, unpriced: i.models.unpriced };
+  const { make, unpriced, picked } = i.models ?? {};
+  const choosing = make && { lead: tasks.worker, make, unpriced, picked };
   const chosen = choosing
     ? await turnModel({ ...choosing, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, fork: true })
     : { notes: [] };

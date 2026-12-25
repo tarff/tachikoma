@@ -31,6 +31,8 @@ import type { Call } from "../ToolLine.js";
 import { FOLLOWING, type Pos, Rows, type View } from "../view.js";
 import { type Vim, start as vimStart } from "../vim.js";
 import type { Held, OpenForm, Printed, Question } from "./constants.js";
+import { Foreground } from "./foreground.js";
+import type { windowLoops } from "./loop.js";
 
 // How long a question, a server's form or its page request waits on screen with no key before Notification fires: the
 // design's figure, Claude Code's, not measured for Tachikoma (release 8e plan, step 17).
@@ -57,6 +59,7 @@ export function useAppState({
   segments,
   makeProvider,
   bindAsk,
+  bindLoop,
   login,
   listModels,
   screen,
@@ -83,6 +86,7 @@ export function useAppState({
   skills,
   editorRun,
   budget,
+  loop,
 }: AppProps) {
   const { exit, suspendTerminal } = useApp();
   const [lines, setLines] = useState<(Line & { id: number })[]>([]);
@@ -323,7 +327,24 @@ export function useAppState({
   const started = useRef(Date.now());
   const [now, setNow] = useState(started.current);
   const [branch, setBranch] = useState(firstBranch);
-  const abort = useRef<AbortController | null>(null);
+  // The window's one loop (App.tsx, made as it opens), and its /loop line as typed, from its start until its first prompt
+  // is on its way (queue.ts; release 13a plan, part 2c, piece 6b).
+  const loops = useRef<ReturnType<typeof windowLoops> | null>(null);
+  const loopLine = useRef<Draft | null>(null);
+  // The stop of what runs now, or ran last: a turn, a command, a list's pick, the loop's own check. While a loop holds the
+  // foreground, the use of any of them ends the loop too (the plan's D7); a timer loop never holds it.
+  const [abort] = useState(() => {
+    let now: AbortController | null = null;
+    return {
+      get current() {
+        return now;
+      },
+      set current(to: AbortController | null) {
+        now = to;
+        to?.signal.addEventListener("abort", () => foreground.held && loops.current?.stop("turn"));
+      },
+    };
+  });
   // The window's own question, as bound for the session and the gate (App.tsx), which /mcp's Sign in asks too (release
   // 8c plan, Task 11).
   const asking = useRef<Ask | null>(null);
@@ -369,17 +390,21 @@ export function useAppState({
   // be far above (the user's choice, 2026-11-15: "Show the hint after -r/-c").
   const typed = useRef(restored === true);
   const history = useRef<History | null>(null);
+  // The one owner of the window's foreground, kept across drawings (foreground.ts; release 13a plan, part 2c, its D18).
+  const [foreground] = useState(() => new Foreground({ ended, leaving, rewinding }));
   const running = tasks.running > 0;
   // What is happening now (phase.ts), from the refs only, the model list and the question as last drawn among them
   // (`frame`), so the mouse listener and the bus's handlers, set up once, read the screen as it is. Keys see the same as
   // this drawing's values: Ink's root is non-concurrent (above), so React draws and commits in one go, and useInput's and
   // usePaste's handler is the committed drawing's (useEffectEvent). Only the keys and the wheel ask for the menu, where
   // it was found before: finding an `@` menu can list a folder (menuFor). A paste asks pasteTo() of the same inputs.
-  const phaseRefs = { ended, leaving, showing, printed, drawn: frame, listOpen, questions, detail, search, working, queue, rewinding };
+  // The foreground's holder at its own work, a check or a wait, is working too (foreground.ts).
+  const orHolder = { get current() { return working.current || foreground.atWork; } };
+  const phaseRefs = { ended, leaving, showing, printed, drawn: frame, listOpen, questions, detail, search, working: orHolder, queue, rewinding };
   const happening = (findMenu?: () => boolean) => nowOf(phaseInputs(phaseRefs, findMenu));
   // Filled in by this drawing once it has worked them out, after making the functions that read them (App.tsx): the
   // conversation's height, and `latest`, through which newPicture's settle calls the latest drawing's functions.
-  const late = {} as { viewHeight: number; latest: { readonly current: Pick<Fns, "settle"> } };
+  const late = {} as { viewHeight: number; latest: { readonly current: Pick<Fns, "settle" | "next"> } };
   // Read-only, so TypeScript narrows `ui.question` through a check kept in a const (`movable`), as it narrowed App's
   // own `question`.
   return {
@@ -391,13 +416,13 @@ export function useAppState({
     fullNow, frame, promptTop, menuTop, wheel, grab, selection, held, lastPress, copied, busy, setBusy, working, queue,
     pictures, reading, reads, doing, calls, summary, todos, perm, cycle, questions, question, contextWindow, setContextWindow,
     picker, setPicker, listOpen, announced, rerender, board, clearCopied, started, now, setNow, branch, setBranch,
-    abort, nextId, printUpTo, lookups, shownSegments, setSegments, speed, setSpeed, fileNow, warned, effortNow, waiting,
+    abort, loops, loopLine, nextId, printUpTo, lookups, shownSegments, setSegments, speed, setSpeed, fileNow, warned, effortNow, waiting,
     leadFromFile, rules, keysWarned, keysRead, launchKeys, launched, asked, notes, newEdit, typed, history, running, phaseRefs,
     happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, showing, saved, sessions, setSessions,
     editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, budgetWait, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
     formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,
-    editorRun, budget,
+    editorRun, budget, bindLoop, loop, foreground,
   } as const;
 }
 

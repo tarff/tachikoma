@@ -10,7 +10,9 @@
 // plan, step 14d).
 // "host-box" runs the box's file calls (the helper's loader, the raw-byte program) with this machine's Node, through
 // the runner's own pipes, on the host folder the box was started with at /work, which the helper is given as its root,
-// as tests/sandbox/boxBytes.test.ts's stand-in does (release 11 plan, the step 17 review).
+// as tests/sandbox/boxBytes.test.ts's stand-in does (release 11 plan, the step 17 review). A subagent's box has an id of
+// its own there, so each box's calls run on its own folder, whose files are /work's both ways, in the request and in the
+// helper's answer (release 13a plan-piece-15a, section 6, the launch's check).
 // "held-kill" (release 12a plan, step 20's re-check; answers.md items 47 and 51): a box command `sleep ...` runs until
 // it is stopped, its docker exec then rejecting as the real runner's does (sandbox/docker.ts), and the stop's kill in
 // the box (killInBox) is held until the file TACHI_TEST_STANDIN_RELEASE names is there, when ["released"] is logged.
@@ -20,8 +22,23 @@
 // program's own environment, as Docker takes it) and the stand-in's own switches (TACHI_TEST_STANDIN_CLAUDE...),
 // without the names the call removes (`env -u NAME`), so the stand-in's log shows the environment the program in the
 // box would get. Every other call is answered as with no mode given.
+// Driven by files (release 13a plan, step 16, R8): TACHI_TEST_STANDIN_BOX names a folder, whose files a test
+// (tests/loopHarness.ts) makes at any moment of the run, for every process of it. They go with any mode, and with each
+// other. While a file of these names is there:
+// - missing: there is no docker program.
+// - down: every command fails, as Docker's program does while its engine is not running.
+// - hold-start: a box's start logs ["start begun"] and waits for the file "start". Holding "fail", that one gives
+//   Docker's failure, as "start-fails" does; anything else, and the box starts.
+// - hold-stop: a removal (rm -f) logs ["stop begun"] and waits for the file "stop", then goes on as below.
+// - name-taken: a start with --name is refused as Docker refuses a name in use.
+// - rm-fails, inspect-fails: a removal, or an inspect, gives an error.
+// - check.json, { marker, answers: [{ code, out?, err?, wait? }] }: a command in the box that begins with `marker` gets
+//   the next answer, one a call, whichever process calls. With `wait`, it logs ["check held", <wait>] and answers once
+//   the file of that name is there; stopped meanwhile, it rejects as "held-kill"'s does. A call with no answer left
+//   rejects, saying so.
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const { dockerState, HostFileError, lineSplitter, launch, ReaderStopped } =
@@ -77,8 +94,13 @@ const passing = (check) => ({
 // The launch's network, from its create, and the check's made-up name, from the check's command.
 let network = "";
 let check = "";
-// The host folder the box was started with at /work ("host-box").
-let work = "";
+// The host folder each box was started with at /work, by the box's id ("host-box"), and a path taken there and back.
+const works = new Map();
+const toHost = (work) => (_key, v) => (typeof v === "string" && /^\/work(\/|$)/.test(v) ? path.join(work, v.slice("/work".length)) : v);
+const toBox = (work) => (_key, v) => {
+  const rel = typeof v === "string" && path.isAbsolute(v) ? path.relative(work, v) : "..";
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? v : path.posix.join("/work", ...rel.split(path.sep));
+};
 
 // The stand-in claude in a box ("claude-box"): its pieces of output to the runner's receivers as they come, and its
 // exit code, as the real runner gives them; a stop kills it and rejects, as the real runner's does.
@@ -100,10 +122,68 @@ const inBox = (args, env, opts) =>
     child.on("close", (code) => resolve({ code: code ?? 1, out, err }));
   });
 
+const failure = (code, words) => ({ code, out: "", err: `docker: Error response from daemon: ${words}\n` });
+// "Driven by files" above: the answer they give this call, or undefined for the answers below.
+const box = process.env.TACHI_TEST_STANDIN_BOX;
+const inFolder = (name) => box !== undefined && existsSync(path.join(box, name));
+const until = (name, signal) =>
+  new Promise((resolve, reject) => {
+    const look = () => {
+      if (signal?.aborted) reject(new Error("docker was stopped"));
+      else if (inFolder(name)) resolve();
+      else setTimeout(look, 20);
+    };
+    look();
+  });
+async function fromFiles(args, opts, note) {
+  const [verb] = args;
+  if (inFolder("missing")) return "missing";
+  if (inFolder("down")) return { code: 1, out: "", err: "error during connect: made-up\n" };
+  if (verb === "run") {
+    if (args.includes("--name") && inFolder("name-taken")) {
+      const name = args[args.indexOf("--name") + 1];
+      return failure(125, `Conflict. The container name "/${name}" is already in use by container "0123456789ab". You have to remove (or rename) that container to be able to reuse that name.`);
+    }
+    if (inFolder("hold-start")) {
+      note("start begun");
+      await until("start", opts.signal);
+      if (readFileSync(path.join(box, "start"), "utf8") === "fail") return failure(125, "made-up failure.");
+    }
+  }
+  if (verb === "rm") {
+    if (inFolder("hold-stop")) {
+      note("stop begun");
+      await until("stop", opts.signal);
+    }
+    if (inFolder("rm-fails")) return failure(1, "made-up failure to remove.");
+  }
+  if (verb === "inspect" && inFolder("inspect-fails")) return failure(1, "made-up failure to inspect.");
+  if (verb === "exec" && args[1] === "-w" && inFolder("check.json")) {
+    const { marker, answers } = JSON.parse(readFileSync(path.join(box, "check.json"), "utf8"));
+    if (!args.at(-1).startsWith(marker)) return undefined;
+    // One byte a call, so every process of the run counts on.
+    const count = path.join(box, "check-calls");
+    const n = existsSync(count) ? statSync(count).size : 0;
+    appendFileSync(count, ".");
+    const answer = answers[n];
+    if (!answer) throw new Error(`the test gave ${answers.length} answers to its check, and this is call ${n + 1}`);
+    if (answer.wait !== undefined) {
+      note("check held", answer.wait);
+      await until(answer.wait, opts.signal);
+    }
+    const { code, out = "", err = "" } = answer;
+    for (const text of [out, err]) if (text) opts.data?.(text);
+    return { code, out, err };
+  }
+}
+
 export const docker = async (args, opts = {}) => {
   const log = process.env.TACHI_TEST_STANDIN_LOG;
-  if (log) appendFileSync(log, `${JSON.stringify(args)}\n`);
+  const note = (...line) => log && appendFileSync(log, `${JSON.stringify(line)}\n`);
+  note(...args);
   const [verb] = args;
+  const driven = await fromFiles(args, opts, note);
+  if (driven) return driven;
   if (verb === "network" && args[1] === "create") network = args.at(-1);
   if (verb === "network" && args[1] === "inspect") return ok('[{"Subnet":"172.23.0.0/16"}]\n');
   if (verb === "logs" && args[1] === "--follow") {
@@ -124,9 +204,11 @@ export const docker = async (args, opts = {}) => {
   if (verb === "info") return ok(`${INFO}\n`);
   if (verb === "run") {
     const mount = args.find((a, i) => args[i - 1] === "-v" && a.endsWith(":/work"));
-    if (mount) work = mount.slice(0, -":/work".length);
+    const writer = args.find((a) => a.startsWith("tachikoma.subagent="))?.split("=")[1];
+    const id = writer && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box" ? `b0x-${writer}` : "b0x";
+    if (mount) works.set(id, mount.slice(0, -":/work".length));
     if (process.env.TACHI_TEST_STANDIN_DOCKER === "start-fails") return { code: 125, out: "", err: "docker: Error response from daemon: made-up failure.\n" };
-    return ok("b0x\n");
+    return ok(`${id}\n`);
   }
   if (verb === "exec" && args.includes("/sys/fs/cgroup/memory.events")) return ok("oom_kill 0\n");
   if (verb === "exec" && args[4] === "git") return ok();
@@ -156,10 +238,14 @@ export const docker = async (args, opts = {}) => {
   }
   if (verb === "exec" && args[1] === "-w") return ok("v24.22.2 function"); // the node check
   if (verb === "exec" && args[1] === "-i" && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box") {
+    const work = works.get(args[2]);
     const sent = opts.input && JSON.parse(opts.input.toString("utf8"));
-    if (sent) sent.request.root = work;
+    if (sent) sent.request = JSON.parse(JSON.stringify(sent.request), toHost(work));
     const input = sent ? Buffer.from(JSON.stringify(sent), "utf8") : opts.input;
-    return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], { ...opts, input });
+    const words = args.slice(args.indexOf("_") + 1).map((word) => toHost(work)("", word));
+    const got = await launch(process.execPath, ["-e", ...words], { ...opts, input });
+    // A program that streams bytes to a reader has its answer on stderr, with no path in it.
+    return sent && !opts.read && got.out ? { ...got, out: JSON.stringify(JSON.parse(got.out, toBox(work))) } : got;
   }
   if (verb === "inspect") return ok("true\n");
   // never removed; the lead's box, so a listing of writers' boxes, all or one's (release 12b plan, step 26), gives none
