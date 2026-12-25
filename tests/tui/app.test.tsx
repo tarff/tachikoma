@@ -60,7 +60,7 @@ import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { reportStuckTool } from "../../src/tools/loop.js";
-import { skillTool } from "../../src/tools/skill.js";
+import { roundSkills, skillFileTool, skillTool } from "../../src/tools/skill.js";
 import {
   AFTER_OFFER, DRAFT_OPENING, draftRequest, NOTHING_TO_DRAFT, TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
 } from "../../src/skills/draft.js";
@@ -85,7 +85,7 @@ import { BoxState } from "../../src/sandbox/executor.js";
 import { checkMerge, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { keptCopies } from "../../src/sandbox/writerCopy.js";
-import { type Kit, mergeCopy } from "../../src/core/writer.js";
+import { type BoxKit, type Kit, mergeCopy } from "../../src/core/writer.js";
 import { finishingMerge, NOT_MERGED, nothingMerged, WHERE } from "../../src/core/writerText.js";
 import type { Manifest } from "../../src/sandbox/snapshot.js";
 import { answerFor, saveAnswer } from "../../src/search/asked.js";
@@ -335,6 +335,9 @@ async function mount(
     // its copies in session s1's folder of a data folder of the mount's own, which TACHI_DATA_DIR names, merged into the
     // project through the mount's gate; none when not given.
     writes?: boolean;
+    // With `writes`, the sandbox on for the writers alone: a box of its own for each, over the project folder; none when
+    // not given (release 13a plan-stage2c, piece 15).
+    box?: (root: string) => BoxKit;
     // The program a Claude Code task starts and the environment its own is made from (release 12c plan, step 10);
     // Tachikoma's own finder and the test's environment when not given.
     claude?: { program: Program; env: NodeJS.ProcessEnv };
@@ -382,6 +385,7 @@ async function mount(
     session: () => "s1",
     tools: WRITER_TOOLS,
     instructions: "",
+    ...(opts.box ? { box: opts.box(ctx.root) } : {}),
     merge: (copy, answer, writer) =>
       mergeCopy(copy, answer, writer, {
         gate, folder: ctx.root, data, where: WHERE.project, filesChanged: () => session.filesMayHaveChanged(), say: (line) => bus.emit("note", line),
@@ -399,6 +403,16 @@ async function mount(
     ...(opts.budget ? { budget: opts.budget } : {}),
     ...(kit ? { kit } : {}),
     ...(opts.claude ? { claudeProgram: () => opts.claude!.program, env: opts.claude.env } : {}),
+    // A timer loop's round whose prompt is a skill, as cli.tsx gives it (release 13a plan-stage2c, D16 and piece 15a-1).
+    ...(opts.skills ? {
+      roundSkill: roundSkills(() => ({
+        sessionId: session.id,
+        make: (spec: string) => opts.makeLead?.(spec) ?? opts.newLead ?? new FakeProvider("b", []),
+        ask: (question: string, owner: Owner) => ask(question, undefined, owner, true),
+        ...(opts.budget ? { budget: opts.budget } : {}),
+      })),
+      skillFile: skillFileTool(() => registry!.kept),
+    } : {}),
   });
   // The launch's controller as cli.tsx wires it (release 12a plan, step 20): its hits become the `limit` event, in the
   // plan's section 3.10 form, and its stopper stops the tasks, the stop kept until it settles for the window's close.
@@ -575,7 +589,7 @@ async function mount(
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
       budget={budget && { controller: budget, judge: opts.judge?.id, stopping: () => budgetStopping }}
-      loop={{ executor: ctx.executor, cwd: ctx.root, sandbox: "off" }}
+      loop={{ executor: ctx.executor, cwd: ctx.root, sandbox: opts.box ? "live" : "off" }}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -24526,23 +24540,138 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     expect(tasks.all).toHaveLength(0);
   });
 
-  // A skill's too, until piece 15.
-  it("loop: a timer loop is refused with a command, a mistyped one, a server's prompt or a skill as its prompt, nothing started", async () => {
+  // A home whose skills folder holds the skill `name`: its SKILL.md's text, and `write`, which writes it anew.
+  function skillHome(name: string, body: string, front = "") {
     const home = tempDir("tachi-skills-home-");
-    const dir = path.join(home, ".tachikoma", "skills", "fixer");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "SKILL.md"), "---\nname: fixer\ndescription: d\n---\nFix this: $ARGUMENTS\n");
+    const dir = path.join(home, ".tachikoma", "skills", name);
+    const write = (text: string, more = front) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: d\n${more}---\n${text}\n`);
+    };
+    write(body);
+    return { home, dir, write };
+  }
+
+  it("loop: a timer loop is refused with a command, a mistyped one, a server's prompt, or a skill the user cannot type, nothing started", async () => {
+    const { home } = skillHome("hidden", "Hidden.", "user-invocable: false\n");
+    const named = path.join(home, ".tachikoma", "skills", "loop");
+    mkdirSync(named);
+    writeFileSync(path.join(named, "SKILL.md"), "---\nname: loop\ndescription: d\n---\nLoop.\n");
     const { app, held, tasks } = await windowed({ skills: { home } });
     for (const [prompt, says] of [
       ["/clear", "A loop's prompt cannot be a command (/clear)."],
       ["/my-skil fix it", "A loop's prompt cannot be a command (/my-skil)."],
       ["/server:prompt x", "A loop's prompt cannot be a command (/server:prompt)."],
-      ["/fixer the tests", "Usage: /loop --until"],
+      ["/hidden now", "A loop's prompt cannot be a command (/hidden)."],
+      ["/loop now", "A loop's prompt cannot be a command (/loop)."],
     ] as const) {
       await type(app, `/loop --every 30m --max-rounds 2 ${prompt}`);
       await until(app, says);
     }
     expect([tasks.all.length, held.asked.length]).toEqual([0, 0]);
+  });
+
+  // Piece 15 (D16, point 1).
+  describe("a skill as a timer loop's prompt", () => {
+    it("loop: a round is sent the typed line and the skill's text with its arguments filled in, the lead nothing", async () => {
+      const { home } = skillHome("fixer", "Fix $0, then $1.");
+      const { app, held, worker, tasks } = await windowed({ skills: { home } });
+      await type(app, "/loop --every 1m --max-rounds 1 /fixer a b");
+      await soon(() => worker.asked.length === 1);
+      expect(plain(app)).toContain("Loop: every 1m, round 1 of 1 running.\n");
+      expect(worker.asked[0]!.messages).toEqual([{ role: "user", parts: [{ type: "text", text: "/fixer a b" }, { type: "text", text: "Fix a, then b.\n", from: "skill" }] }]);
+      worker.answer({ ...reply("fixed them"), cost: 0.01 });
+      await until(app, "Loop round 1 of 1 (t1): finished. /tasks t1 shows its answer.\nThe loop finished: 1 of 1 rounds.");
+      await settled();
+      expect([held.asked.length, tasks.wakes(), tasks.take()]).toEqual([0, false, []]);
+    });
+
+    it("loop: a skill changed between rounds reaches the next one, and one deleted ends the loop before it, nothing sent", async () => {
+      const { home, dir, write } = skillHome("fixer", "Fix $ARGUMENTS.");
+      const { app, held, worker, clock, loops, started } = await waiting({ skills: { home } }, "/loop --every 30m --max-rounds 3 /fixer it");
+      write("Mend $ARGUMENTS.");
+      clock.move(HALF_HOUR);
+      await soon(() => worker.asked.length === 2);
+      expect(worker.asked.map((r) => texts(r.messages.at(-1)!))).toEqual([["/fixer it", "Fix it.\n"], ["/fixer it", "Mend it.\n"]]);
+      worker.answer({ ...reply("mended"), cost: 0.01 });
+      await until(app, "Waiting: round 3 starts at");
+      rmSync(path.join(dir, "SKILL.md"));
+      clock.move(HALF_HOUR);
+      await untilOnScreen(app, "A loop's prompt cannot be a command (/fixer).");
+      await untilOnScreen(app, "Round 3 sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.");
+      await settled();
+      expect([loops.running, started(), worker.asked.length, held.asked.length, times(app, "cannot be a command")]).toEqual([undefined, 2, 2, 0, 1]);
+    });
+
+    // A box for each round, where a command ends at once with `out of <command>`; the project is copied through the lead's, a
+    // stand-in that runs its helper with the host's Node (as tests/core/writers.test.ts has both).
+    it("loop: a skill's command is asked about in the round's name, runs in the round's box at a yes, and at a no its line and the loop's last come once", async () => {
+      const ran: string[] = [];
+      const never = () => Promise.reject(new Error("not used"));
+      const box = (root: string): BoxKit => {
+        const run: DockerRun = async (args, more = {}) =>
+          args[0] === "exec" && args[1] === "-i"
+            ? launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], more)
+            : { code: 0, out: args.includes("{{.State.Running}}") ? "true\n" : "", err: "" };
+        const start: BoxKit["start"] = async (copy, id) => ({
+          executor: {
+            exec: never,
+            start: (command) => {
+              const asked = command.replace(/^exec 2>&1\n/, "");
+              ran.push(`${id}: ${asked}`);
+              return standInRun(Promise.resolve({ code: 0, signal: null, stdout: `out of ${asked}\n`, stderr: "" }));
+            },
+          },
+          workspace: new LocalWorkspace(copy.work),
+          stop: async () => true,
+        });
+        return { lead: new BoxWorkspace("lead", run, root), shell: "bash", start, fits: () => true, claude: never };
+      };
+      const { home } = skillHome("builder", "It says: !`npm run build`");
+      const { app, held, worker, clock, loops } = await windowed({ skills: { home }, mode: "ask", box });
+      await type(app, "/loop --every 30m --max-rounds 3 /builder");
+      await soon(() => plain(app).includes("t1 (loop round 1)"));
+      expect(plain(app)).toContain("npm run build");
+      expect([ran, worker.asked.length]).toEqual([[], 0]);
+      await press(app, "y");
+      await soon(() => worker.asked.length === 1);
+      expect([ran, texts(worker.asked[0]!.messages.at(-1)!)]).toEqual([["t1: npm run build"], ["/builder", "It says: out of npm run build\n"]]);
+      worker.answer({ ...reply("built"), cost: 0.01 });
+      await until(app, "Waiting: round 2 starts at");
+      clock.move(HALF_HOUR);
+      await soon(() => plain(app).includes("t2 (loop round 2)"));
+      await press(app, "\u001b");
+      await untilOnScreen(app, 't2: Shell command permission check failed for pattern "npm run build"');
+      await until(app, "The loop ended: round 2's skill did not run.");
+      await settled();
+      expect([times(app, "permission check failed"), times(app, "skill did not run"), times(app, "Loop round 2")]).toEqual([1, 1, 0]);
+      expect([ran.length, worker.asked.length, held.asked.length, loops.running]).toEqual([1, 1, 0, undefined]);
+    });
+
+    it("loop: with the sandbox off a skill with a command does not run, its line and the loop's last coming once", async () => {
+      const { home } = skillHome("builder", "It says: !`npm run build`");
+      const { app, held, worker, loops } = await windowed({ skills: { home } });
+      await type(app, "/loop --every 30m --max-rounds 3 /builder");
+      await untilOnScreen(app, "t1: /builder was not run: it has commands, and this loop's rounds cannot run commands, as the sandbox is off.");
+      await until(app, "The loop ended: round 1's skill did not run.");
+      await settled();
+      expect([times(app, "was not run"), worker.asked.length, held.asked.length, loops.running]).toEqual([1, 0, 0, undefined]);
+    });
+
+    it("loop: /exit while a round's skills are read leaves at once, and no round starts", async () => {
+      const read = vi.spyOn(Registry.prototype, "read");
+      onTestFinished(() => void read.mockRestore());
+      const closed = vi.fn(async () => {});
+      const { home } = skillHome("fixer", "Fix it.");
+      const m = await windowed({ skills: { home }, closeMemory: closed });
+      read.mockImplementation(() => new Promise(() => {})); // a disk that never answers
+      await type(m.app, "/loop --every 30m --max-rounds 2 /fixer");
+      await until(m.app, SHOWN);
+      await type(m.app, "/exit");
+      await waitFor(() => closed.mock.calls.length === 1);
+      expect([said(m.app, CLOSING), m.started(), m.loops.running]).toEqual([1, 0, undefined]);
+      await expectExited(m.app);
+    });
   });
 
   it("loop: nothing of a timer loop's round reaches the lead, while another background subagent's end still wakes it", async () => {
@@ -24885,6 +25014,53 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       m.clock.move(HALF_HOUR);
       await settled();
       expect([m.started(), m.loops.running]).toEqual([1, undefined]);
+    });
+
+    // Piece 15: the skill is read once nothing is being changed any more.
+    it.each(["changed", "deleted"])("loop: a skill %s while /resume's list is open at a round's start is taken as it is once the list is closed", async (how) => {
+      const { home, dir, write } = skillHome("fixer", "Fix it.");
+      const m = await waiting({ save: true, sessions: await other(), skills: { home } }, "/loop --every 30m --max-rounds 2 /fixer");
+      await type(m.app, "/resume");
+      await until(m.app, "another talk");
+      await heldBack(m);
+      if (how === "changed") write("Mend it.");
+      else rmSync(path.join(dir, "SKILL.md"));
+      await press(m.app, "\u001b");
+      if (how === "changed") {
+        await onceUnder(m);
+        expect(texts(m.worker.asked[1]!.messages.at(-1)!)).toEqual(["/fixer", "Mend it.\n"]);
+        return;
+      }
+      await untilOnScreen(m.app, "A loop's prompt cannot be a command (/fixer).");
+      await untilOnScreen(m.app, "Round 2 sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.");
+      expect([m.started(), m.loops.running]).toEqual([1, undefined]);
+    });
+
+    // The change begins once the round is due, while its skill is read.
+    it("loop: a round whose skill is being read as /clear begins starts once that is over and the skill read again, under the new session", async () => {
+      const { home, write } = skillHome("fixer", "Fix it.");
+      const { hooks, runs, go } = holding();
+      const m = await waiting({ save: true, hooks, skills: { home } }, "/loop --every 30m --max-rounds 2 /fixer");
+      const { id } = m.session;
+      const real = Registry.prototype.read;
+      const reads: (() => void)[] = [];
+      const read = vi.spyOn(Registry.prototype, "read").mockImplementation(async function (this: Registry, ...a) {
+        await new Promise<void>((r) => reads.push(r));
+        return real.apply(this, a);
+      });
+      onTestFinished(() => void read.mockRestore());
+      m.clock.move(HALF_HOUR);
+      await waitFor(() => reads.length === 1);
+      await type(m.app, "/clear");
+      await waitFor(() => runs.length === 1);
+      reads[0]!();
+      await heldBack(m);
+      write("Mend it.");
+      go();
+      await waitFor(() => reads.length === 2);
+      reads[1]!();
+      await onceUnder(m, id);
+      expect([reads.length, texts(m.worker.asked[1]!.messages.at(-1)!)]).toEqual([2, ["/fixer", "Mend it.\n"]]);
     });
 
     // `/resume` and `/loop` in one read of the terminal, as for an until-done loop.

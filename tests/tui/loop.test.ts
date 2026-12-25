@@ -16,6 +16,7 @@ import type { ExecResult } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { CommandLog } from "../../src/exec/log.js";
 import { when } from "../../src/sandbox/copies.js";
+import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { WRITER_TOOLS } from "../../src/tools/index.js";
 import { type GoesNext, type LoopParts, type TurnSent, windowLoops } from "../../src/tui/app/loop.js";
 import { loopArgs } from "../../src/tui/loopArgs.js";
@@ -49,8 +50,10 @@ interface Script {
   sandbox?: LoopParts["sandbox"]; // live when left out
   writes?: false; // no subagent can write
   tasks?: (bus: Bus, budget: Budget) => Tasks; // the real task manager for its rounds, in place of `rounds`
+  reading?: () => Promise<void>; // what a fresh read of the skills waits for; nothing when left out
 }
 type Go = (r: Round) => void;
+const skillOf = (body: string): Skill => skillFrom(`---\nname: my-skill\ndescription: d\n---\n${body}\n`, "/skills/my-skill", "userSettings").skill!;
 // One round's task, as the task manager gives it (tasks.ts, RoundEnd).
 interface Round {
   id: string;
@@ -123,6 +126,10 @@ function window(script: Script = {}) {
   const wakes = new Set<() => void>();
   const wake = () => [...wakes].forEach((w) => w());
   const labels: (string | undefined)[] = []; // the working line's, as the loop gave them
+  // The skills the user may type, by their first words: as they are on disk, and as they were read last, `reads` times since
+  // the window opened. A command wins over a skill of its name.
+  const skills = { disk: new Map(["/my-skill", "/project:look", "/clear", "/loop"].map((first) => [first, skillOf(first)])), reads: 0 };
+  let known = new Map(skills.disk);
   const never = () => {
     throw new Error("no subagent is started here");
   };
@@ -232,7 +239,12 @@ function window(script: Script = {}) {
     cwd: "/project",
     budget,
     models: () => models,
-    skill: (first) => ["/my-skill", "/project:look", "/clear"].includes(first), // a command wins over a skill of its name
+    skill: (first) => known.get(first),
+    async readSkills() {
+      skills.reads++;
+      await script.reading?.();
+      known = new Map(skills.disk);
+    },
     bus,
     say: (l) => line(l.color === "muted" ? l.text : `${l.color === "error" ? "red" : l.color}: ${l.text}`),
   };
@@ -270,7 +282,7 @@ function window(script: Script = {}) {
   };
   return {
     ...loops, get running() { return loops.running; }, budget, bus, models, said, prompts, commands, turns, checks, type, send, request, error, tick,
-    did, queue, front, wakes, wake, labels, tasks, typed, command, script, rounds, lines, timers, pass, jump, parts,
+    did, queue, front, wakes, wake, labels, tasks, typed, command, script, rounds, lines, timers, pass, jump, parts, skills,
   };
 }
 
@@ -1295,7 +1307,6 @@ describe("starting a timer loop in the window", () => {
     expect(w.said).toEqual([`red: ${why}`]);
     expect([w.rounds, w.running]).toEqual([[], undefined]);
   };
-  const USAGE = 'Usage: /loop --until "<command>" [--max-rounds <n>] <prompt>, /loop --every <time> [--max-rounds <n>] <prompt>, /loop, /loop stop';
 
   it("is refused with no limit, with the cost limit alone and a model that costs nothing, and while a loop runs", async () => {
     refused(window(), EVERY, "A loop needs a limit: add --max-rounds, or set one first with /budget time, /budget requests or /budget cost.");
@@ -1312,10 +1323,12 @@ describe("starting a timer loop in the window", () => {
     expect(w.rounds).toHaveLength(1);
   });
 
-  it("takes a skill for one before a server's prompt, though it does not run one yet, and refuses a command and a server's prompt", () => {
-    for (const first of ["/my-skill", "/project:look"]) refused(window(), `/loop --every 30m --max-rounds 3 ${first} now`, USAGE);
-    for (const first of ["/clear", "/no-such-skill", "/server:prompt"])
-      refused(window(), `/loop --every 30m --max-rounds 3 ${first} now`, `A loop's prompt cannot be a command (${first}).`);
+  it("refuses a command, one a skill has the name of too, a mistyped one and a server's prompt, none of them read as a skill", () => {
+    for (const first of ["/clear", "/loop", "/no-such-skill", "/server:prompt"]) {
+      const w = window();
+      refused(w, `/loop --every 30m --max-rounds 3 ${first} now`, `A loop's prompt cannot be a command (${first}).`);
+      expect(w.skills.reads).toBe(0);
+    }
   });
 
   it("takes a path and any other words, as typed", async () => {
@@ -2183,6 +2196,208 @@ describe("the window's timer loop: the wait between its rounds", () => {
     expect(w.lines.at(-1)).toBe(starts(2, 40));
     w.stop("stopped");
     await second;
+  });
+});
+
+// Piece 15 (D16, point 1): a skill as the prompt, read afresh for each round and handed to it; the round runs it.
+describe("the window's timer loop: a skill as its prompt", () => {
+  const TYPED = "/loop --every 30m --max-rounds 3 /my-skill a  b";
+  const GONE = (first = "/my-skill") => `red: A loop's prompt cannot be a command (${first}).`;
+  const handed = (w: ReturnType<typeof window>) => w.rounds.map((r) => [r.task, r.opts.round!.skill]);
+  // A window whose loop's rounds go on until the test ends them, each fresh read of the skills held until `go` is called.
+  function slow(script: Script = {}) {
+    const waits: { go: () => void; fail: (e: Error) => void }[] = [];
+    const w = window({ hand: true, rounds: [WAITS, WAITS, WAITS], reading: () => new Promise((go, fail) => waits.push({ go, fail })), ...script });
+    return { w, go: () => (waits.shift()!.go(), settle()), fail: (e: Error) => waits.shift()!.fail(e) };
+  }
+
+  it("hands each round the skill and the rest of the line as its arguments, the task the line as typed", async () => {
+    for (const [prompt, first, args] of [["/my-skill a  b", "/my-skill", "a  b"], ["/my-skill\nfix\nit", "/my-skill", "fix\nit"], ["/project:look", "/project:look", ""]] as const) {
+      const w = window();
+      await w.type(`/loop --every 30m --max-rounds 2 ${prompt}`);
+      const one = [prompt, { skill: w.skills.disk.get(first), args }];
+      expect(handed(w)).toEqual([one, one]);
+      expect(w.said).toEqual(["Loop: every 30m, round 1 of 2 running.", fine(1, 2), fine(2, 2), "The loop finished: 2 of 2 rounds."]);
+    }
+  });
+
+  it("reads the skills again as each round is due, not before, so a change reaches the next round", async () => {
+    const w = window({ hand: true, rounds: [WAITS, WAITS] });
+    const [old, changed] = [w.skills.disk.get("/my-skill"), skillOf("changed")];
+    const ended = w.type("/loop --every 30m --max-rounds 2 /my-skill a");
+    await settle();
+    w.rounds[0]!.request();
+    w.rounds[0]!.end();
+    await w.pass(20 * MIN);
+    expect(w.skills.reads).toBe(1);
+    w.skills.disk.set("/my-skill", changed); // in the wait
+    await w.pass(10 * MIN);
+    w.rounds[1]!.request();
+    w.rounds[1]!.end();
+    await ended;
+    expect([w.skills.reads, handed(w)]).toEqual([2, [["/my-skill a", { skill: old, args: "a" }], ["/my-skill a", { skill: changed, args: "a" }]]]);
+  });
+
+  it("reads none for a prompt that is no skill, and hands none over", async () => {
+    const w = window();
+    await w.type("/loop --every 30m --max-rounds 2 look at /my-skill");
+    expect([w.skills.reads, w.rounds.map((r) => r.opts.round)]).toEqual([0, [{}, {}]]);
+  });
+
+  it("ends before a round whose skill is gone, the first too, saying so, and starts none", async () => {
+    const w = window({ rounds: [(r) => (w.skills.disk.delete("/my-skill"), r.request(), r.end())] });
+    const heard = w.bus.listenerCount("error");
+    await w.type(TYPED);
+    expect(w.said).toEqual([RUNS3, fine(1), GONE(), NONE(2)]);
+    expect([w.rounds.length, w.running, w.wakes.size, w.bus.listenerCount("error")]).toEqual([1, undefined, 0, heard]);
+    const first = window();
+    first.skills.disk.delete("/project:look");
+    await first.type("/loop --every 30m --max-rounds 3 /project:look");
+    expect([first.said, first.rounds]).toEqual([[RUNS3, GONE("/project:look"), NONE(1)], []]);
+  });
+
+  it("gives the round its note and its choice of the next wait beside the skill", async () => {
+    const w = window({ rounds: [(r) => (r.request(), void r.opts.round!.nextWait!.run({ wait: "10m", note: "see b" }, undefined as never).then(() => r.end()))] });
+    await w.type("/loop --every 10m-2h --max-rounds 2 /my-skill a");
+    const { nextWait, after, skill } = w.rounds[1]!.opts.round!;
+    expect([nextWait?.spec.name, after?.length, skill]).toEqual(["next_wait", 1, { skill: w.skills.disk.get("/my-skill"), args: "a" }]);
+  });
+
+  it("starts none while the skills are read, and reads them again after each change of the conversation that began meanwhile, then starts one", async () => {
+    const { w, go } = slow();
+    const change = async (on: boolean) => {
+      w.front.changing = on;
+      w.wake();
+      await settle();
+    };
+    const ended = w.type(TYPED);
+    await settle();
+    expect([w.said, w.rounds]).toEqual([[RUNS3], []]);
+    for (const reads of [1, 2]) { // the second change begins during the second read
+      await change(true);
+      await go();
+      expect([w.rounds.length, w.skills.reads]).toEqual([0, reads]);
+      await change(false);
+      expect([w.rounds.length, w.skills.reads]).toEqual([0, reads + 1]);
+    }
+    const changed = skillOf("changed");
+    w.skills.disk.set("/my-skill", changed);
+    await go();
+    expect([w.skills.reads, handed(w)]).toEqual([3, [["/my-skill a  b", { skill: changed, args: "a  b" }]]]);
+    w.stop("stopped");
+    w.rounds[0]!.end("stopped");
+    await ended;
+  });
+
+  it("reads them once the conversation's change is over that held the round, so the skill is as it is then, or gone", async () => {
+    for (const changed of [skillOf("changed"), undefined]) {
+      const w = window({ hand: true, rounds: [undefined!, WAITS] });
+      const ended = w.type(TYPED);
+      await settle();
+      w.front.changing = true;
+      await w.pass(40 * MIN);
+      if (changed) w.skills.disk.set("/my-skill", changed);
+      else w.skills.disk.delete("/my-skill");
+      w.front.changing = false;
+      w.wake();
+      await settle();
+      expect(w.skills.reads).toBe(2);
+      if (changed) {
+        expect(handed(w).slice(1)).toEqual([["/my-skill a  b", { skill: changed, args: "a  b" }]]);
+        w.stop("stopped");
+        w.rounds[1]!.end("stopped");
+      }
+      await ended;
+      if (!changed) expect([w.said, w.rounds.length]).toEqual([[RUNS3, fine(1), GONE(), NONE(2)], 1]);
+    }
+  });
+
+  it("ends at once at a stop or a limit in the change of the conversation, and in the read after it", async () => {
+    const ways: [(w: ReturnType<typeof window>) => void, string[]][] = [
+      [(w) => w.stop("stopped"), [STOP]],
+      [(w) => w.stop("closing"), ["The loop ended: the window is closing."]],
+      [(w) => w.request(100), ["limit: cost", N3]],
+    ];
+    for (const [end, last] of ways)
+      for (const again of [false, true]) {
+        const { w, go } = slow({ limits: { cost: 100 } });
+        const ended = w.type("/loop --every 30m /my-skill");
+        await settle();
+        w.front.changing = true;
+        await go();
+        if (again) (w.front.changing = false), w.wake();
+        await settle();
+        end(w);
+        await ended;
+        expect([w.said, w.rounds, w.skills.reads, w.wakes.size]).toEqual([[RUNS, ...last], [], again ? 2 : 1, 0]);
+      }
+  });
+
+  it("ends at once at a stop or a limit while the skills are read, that being what it says though the skill is gone too", async () => {
+    const ways: [(w: ReturnType<typeof window>) => void, string[]][] = [
+      [(w) => w.stop("stopped"), [STOP]],
+      [(w) => w.stop("closing"), ["The loop ended: the window is closing."]],
+      [(w) => w.request(100), ["limit: cost", N3]],
+    ];
+    for (const [end, last] of ways)
+      for (const read of [false, true]) { // before the read is over, or just as it is
+        const { w, go } = slow({ limits: { cost: 100 } });
+        const ended = w.type("/loop --every 30m /my-skill");
+        await settle();
+        w.skills.disk.delete("/my-skill");
+        if (read) void go();
+        end(w);
+        await ended;
+        expect([w.said, w.rounds, w.running, w.wakes.size]).toEqual([[RUNS, ...last], [], undefined, 0]);
+        if (!read) await go(); // a read that ends later does nothing
+        expect(w.said).toHaveLength(1 + last.length);
+      }
+  });
+
+  it("asks W16's rule after the read, before whether the skill is still there", async () => {
+    const { w, go } = slow({ limits: { cost: 1000 } });
+    const ended = w.type("/loop --every 30m /my-skill");
+    await settle();
+    w.models.push(LOCAL);
+    w.skills.disk.delete("/my-skill");
+    await go();
+    await ended;
+    expect([w.said.slice(1), w.rounds]).toEqual([[expect.stringContaining("The cost limit alone is no limit for a loop")], []]);
+  });
+
+  it("does not read them at all once a stop came in the wait", async () => {
+    const w = window({ hand: true });
+    const ended = w.type(TYPED);
+    await settle();
+    w.stop("stopped");
+    await ended;
+    expect([w.skills.reads, w.said]).toEqual([1, [RUNS3, fine(1), STOP]]);
+  });
+
+  it("is over when a read breaks, its error coming out, and another can start", async () => {
+    const { w, fail, go } = slow();
+    const out = expect(w.type(TYPED)).rejects.toThrow("broken");
+    await settle();
+    fail(new Error("broken"));
+    await out;
+    expect([w.said, w.running, w.wakes.size]).toEqual([[RUNS3], undefined, 0]);
+    const ended = w.type(TYPED);
+    await go();
+    expect(w.rounds).toHaveLength(1);
+    w.stop("stopped");
+    w.rounds[0]!.end("stopped");
+    await ended;
+  });
+
+  it("says nothing of a read that breaks after the loop was stopped", async () => {
+    const { w, fail } = slow();
+    const ended = w.type(TYPED);
+    await settle();
+    w.stop("stopped");
+    await ended;
+    fail(new Error("broken")); // an error nobody takes would fail the test run
+    await settle();
+    expect(w.said).toEqual([RUNS3, STOP]);
   });
 });
 
