@@ -1,33 +1,37 @@
-import type { Budget, LimitKind } from "../../core/budget.js";
+import { type Budget, BudgetRefusal, type LimitKind } from "../../core/budget.js";
 import type { Bus, ErrorEvent } from "../../core/bus.js";
 import { inLoop, type LoopContext, loopNow, outsideLoop } from "../../core/loopContext.js";
 import { Ledger } from "../../core/loopLedger.js";
 import type { LoopHow } from "../../core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "../../core/loopRules.js";
 import {
-  ALREADY_RUNNING, costAlone, FREE_REQUEST, untilState, WINDOW_ENDED, WINDOW_NEEDS_LIMIT, WINDOW_USAGE,
+  ALREADY_RUNNING, costAlone, everyState, FREE_REQUEST, loopFinished, NO_COMMANDS, noRequest, untilState, WINDOW_ENDED,
+  WINDOW_NEEDS_LIMIT, WINDOW_USAGE, windowRound,
 } from "../../core/loopText.js";
 import { visible } from "../../core/permissions.js";
 import type { Ended } from "../../core/session.js";
-import type { CommandTask, Tasks } from "../../core/tasks.js";
+import type { CommandTask, SubagentTask, Tasks } from "../../core/tasks.js";
 import type { Part } from "../../core/types.js";
 import { runUntil } from "../../core/untilLoop.js";
 import type { Executor } from "../../exec/executor.js";
+import { headCommand } from "../../exec/log.js";
 import type { Line } from "../describe.js";
 import type { LoopStart } from "../loopArgs.js";
 import { gray, NAMES } from "./constants.js";
 
 // /loop in the window (release 13a plan, part 2c; its D1 to D3, D6, D7 and D19), over the few functions it is handed, so
 // that it needs no screen. An until-done loop's rounds, check, stuck rule and order of endings are runUntil's, as -p's are.
-// Nothing of a loop is saved.
+// A timer loop's rounds are background subagents that write, one at a time (D8, D10). Nothing of a loop is saved.
 
-// The lines that only the window says (approved 2026-12-25, answers.md item 347).
+// The lines that only the window says (approved 2026-12-25, answers.md items 347 and 360).
 const WORDS = {
   command: (first: string) => `A loop's prompt cannot be a command (${first}).`,
   request: "The loop ended: a request failed.",
   turn: "The loop ended: a hook stopped its turn, or its prompt could not be sent.",
   limit: "The loop ended: a limit ran out.",
   check: "The loop ended: the check did not complete.",
+  skill: (n: number) => `The loop ended: round ${n}'s skill did not run.`,
+  round: (n: number) => `loop round ${n}`, // a timer round's task
   // The working line's labels, of the same item.
   checking: "Running the check",
   waiting: "Waiting for the loop's background commands",
@@ -54,7 +58,11 @@ export interface LoopParts {
   // The working line's label while the loop itself is at work, its check or its wait for commands, when a key's stop is
   // stop("turn"); undefined when it no longer is, or while something is held. It must not throw.
   doing: (label: string | undefined) => void;
-  tasks: Pick<Tasks, "all">;
+  tasks: Pick<Tasks, "all" | "start" | "stop" | "writes">;
+  // The wait before a timer loop's round `n`, its second or a later one: over when that round may start, or at once when
+  // `stop` comes or has come.
+  wait: (n: number, stop: AbortSignal) => Promise<void>;
+  sandbox: "off" | "live" | "copy";
   executor: Pick<Executor, "start">; // the check's, with `cwd`
   cwd: string;
   budget: Budget;
@@ -71,13 +79,14 @@ export type StoppedBy = Exclude<keyof typeof WINDOW_ENDED, "passed">;
 export interface RunningLoop {
   readonly repeat: LoopStart["repeat"];
   readonly max: number | undefined; // the rounds limit
-  round: number;
+  round: number; // a timer loop's: the last that was started, also between rounds
   sent: number; // the requests its own work has made
 }
 
 export function windowLoops(o: LoopParts) {
   // `stop`: its own, which its ledger uses too. `cut`: for what it lets go first, which its ledger never stops, nor does
-  // /loop stop while that is the user's own (`users`; answers.md item 382).
+  // /loop stop while that is the user's own (`users`; answers.md item 382); and for a timer loop's round, which goes on to
+  // its end after a request that cost nothing.
   let now: (RunningLoop & { stop: AbortController; cut: AbortController; users: boolean; by?: StoppedBy }) | undefined;
 
   // The limits in force now for a loop with this rounds limit.
@@ -96,37 +105,60 @@ export function windowLoops(o: LoopParts) {
   // rejects only for what nothing here expects, the loop over then too.
   const start = ({ repeat, maxRounds: max, prompt, first }: LoopStart): Promise<void> | undefined => {
     if (now) return refuse(ALREADY_RUNNING);
-    if (!("until" in repeat)) return refuse(WINDOW_USAGE); // no timer loops yet
+    const timer = "every" in repeat;
+    if (timer && !o.tasks.writes) throw new Error("a timer loop needs subagents that write"); // every window has them
     if (!hasLimit(limits(max))) return refuse(WINDOW_NEEDS_LIMIT);
     const costs = costRule(max);
     if (costs !== undefined) return refuse(costs);
     // A command of the window's, which wins over a skill of its name, or a mistyped one, which would be a paid turn.
     if (NAMES.includes(first.toLowerCase()) || (/^\/[^\s/:]+$/.test(first) && !o.skill(first)))
       return refuse(WORDS.command(visible(first)));
+    // A timer round takes no server's prompt, and no skill yet, which may be spelled as one.
+    if (timer && o.skill(first)) return refuse(WINDOW_USAGE);
+    if (timer && /^\/[^\s/:]+:\S/.test(first)) return refuse(WORDS.command(visible(first)));
     now = { repeat, max, round: 1, sent: 0, stop: new AbortController(), cut: new AbortController(), users: false };
-    o.say(gray(untilState(visible(repeat.until), 1, max)));
-    return untilDone(now, repeat.until, prompt);
+    if ("until" in repeat) {
+      o.say(gray(untilState(visible(repeat.until), 1, max)));
+      return untilDone(now, repeat.until, prompt);
+    }
+    o.say(gray(everyState(repeat.every, 1, max)));
+    if (o.sandbox === "off") o.say(gray(NO_COMMANDS));
+    return timed(now, prompt);
   };
 
-  const untilDone = async (loop: NonNullable<typeof now>, command: string, prompt: string): Promise<void> => {
-    const { max, stop: { signal }, cut } = loop;
+  // What the work of either kind needs, until `over`, when the loop is: its ledger, the context its requests are made in,
+  // and its last line after a request that cost nothing, none when an error the window showed had it.
+  const opened = (loop: NonNullable<typeof now>, kind: LoopContext["kind"]) => {
     const ledger = new Ledger({
       add: (row) => void (row.row === "sent" && loop.sent++),
       time: () => o.budget.snapshot().time.used,
       stop: () => loop.stop.abort(),
       // None once the loop is over: what it left running is the chat's then, and one that costs nothing stops nothing.
-      limits: () => (now === loop ? limits(max) : {}),
+      limits: () => (now === loop ? limits(loop.max) : {}),
     });
     ledger.ready();
-    const context: LoopContext = { kind: "until", ledger, budget: o.budget };
+    const context: LoopContext = { kind, ledger, budget: o.budget };
+    let freeSaid = false;
+    const onError = (e: ErrorEvent) => {
+      if (e.kind !== "tool" && loopNow() === context && e.message.includes(FREE_REQUEST)) freeSaid = true;
+    };
+    o.bus.on("error", onError);
+    const over = () => {
+      now = undefined;
+      o.bus.off("error", onError);
+    };
+    return { ledger, context, free: () => (freeSaid ? undefined : FREE_REQUEST), over };
+  };
+
+  const untilDone = async (loop: NonNullable<typeof now>, command: string, prompt: string): Promise<void> => {
+    const { max, stop: { signal }, cut } = loop;
+    const { ledger, context, free, over } = opened(loop, "until");
     let turn: Ended | void; // how its last turn ended
     let sending = false;
     let own: CommandTask[] = []; // the background commands that turn started, a writer's not among them
     let failed = false; // a request of its own turn's
-    let freeSaid = false; // FREE_REQUEST, in the message of an error the window showed
     const onError = (e: ErrorEvent) => {
       if (sending && failsTurn(e)) failed = true;
-      if (e.kind !== "tool" && loopNow() === context && e.message.includes(FREE_REQUEST)) freeSaid = true;
     };
     const send = async (what: string | Part[]): Promise<Ended | void> => {
       sending = true;
@@ -185,7 +217,7 @@ export function windowLoops(o: LoopParts) {
         case "stopped": return WINDOW_ENDED[loop.by!];
         case "time": case "requests": case "cost": case "unknown": return WORDS.limit;
         case "failed": return failed ? WORDS.request : turn && !("stuck" in turn) ? WORDS.turn : WORDS.check;
-        case "free": return freeSaid ? undefined : FREE_REQUEST;
+        case "free": return free();
       }
     };
     o.bus.on("error", onError);
@@ -209,11 +241,66 @@ export function windowLoops(o: LoopParts) {
         close: async () => {},
       });
     } finally {
-      now = undefined;
+      over();
       o.bus.off("error", onError);
     }
     const line = ending(how);
     if (line !== undefined) o.say(gray(line));
+  };
+
+  const timed = async (loop: NonNullable<typeof now>, prompt: string): Promise<void> => {
+    const { max, stop: { signal }, cut } = loop;
+    const { ledger, context, free, over } = opened(loop, "every");
+    // Runs round `n` to its end, its merge included. Gives how the loop ends, by the first of D10's reasons that holds, with
+    // its last line if that is still to be said; undefined when another round follows.
+    const round = async (n: number): Promise<{ line?: string } | undefined> => {
+      if (loop.by) return { line: WINDOW_ENDED[loop.by] };
+      if (ledger.blocked) return { line: free() };
+      // A limit that has run out comes first: the start below is refused, which has it said.
+      const costs = o.budget.turnRefusal() === undefined ? costRule(max) : undefined;
+      if (costs !== undefined) return { line: costs };
+      loop.round = n;
+      const before = loop.sent;
+      let t: SubagentTask;
+      try {
+        t = inLoop(context, () => o.tasks.start(prompt, { description: WORDS.round(n), background: true, writes: true, round: {} }));
+      } catch (err) {
+        if (err instanceof BudgetRefusal) return { line: WORDS.limit };
+        throw err;
+      }
+      // Through its task, so that it is told who stopped it; it may have been while the task started.
+      const stopRound = () => void o.tasks.stop(t.id);
+      if (cut.signal.aborted) stopRound();
+      else cut.signal.addEventListener("abort", stopRound);
+      await t.done.finally(() => cut.signal.removeEventListener("abort", stopRound));
+
+      const { stoppedBy, limit, stuck, skillNotRun } = t.round!;
+      const sent = loop.sent > before;
+      const how = stoppedBy || limit ? "stopped" : stuck !== undefined ? { stuck: visible(stuck) } : t.state === "done" ? "finished" : "failed";
+      const ended = () => o.say(gray(windowRound(n, max, t.id, how)));
+      const by = loop.by ?? (stoppedBy === "user" || stoppedBy === "tool" ? "stopped" : undefined);
+      if (by) {
+        // Stopped just after it had ended by itself, it may be one whose line would not be true: no request of its failed.
+        if (how === "stopped" || (sent && !skillNotRun)) ended();
+        return { line: WINDOW_ENDED[by] };
+      }
+      if (limit) return { line: WORDS.limit };
+      if (ledger.blocked) return { line: free() };
+      if (skillNotRun) return { line: WORDS.skill(n) };
+      if (!sent) {
+        o.say(gray(visible(headCommand(t.answer ?? ""))));
+        return { line: noRequest(n) };
+      }
+      ended();
+      return n === max ? { line: loopFinished(n, max) } : undefined;
+    };
+    let end: Awaited<ReturnType<typeof round>>;
+    try {
+      for (let n = 1; !(end = await round(n)); ) await o.wait(++n, signal);
+    } finally {
+      over();
+    }
+    if (end.line !== undefined) o.say(gray(end.line));
   };
 
   // Tells the running loop, if any, to stop; the first to do so is the one its ending names. It is over once what it stopped
