@@ -12,7 +12,7 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { outsideLoop } from "../../core/loopContext.js";
-import { costLeftAlone, lastLimit, NOT_RUNNING, WINDOW_USAGE } from "../../core/loopText.js";
+import { costLeftAlone, lastLimit, NOT_RUNNING } from "../../core/loopText.js";
 import { type Protection, visible } from "../../core/permissions.js";
 import { cannot, type Ended, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
@@ -274,7 +274,8 @@ export const queue = (ui: UI, fns: Fns) => {
   };
   // /loop (release 13a plan, part 2c): alone, the running loop's line (W52); `stop`; or a loop to start, which goes on once
   // this has given way. True when it must wait, in the queue: for an open list, a question, or a change of the conversation,
-  // each read with it in one read of the terminal, whose end goes on with the queue.
+  // each read with it in one read of the terminal, whose end goes on with the queue. Only an until-done loop holds the
+  // foreground: a timer loop's rounds run beside what the user does (piece 11).
   const loopCommand = (typed: Draft): boolean | void => {
     const loops = ui.loops.current!;
     const red = (text: string) => fns.say({ text: visible(text), color: "error" });
@@ -284,11 +285,12 @@ export const queue = (ui: UI, fns: Fns) => {
     if ("refused" in asked) return red(asked.refused);
     const { start } = asked;
     if (loops.running) return void loops.start(start); // it says that one runs
-    if ("every" in start.repeat) return red(WINDOW_USAGE); // no timer loops in the window yet (the plan's piece 11)
     if (ui.happening().waiting || ui.foreground.changing) {
       ui.queue.current.push(typed);
       return true;
     }
+    const broke = (err: unknown) => fns.say({ text: errorText(err), color: "error", block: true });
+    if ("every" in start.repeat) return void loops.start(start)?.catch(broke);
     const run = () => {
       ui.loopLine.current = typed;
       const over = loops.start(start);
@@ -299,7 +301,7 @@ export const queue = (ui: UI, fns: Fns) => {
         ui.loopLine.current = null;
       });
     };
-    void hold(run).catch((err) => fns.say({ text: errorText(err), color: "error", block: true }));
+    void hold(run).catch(broke);
   };
   // Whether what is typed while something works is read at once all the same, not from the queue, by the reading perform
   // uses: any /loop line while a loop runs, or is still being stopped; and while one holds the foreground, /exit, and what
@@ -1296,34 +1298,38 @@ export const queue = (ui: UI, fns: Fns) => {
   // left are settled once the window has ended and every writer with it (cli.tsx, endWriters).
   // While a loop holds the foreground /exit is read at once (readAtOnce), so its turn, its check or what it lets go first may
   // run: that is stopped first of all, and the loop waited for with the writers, so that its last line is said and no box
-  // goes while a check's kill runs (release 13a plan, part 2c, piece 7).
+  // goes while a check's kill runs (release 13a plan, part 2c, piece 7). A timer loop ends with its round, a writer, or at
+  // once in its wait (piece 11).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
+    const loop = ui.loops.current?.running !== undefined;
     ui.loops.current?.stop("closing");
     if (ui.foreground.held) ui.abort.current?.abort(); // a model pick's work too, which the loop only waits for
     ui.foreground.wake(); // a loop asleep in the foreground hears of it
     clearTimeout(ui.idleWait.current); // the window is closing: no idle_prompt (idle, above)
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
     const stopping = ui.budget?.stopping();
-    if (!stopping) return closeAll();
+    if (!stopping) return closeAll(loop);
     ui.tasks.cancelMerges();
     ui.rerender((n) => n + 1);
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
     void Promise.race([stopping.then(() => true, () => true), cut]).then((ended) => {
       ui.budgetWait.current = null;
-      closeAll(ended === true);
+      closeAll(loop && ended === true);
     });
   };
-  // `waits`: whether it waits for a loop, not once a second close has cut the wait before this one.
-  const closeAll = (waits = true) => {
+  // `loop`: whether it waits for the loop that ran as the window began to leave, not once a second close has cut the wait
+  // before this one.
+  const closeAll = (loop: boolean) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
     // Its last line drawn before Ink ends, as SessionEnd's are (endSession, below).
-    const looped = waits && ui.foreground.over?.then(() => new Promise((resolve) => setTimeout(resolve, 0)));
-    void Promise.race([Promise.all([ui.tasks.finishing(), looped]), cut])
+    const finishing = ui.tasks.finishing();
+    const looped = loop && Promise.all([finishing, ui.foreground.over]).then(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    void Promise.race([Promise.all([finishing, looped]), cut])
       .then(() => {
         ui.budgetWait.current = null;
         return c ? review(c) : false;

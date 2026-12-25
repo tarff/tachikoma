@@ -485,7 +485,11 @@ export function App(props: AppProps) {
       bus: ui.bus,
       say: (line) => {
         latest.current.endRun();
-        latest.current.say(own && ui.lastSaid.current === own ? line : { ...line, block: true });
+        const under = own !== null && ui.lastSaid.current === own;
+        const { current: first } = ui.command; // whether a command's first line is still to come, which is a block (output.ts)
+        if (under) ui.command.current = false;
+        latest.current.say(under ? line : { ...line, block: true });
+        ui.command.current = first;
         own = ui.lastSaid.current;
       },
     });
@@ -551,7 +555,8 @@ export function App(props: AppProps) {
     };
     // A background subagent's or command's ending is shown when it comes, in the same words (background commands plan,
     // Task 9): a command is `done` (finished) at exit code 0, `failed` at any other end of its own, `stopped` when stopped.
-    // Its answer or output is read at once when idle.
+    // Its answer or output is read at once when idle. A loop's round is not among them: the loop says how it ended (release
+    // 13a plan, part 2c, D8).
     // Each report numbered as it arrives, as Tasks says on the bus at each (#step); a task no longer running is dropped
     // (step 19's review, answers.md item 48).
     const numberReports = () => {
@@ -567,7 +572,7 @@ export function App(props: AppProps) {
     const onTasks = () => {
       numberReports();
       for (const t of ui.tasks.all) {
-        if (!t.background || t.state === "running" || t.state === "waiting" || ui.announced.current.has(t.id)) continue;
+        if (!t.background || (t.kind === "subagent" && t.round) || t.state === "running" || t.state === "waiting" || ui.announced.current.has(t.id)) continue;
         ui.announced.current.add(t.id);
         latest.current.endRun();
         sayNotice({ text: `${t.id} ${t.state === "done" ? "finished" : t.state}`, color: "muted" });
@@ -750,7 +755,7 @@ export function App(props: AppProps) {
     ui.mouse?.on("mouse", onReport);
     return () => {
       ui.ended.current = true;
-      ui.loops.current?.stop("closing"); // its turn, check or wait, unless the close has told it already (queue.ts, leave)
+      ui.loops.current?.stop("closing"); // its turn, round, check or wait, unless the close has told it already (queue.ts, leave)
       ui.foreground.wake(); // a loop asleep in the foreground hears that the window is gone
       // Ink ending (a crash, or a signal) lets the keyboard go, so raw mode goes off and the process can end (input.ts,
       // hold), whatever held it: the view printed out, the rest of a paste dropped after it, or a switch, whose own ending

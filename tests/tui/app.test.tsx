@@ -156,12 +156,15 @@ vi.mock("../../src/sandbox/merge.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/sandbox/merge.js")>();
   return { ...real, checkMerge: vi.fn(real.checkMerge), writeMerge: vi.fn(real.writeMerge) };
 });
-// The loops of the window opened last, as App.tsx makes them, so a test can start a timer loop in it, which no typed line
-// does before piece 11 (release 13a plan, part 2c, piece 9b); they run as they are.
-const madeLoops = vi.hoisted(() => ({}) as { last: ReturnType<typeof import("../../src/tui/app/loop.js").windowLoops> });
+// The loops of the window opened last, as App.tsx makes them, so a test can start one in it and wait for its end (release 13a
+// plan, part 2c, piece 9b); they run as they are, but for a timer loop's waits by `clock`, when a test gives one (piece 11).
+const madeLoops = vi.hoisted(() => ({}) as {
+  last: ReturnType<typeof import("../../src/tui/app/loop.js").windowLoops>;
+  clock?: import("../../src/tui/app/loop.js").LoopParts["clock"];
+});
 vi.mock("../../src/tui/app/loop.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/tui/app/loop.js")>();
-  return { ...real, windowLoops: (...args: Parameters<typeof real.windowLoops>) => (madeLoops.last = real.windowLoops(...args)) };
+  return { ...real, windowLoops: (o: Parameters<typeof real.windowLoops>[0]) => (madeLoops.last = real.windowLoops({ ...o, clock: madeLoops.clock })) };
 });
 
 // Wait until the screen shows `text`; the session runs real file I/O in the background.
@@ -23196,9 +23199,8 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     ['/loop --until "npm test" --max-rounds 3 /my-skil fix it', "A loop's prompt cannot be a command (/my-skil)."],
     ["/loop", "No loop is running."],
     ["/loop stop", "No loop is running."],
-    // Temporary: until piece 11 gives the window timer loops.
-    ["/loop --every 30m x", "Usage: /loop --until"],
-    ["/loop --every 30m --max-rounds 3 x", "Usage: /loop --until"],
+    ["/loop --every 30m", "Usage: /loop --until"],
+    ["/loop --every soon --max-rounds 3 x", "--every must be a time such as 30m or 1h, or a shortest and a longest wait such as"],
   ])("loop: %s is never a paid turn, typed or queued beside a message", async (line, says) => {
     const { held, lead, asked } = asking();
     const { app } = await mount([], { lead, executor: checks().executor });
@@ -24344,6 +24346,576 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       await type(app, LINE);
       await until(app, "Working");
       expect([held.asked.length, part(app)]).toEqual([1, []]);
+    });
+  });
+});
+
+// Release 13a plan, part 2c, piece 11 (its D8 to D11, D18 and D19): /loop --every typed in the window starts loop.ts's timer
+// loop, its rounds real background subagents in copies of their own. Every limit, interval and count below is a test
+// fixture, not a setting; no loop here has more than 3 rounds.
+describe("/loop --every in the window", { timeout: 30_000 }, () => {
+  const LINE = "/loop --every 30m --max-rounds 2 look for issues";
+  const SHOWN = "Loop: every 30m, round 1 of 2 running.";
+  const ENDED = "The loop was stopped.";
+  const CLOSING = "The loop ended: the window is closing.";
+  const FINISHED = "The loop finished: 2 of 2 rounds.";
+  const ROUND = "Loop round 1 of 2 (t1): ";
+  const QUESTION = "merge t1 (loop round 1)'s changes into your project: 1 file";
+  const HALF_HOUR = 30 * 60_000;
+  const plain = (app: ReturnType<typeof render>) => stripVTControlCharacters(app.lastFrame()!);
+  const times = (app: ReturnType<typeof render>, text: string) => plain(app).split(text).length - 1;
+  // How often the window said `text` by its last drawing, which Ink ends with an empty one here.
+  const said = (app: ReturnType<typeof render>, text: string) =>
+    stripVTControlCharacters(app.frames.findLast((f) => f.trim() !== "")!).split(text).length - 1;
+  const settled = () => new Promise((r) => setTimeout(r, 200)); // room for what must not come
+  // As waitFor, for longer: a round copies its project first.
+  const soon = async (check: () => boolean) => {
+    for (let i = 0; i < 200 && !check(); i++) await tick();
+    expect(check()).toBe(true);
+  };
+  // A clock for the loop's waits, which only the test moves on.
+  function handClock() {
+    let at = Date.now();
+    const timers = new Set<{ due: number; fn: () => void }>();
+    return {
+      now: () => at,
+      setTimer: (fn: () => void, ms: number) => {
+        const t = { due: at + ms, fn };
+        timers.add(t);
+        return t;
+      },
+      clearTimer: (t: unknown) => void timers.delete(t as { due: number; fn: () => void }),
+      move: (ms: number) => {
+        at += ms;
+        for (const t of [...timers]) if (t.due <= at && timers.delete(t)) t.fn();
+      },
+      waiting: () => timers.size,
+    };
+  }
+  // A window whose lead and rounds each wait for their answers, both paid models by their meters on its budget, the loop's
+  // waits by the clock above unless `real`. Merges are not asked about unless the mode is.
+  async function windowed({ real = false, budget = new Budget(), ...o }: Parameters<typeof mount>[1] & { real?: boolean } = {}) {
+    const paid = (model: Provider): Provider => {
+      const meter = new Meter(budget, model.id, (async () => new Response("{}")) as typeof fetch);
+      return {
+        id: model.id,
+        complete: (req) =>
+          meter.run(req, async ({ signal }) => {
+            await meter.fetch("https://api.test/v1", { signal: signal! });
+            return model.complete(req);
+          }),
+      };
+    };
+    const held = new Held("openrouter:lead/model");
+    const worker = new Held("openrouter:some/model");
+    const clock = handClock();
+    madeLoops.clock = real ? undefined : clock;
+    const m = await mount([], { lead: paid(held), worker: paid(worker), writes: true, mode: "project", budget, ...o });
+    madeLoops.clock = undefined;
+    // How many subagents have been started: at once at a round's start, where its model is asked only once its copy is made.
+    const start = vi.spyOn(m.tasks, "start");
+    return { ...m, held, worker, clock, budget, loops: madeLoops.last, started: () => start.mock.calls.length };
+  }
+  // The same with a loop typed, its first round's model asked.
+  async function looping(o: Parameters<typeof windowed>[0] = {}, line = LINE) {
+    const m = await windowed(o);
+    await type(m.app, line);
+    await soon(() => m.worker.asked.length === 1);
+    return m;
+  }
+  // The same, its first round over and the loop waiting for the second.
+  async function waiting(o: Parameters<typeof windowed>[0] = {}, line = LINE) {
+    const m = await looping(o, line);
+    m.worker.answer({ ...reply("looked around"), cost: 0.01 });
+    await soon(() => m.loops.running?.next !== undefined);
+    await until(m.app, "Waiting: round 2 starts at");
+    return m;
+  }
+  const askedOf = (m: { held: Held }) => m.held.asked.map((r) => texts(r.messages.at(-1)!).join("|"));
+  const everything = (r: CompletionRequest) => JSON.stringify([r.system, r.messages]);
+  const WRITE = () => callTool("w1", "write_file", { path: "new.txt", content: "hi\n" });
+
+  it("loop: --every runs its rounds beside an idle lead, saying each line once, counting down between them, and ends", async () => {
+    const { app, held, worker, tasks } = await looping({ real: true }, "/loop --every 2s --max-rounds 2 look for issues");
+    const start = "Loop: every 2s, round 1 of 2 running.\nThis loop's rounds can read and edit files but not run commands, as the sandbox is off.\n";
+    expect(plain(app)).toContain(start);
+    expect(texts(worker.asked[0]!.messages.at(-1)!)).toEqual(["look for issues"]);
+    worker.answer("looked around");
+    await until(app, `${ROUND}finished. /tasks t1 shows its answer.\nWaiting: round 2 starts at `);
+    await soon(() => worker.asked.length === 2);
+    expect(app.frames.some((f) => /\bloop: next in [12]s/.test(stripVTControlCharacters(f)))).toBe(true);
+    worker.answer("looked again");
+    await until(app, `Loop round 2 of 2 (t2): finished. /tasks t2 shows its answer.\n${FINISHED}`);
+    await settled();
+    expect([times(app, "t1 finished"), times(app, "t2 finished"), times(app, ROUND), times(app, FINISHED)]).toEqual([0, 0, 1, 1]);
+    expect([held.asked.length, tasks.wakes(), tasks.take(), worker.asked.length]).toEqual([0, false, [], 2]);
+    expect(plain(app)).not.toContain("looked");
+    await type(app, "/tasks t1");
+    await until(app, "looked around");
+  });
+
+  it("loop: a timer loop is refused with no limit, nothing started, and goes ahead with one of /budget's alone", async () => {
+    const { app, worker, tasks, loops } = await windowed();
+    await type(app, "/loop --every 30m look");
+    await untilOnScreen(app, "A loop needs a limit: add --max-rounds, or set one first with /budget time, /budget requests or /budget cost.");
+    await settled();
+    expect([tasks.all.length, loops.running]).toEqual([0, undefined]);
+    await type(app, "/budget requests 5");
+    await type(app, "/loop --every 30m look");
+    await until(app, "Loop: every 30m, round 1 running.");
+    await soon(() => worker.asked.length === 1);
+  });
+
+  it("loop: a timer loop is refused with a dollar limit alone and a model that runs on this computer, nothing started", async () => {
+    const { app, tasks } = await windowed({ budget: new Budget({ limits: { cost: UNITS_PER_DOLLAR } }), worker: new Held("ollama:w") });
+    await type(app, "/loop --every 30m look");
+    await untilOnScreen(app, costAlone("The cost limit", "ollama:w"));
+    expect(tasks.all).toHaveLength(0);
+  });
+
+  // A skill's too, until piece 15.
+  it("loop: a timer loop is refused with a command, a mistyped one, a server's prompt or a skill as its prompt, nothing started", async () => {
+    const home = tempDir("tachi-skills-home-");
+    const dir = path.join(home, ".tachikoma", "skills", "fixer");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "SKILL.md"), "---\nname: fixer\ndescription: d\n---\nFix this: $ARGUMENTS\n");
+    const { app, held, tasks } = await windowed({ skills: { home } });
+    for (const [prompt, says] of [
+      ["/clear", "A loop's prompt cannot be a command (/clear)."],
+      ["/my-skil fix it", "A loop's prompt cannot be a command (/my-skil)."],
+      ["/server:prompt x", "A loop's prompt cannot be a command (/server:prompt)."],
+      ["/fixer the tests", "Usage: /loop --until"],
+    ] as const) {
+      await type(app, `/loop --every 30m --max-rounds 2 ${prompt}`);
+      await until(app, says);
+    }
+    expect([tasks.all.length, held.asked.length]).toEqual([0, 0]);
+  });
+
+  it("loop: nothing of a timer loop's round reaches the lead, while another background subagent's end still wakes it", async () => {
+    const m = await waiting();
+    const { app, held, worker, tasks } = m;
+    tasks.start("find x", { description: "find x", background: true });
+    await soon(() => worker.asked.length === 2);
+    expect(held.asked).toHaveLength(0);
+    worker.answer("x is there");
+    await until(app, "t2 finished");
+    await waitFor(() => held.asked.length === 1);
+    expect(askedOf(m)[0]).toContain("x is there");
+    held.answer("read it");
+    await gone(app, "Esc to stop");
+    await type(app, "and now?");
+    await waitFor(() => held.asked.length === 2);
+    for (const r of held.asked) {
+      expect(everything(r)).not.toContain("looked around");
+      expect(everything(r)).not.toContain("loop round");
+      expect(everything(r)).not.toContain("t1");
+    }
+  });
+
+  it("loop: a message typed during a timer round is answered at once, its request not the loop's", async () => {
+    const m = await looping();
+    const { app, held, worker, loops } = m;
+    await type(app, "mine");
+    await waitFor(() => held.asked.length === 1);
+    expect([askedOf(m), loops.running!.sent]).toEqual([["mine"], 1]);
+    const offered = (r: CompletionRequest) => r.tools.some((t) => t.name === "report_stuck");
+    expect([offered(held.asked[0]!), offered(worker.asked[0]!)]).toEqual([false, true]);
+    held.answer("yours");
+    await until(app, "yours");
+    await gone(app, "Esc to stop");
+    expect([worker.asked.length, loops.running!.round, plain(app).includes(ROUND)]).toEqual([1, 1, false]);
+    worker.answer("looked");
+    await until(app, `${ROUND}finished.`);
+  });
+
+  it.each([["Esc", "\u001b"], ["Ctrl-C", "\u0003"]])("loop: %s during the user's own turn stops that alone, a timer round and its loop going on", async (_name, key) => {
+    const { app, held, worker, loops, tasks } = await looping();
+    await type(app, "mine");
+    await waitFor(() => held.asked.length === 1);
+    await press(app, key);
+    await gone(app, "Esc to stop");
+    await settled();
+    expect([tasks.all[0]!.state, loops.running?.round]).toEqual(["running", 1]);
+    worker.answer("looked");
+    await until(app, `${ROUND}finished.`);
+    await type(app, "again"); // in the wait too
+    await waitFor(() => held.asked.length === 2);
+    await press(app, key);
+    await gone(app, "Esc to stop");
+    await settled();
+    expect([loops.running?.next !== undefined, times(app, ENDED), plain(app).includes("The loop ended")]).toEqual([true, 0, false]);
+  });
+
+  it("loop: /loop, /loop stop and a second loop are answered at once beside a timer loop, also during the user's own turn", async () => {
+    const { app, held, clock, loops, started } = await waiting();
+    await type(app, "mine");
+    await waitFor(() => held.asked.length === 1);
+    await press(app, "/loop", "\r", "/loop --every 1h --max-rounds 2 x", "\r", '/loop --until "npm test" --max-rounds 2 x', "\r");
+    expect([times(app, "Loop: every 30m, round 1 of 2, next in 30m."), times(app, "A loop is already running; /loop stop ends it.")]).toEqual([1, 2]);
+    await press(app, "/loop stop", "\r");
+    await until(app, ENDED);
+    expect([loops.running, clock.waiting(), plain(app).includes("Esc to stop")]).toEqual([undefined, 0, true]);
+    clock.move(3 * HALF_HOUR);
+    held.answer("yours");
+    await until(app, "yours");
+    await settled();
+    expect([started(), held.asked.length]).toEqual([1, 1]);
+  });
+
+  it("loop: /loop stop during a timer round stops it, its edits kept and not merged, and none follows", async () => {
+    const { app, worker, tasks, ctx, data, clock, loops, started } = await looping();
+    worker.answer(WRITE());
+    await soon(() => worker.asked.length === 2);
+    await type(app, "/loop stop");
+    await until(app, `${ROUND}stopped.\n${ENDED}`);
+    expect([tasks.all.map((t) => t.state), loops.running, clock.waiting()]).toEqual([["stopped"], undefined, 0]);
+    expect(existsSync(path.join(ctx.root, "new.txt"))).toBe(false);
+    expect((await keptCopies("s1", data!)).map((k) => k.record.id)).toEqual(["t1"]);
+    clock.move(3 * HALF_HOUR);
+    await settled();
+    expect([started(), worker.asked.length, times(app, "t1 stopped")]).toEqual([1, 2, 0]);
+  });
+
+  it("loop: /tasks stop of a timer round ends the loop", async () => {
+    const { app, loops } = await looping();
+    await type(app, "/tasks stop t1");
+    await until(app, `${ROUND}stopped.\n${ENDED}`);
+    expect(loops.running).toBeUndefined();
+  });
+
+  it("loop: a timer round's merge being written when /loop stop comes is finished, the line saying so", async () => {
+    const fn = vi.mocked(writeMerge);
+    const real = fn.getMockImplementation()!;
+    onTestFinished(() => void fn.mockImplementation(real));
+    let free: (() => void) | undefined;
+    fn.mockImplementation(async (...a) => {
+      await new Promise<void>((r) => (free = r));
+      return real(...a);
+    });
+    const { app, worker, ctx, loops } = await looping();
+    worker.answer(WRITE());
+    await soon(() => worker.asked.length === 2);
+    worker.answer("wrote it");
+    await soon(() => free !== undefined);
+    await type(app, "/loop stop");
+    await settled();
+    expect([times(app, ENDED), loops.running !== undefined]).toEqual([0, true]);
+    free!();
+    await untilOnScreen(app, `${ROUND}stopped, but its changes had already been merged. /tasks t1 shows them.`);
+    await until(app, ENDED);
+    expect(readFileSync(path.join(ctx.root, "new.txt"), "utf8")).toBe("hi\n");
+  });
+
+  describe("at the merge question", () => {
+    async function asked() {
+      const m = await looping({ mode: "ask" });
+      m.worker.answer(WRITE());
+      await soon(() => m.worker.asked.length === 2);
+      m.worker.answer("wrote it");
+      await soon(() => plain(m.app).includes(QUESTION));
+      return m;
+    }
+
+    it("loop: Ctrl-C at a timer round's merge question stops the round and ends the loop", async () => {
+      const { app, ctx, loops } = await asked();
+      await press(app, "\u0003");
+      await until(app, `${ROUND}stopped.\n${ENDED}`);
+      expect([existsSync(path.join(ctx.root, "new.txt")), loops.running]).toEqual([false, undefined]);
+    });
+
+    it("loop: Esc at a timer round's merge question only declines it, and the next round follows", async () => {
+      const { app, ctx, worker, clock } = await asked();
+      clock.move(1000); // time goes on while the question waits, and no round starts
+      await press(app, "\u001b");
+      await until(app, `${ROUND}finished.`);
+      await until(app, "Waiting: round 2 starts at");
+      expect(existsSync(path.join(ctx.root, "new.txt"))).toBe(false);
+      clock.move(HALF_HOUR);
+      await soon(() => worker.asked.length === 3);
+    });
+  });
+
+  it("loop: /budget requests off is refused beside a timer loop with no other limit, and allowed after it", async () => {
+    const budget = new Budget({ limits: { requests: 9 } });
+    const { app } = await waiting({ budget }, "/loop --every 30m look");
+    await type(app, "/budget requests off");
+    await untilOnScreen(app, "The request limit was not removed: the running loop would have no limit left. Set another limit first, or /loop stop.");
+    expect(budget.snapshot().requests.max).toBe(9);
+    await press(app, "/loop stop", "\r", "/budget requests off", "\r");
+    await until(app, "Request limit removed.");
+    expect(budget.snapshot().requests.max).toBeUndefined();
+  });
+
+  it("loop: the user's own message using the last request ends a waiting timer loop, and is answered", async () => {
+    const { app, held, started, clock, loops } = await waiting({ budget: new Budget({ limits: { requests: 2 } }) });
+    await type(app, "mine");
+    await until(app, "The loop ended: a limit ran out.");
+    expect([loops.running, clock.waiting()]).toEqual([undefined, 0]);
+    held.answer("yours");
+    await until(app, "yours");
+    clock.move(3 * HALF_HOUR);
+    await settled();
+    expect([started(), times(app, "The loop ended: a limit ran out.")]).toEqual([1, 1]);
+  });
+
+  it("loop: an error a timer loop did not expect is said in red once, the loop over", async () => {
+    let m!: Awaited<ReturnType<typeof windowed>>;
+    await inColour(1, async () => {
+      m = await windowed();
+      vi.spyOn(m.tasks, "start").mockImplementation(() => {
+        throw new Error("the task list broke");
+      });
+      await type(m.app, LINE);
+      await until(m.app, "the task list broke");
+      expect(m.app.lastFrame()).toContain("\u001b[31mthe task list broke");
+    });
+    expect([times(m.app, "the task list broke"), m.loops.running, m.clock.waiting()]).toEqual([1, undefined, 0]);
+    await type(m.app, "mine"); // the window goes on
+    await waitFor(() => m.held.asked.length === 1);
+  });
+
+  // No round starts while the conversation is being changed; once it has been, exactly one does (D18).
+  describe("while the conversation is changed", () => {
+    const REFUSED = "waits until no subagent or command is running: t1 still running. /tasks stop stops them.";
+    // SessionEnd's hook, which waits for `go`.
+    function holding() {
+      let go: (() => void) | undefined;
+      const runs = configRuns(() => new Promise<Ran>((r) => (go = () => r(ran()))), ["SessionEnd"]);
+      return { hooks: [configHook({ event: "SessionEnd" })], runs, go: () => go!() };
+    }
+    // The ids of the subagents a session's file names.
+    const subagentsOf = (m: { sessions: string }, id: string) =>
+      readFileSync(sessionPaths(m.sessions, id).file, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { t: string; id: string })
+        .flatMap((l) => (l.t === "subagent" ? [l.id] : []));
+    // The round due half an hour on is held back, though the time goes by three times over.
+    const heldBack = async ({ clock, started }: Awaited<ReturnType<typeof windowed>>) => {
+      for (let i = 0; i < 3; i++) clock.move(HALF_HOUR);
+      await settled();
+      expect(started()).toBe(1);
+    };
+    // Then one round starts, the loop's last, under the session the window now has.
+    const onceUnder = async (m: Awaited<ReturnType<typeof windowed>>, old?: string) => {
+      await soon(() => m.worker.asked.length === 2);
+      await settled();
+      expect([m.started(), m.loops.running?.round]).toEqual([2, 2]);
+      expect(subagentsOf(m, m.session.id).at(-1)).toBe("t2");
+      if (old !== undefined) expect([m.session.id === old, subagentsOf(m, old)]).toEqual([false, ["t1"]]);
+      m.worker.answer("looked again");
+      await until(m.app, FINISHED);
+      await gone(m.app, "Esc to stop");
+      expect(m.started()).toBe(2);
+    };
+    const other = async () => {
+      const first = await mount([reply("noted")], { save: true });
+      await type(first.app, "another talk");
+      await until(first.app, "noted");
+      first.app.unmount();
+      return first.sessions;
+    };
+
+    it("loop: /clear is refused during a timer round, and between rounds leaves the loop running, the next round under the new session", async () => {
+      const m = await looping({ save: true });
+      const { id } = m.session;
+      await type(m.app, "/clear");
+      await untilOnScreen(m.app, `/clear ${REFUSED}`);
+      expect(m.session.id).toBe(id);
+      m.worker.answer("looked around");
+      await until(m.app, "Waiting: round 2 starts at");
+      await type(m.app, "/clear");
+      await until(m.app, "Started a new session");
+      expect(m.loops.running?.next).toBeDefined();
+      m.clock.move(HALF_HOUR);
+      await onceUnder(m, id);
+    });
+
+    it("loop: a round due while /resume's list is open starts once the picked session is open, its hooks run", async () => {
+      const sessions = await other();
+      const { hooks, runs, go } = holding();
+      const m = await waiting({ save: true, sessions, hooks });
+      const { id } = m.session;
+      await type(m.app, "/resume");
+      await until(m.app, "another talk");
+      await heldBack(m);
+      await press(m.app, "\r");
+      await waitFor(() => runs.length === 1);
+      await heldBack(m); // the list has closed, and the pick's work goes on
+      go();
+      await until(m.app, "Resumed: another talk.");
+      await onceUnder(m, id);
+    });
+
+    it("loop: a round due while /resume's list is open starts once the list is closed, in the same session", async () => {
+      const m = await waiting({ save: true, sessions: await other() });
+      await type(m.app, "/resume");
+      await until(m.app, "another talk");
+      await heldBack(m);
+      await press(m.app, "\u001b");
+      await onceUnder(m);
+    });
+
+    it.each(["/clear", "/branch"])("loop: a round due while %s's work goes on starts once that is over", async (command) => {
+      const { hooks, runs, go } = holding();
+      const m = await looping({ save: true, hooks });
+      await type(m.app, "a talk"); // so /branch has one to copy
+      m.held.answer("noted");
+      await until(m.app, "noted");
+      m.worker.answer("looked around");
+      await until(m.app, "Waiting: round 2 starts at");
+      const { id } = m.session;
+      await type(m.app, command);
+      await waitFor(() => runs.length === 1);
+      await heldBack(m);
+      go();
+      await onceUnder(m, id);
+    });
+
+    it("loop: the same when /clear waited in the queue behind the user's own turn", async () => {
+      const { hooks, runs, go } = holding();
+      const m = await waiting({ save: true, hooks });
+      const { id } = m.session;
+      await type(m.app, "a talk");
+      await press(m.app, "/clear", "\r");
+      m.held.answer("noted");
+      await waitFor(() => runs.length === 1);
+      await heldBack(m);
+      go();
+      await onceUnder(m, id);
+    });
+
+    it("loop: a round due while a rewind's work goes on starts once that is over", async () => {
+      const m = await waiting({ save: true });
+      for (const [prompt, answer] of [["one", "One."], ["two", "Two."]] as const) {
+        await type(m.app, prompt);
+        m.held.answer(answer);
+        await until(m.app, answer);
+        await gone(m.app, "Esc to stop");
+      }
+      await type(m.app, "/rewind");
+      await until(m.app, REWIND_WORDS.heading);
+      await heldBack(m);
+      await press(m.app, "\r", "\u001b[B", "\u001b[B", "\r"); // prompt 2: Summarize up to here
+      await waitFor(() => m.held.asked.length === 3);
+      await heldBack(m);
+      m.held.answer("S.");
+      await until(m.app, REWIND_WORDS.summarizedUpTo(2));
+      await onceUnder(m);
+    });
+
+    it("loop: /loop stop while a due round is held back ends the loop, and none starts after the change", async () => {
+      const { hooks, runs, go } = holding();
+      const m = await waiting({ save: true, hooks });
+      await type(m.app, "/clear");
+      await waitFor(() => runs.length === 1);
+      await heldBack(m);
+      await press(m.app, "/loop stop", "\r");
+      await until(m.app, ENDED);
+      go();
+      await until(m.app, "Started a new session");
+      m.clock.move(HALF_HOUR);
+      await settled();
+      expect([m.started(), m.loops.running]).toEqual([1, undefined]);
+    });
+
+    // `/resume` and `/loop` in one read of the terminal, as for an until-done loop.
+    it("loop: --every read under /resume's open list waits until it closes", async () => {
+      const m = await windowed({ save: true, sessions: await other() });
+      m.app.stdin.write("/resume");
+      await tick();
+      m.app.stdin.write("\r");
+      m.app.stdin.write(LINE);
+      m.app.stdin.write("\r");
+      await until(m.app, "Esc close");
+      await settled();
+      expect([m.tasks.all.length, m.loops.running]).toEqual([0, undefined]);
+      await press(m.app, "\u001b");
+      await soon(() => m.worker.asked.length === 1);
+      expect(times(m.app, SHOWN)).toBe(1);
+    });
+  });
+
+  describe("leaving", () => {
+    const notMerged = async (m: Awaited<ReturnType<typeof windowed>>) => {
+      expect(existsSync(path.join(m.ctx.root, "new.txt"))).toBe(false);
+      expect((await keptCopies("s1", m.data!)).map((k) => k.record.id)).toEqual(["t1"]);
+    };
+
+    it("loop: /exit during a timer round stops it, keeps its edits for review, and says so before the window leaves", async () => {
+      const closed = vi.fn(async () => {});
+      const m = await looping({ closeMemory: closed });
+      m.worker.answer(WRITE());
+      await soon(() => m.worker.asked.length === 2);
+      await type(m.app, "/exit");
+      await waitFor(() => closed.mock.calls.length === 1);
+      expect(said(m.app, `${ROUND}stopped.\n${CLOSING}`)).toBe(1);
+      await expectExited(m.app);
+      expect([m.worker.asked.length, m.loops.running, m.clock.waiting()]).toEqual([2, undefined, 0]);
+      await notMerged(m);
+    });
+
+    it.each([["/exit", ["/exit", "\r"]], ["Ctrl-C twice", ["\u0003", "\u0003"]]])("loop: %s between timer rounds ends the loop, saying so, and none starts", async (_name, keys) => {
+      // Memory's closing, the last step of leaving, held so that time can go by meanwhile.
+      let go!: () => void;
+      const closed = vi.fn(() => new Promise<void>((r) => (go = r)));
+      const m = await waiting({ closeMemory: closed });
+      await press(m.app, ...keys);
+      await waitFor(() => closed.mock.calls.length === 1);
+      expect([said(m.app, CLOSING), m.loops.running, m.clock.waiting()]).toEqual([1, undefined, 0]);
+      m.clock.move(3 * HALF_HOUR);
+      await settled();
+      expect(m.started()).toBe(1);
+      go();
+      await expectExited(m.app);
+    });
+
+    it("loop: /exit at the merge question of a timer round leaves too, nothing merged", async () => {
+      const closed = vi.fn(async () => {});
+      const m = await looping({ mode: "ask", closeMemory: closed });
+      m.worker.answer(WRITE());
+      await soon(() => m.worker.asked.length === 2);
+      m.worker.answer("wrote it");
+      await soon(() => plain(m.app).includes(QUESTION));
+      await press(m.app, "\u0004", "\u0004"); // the question has the keys
+      await waitFor(() => closed.mock.calls.length === 1);
+      expect(said(m.app, CLOSING)).toBe(1);
+      await notMerged(m);
+    });
+
+    it("loop: /exit ends a waiting timer loop at once, while the budget's stop of a task is still waited for", async () => {
+      const closed = vi.fn(async () => {});
+      const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+      const m = await waiting({ budget, closeMemory: closed }, "/loop --every 30m --max-rounds 2 look");
+      const stop = vi.spyOn(m.loops, "stop");
+      m.tasks.adopt({ ...standInRun(new Promise(() => {})), stopsLater: true, stop: () => {} }, { command: "npm run dev" });
+      budget.settle({ units: UNITS_PER_DOLLAR });
+      await until(m.app, "The loop ended: a limit ran out.");
+      await type(m.app, "/exit");
+      expect([stop.mock.calls, closed.mock.calls.length]).toEqual([[["closing"]], 0]);
+      await press(m.app, "\u0003");
+      await waitFor(() => closed.mock.calls.length === 1);
+    });
+
+    // As after a crash or a signal: the teardown is all that tells the loop.
+    it.each(["round", "wait", "merge question"] as const)("loop: a window that goes without its close ends a timer loop during its %s", async (at) => {
+      const m = await (at === "wait" ? waiting() : looping({ mode: at === "round" ? "project" : "ask" }));
+      if (at !== "wait") {
+        m.worker.answer(WRITE());
+        await soon(() => m.worker.asked.length === 2);
+      }
+      if (at === "merge question") {
+        m.worker.answer("wrote it");
+        await soon(() => plain(m.app).includes(QUESTION));
+      }
+      const asked = m.worker.asked.length;
+      const stop = vi.spyOn(m.loops, "stop");
+      m.app.unmount();
+      expect(stop.mock.calls).toEqual([["closing"]]);
+      await soon(() => m.loops.running === undefined);
+      expect([m.tasks.running, m.clock.waiting()]).toEqual([0, 0]);
+      m.clock.move(3 * HALF_HOUR);
+      await settled();
+      expect([m.worker.asked.length, m.started()]).toEqual([asked, 1]);
+      if (at !== "wait") await notMerged(m);
     });
   });
 });
