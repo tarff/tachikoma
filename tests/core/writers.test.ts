@@ -95,6 +95,9 @@ function privateTemp(prefix: string): string {
 // 1.1 s (1,051 and 1,102 ms on 2026-12-16), times 3.07, the slowest stretch recorded for CI's Windows machine
 // (vitest.config.ts): 1,100 x 3.07 = 3,377 ms. A wait that passes ends at once, so the longer one costs nothing.
 const COPY_WAIT_MS = 3_377;
+// The same for a round's subagent with the sandbox on, whose first request comes after two copies, two stand-in boxes and a
+// command: 1,139 to 1,389 ms (six runs, 2026-12-25), the slowest times 3.07: 1,389 x 3.07 = 4,265 ms.
+const BOXED_FORK_WAIT_MS = 4_265;
 
 const DATA_WORDS = "is in Tachikoma's data folder, which the file tools never touch";
 const NAMES = ["read_file", "find_files", "search_files", "write_file", "edit_file"];
@@ -180,7 +183,7 @@ async function world(o: {
 }
 
 // Waits until the held worker has had `n` requests; a writer's first comes after its copy is made.
-const asked = (worker: Held, n: number) => vi.waitFor(() => expect(worker.asked.length).toBe(n), n === 1 ? { timeout: COPY_WAIT_MS } : undefined);
+const asked = (worker: Held, n: number, first = COPY_WAIT_MS) => vi.waitFor(() => expect(worker.asked.length).toBe(n), n === 1 ? { timeout: first } : undefined);
 
 // Release 13a (answers.md item 95): the last request is used while a writer's copy is being made, so its turn is refused as
 // it begins. The stand-in models ask for no request of the budget's, so nothing else is refused.
@@ -3040,7 +3043,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const w = await forked({ worker, max: 1 });
     const t = w.start(fork("Add $0."), "new.txt", { after: [{ type: "text", text: noteBefore("look at b.txt"), from: "note" }] });
     expect(await t.done).toEqual({ state: "done", text: "done\n\nMerged 1 file from t1: new.txt (added)." });
-    expect([w.atMerge, w.added(), t.round]).toEqual([[[true, false]], true, {}]);
+    expect([w.atMerge, w.added(), t.round]).toEqual([[[true, false]], true, { merged: true }]);
     expect(w.child()).toMatchObject({ parent: "t1", writes: true, background: false, description: "skill deploy", state: "done", answer: INTO_ROUND });
     expect(w.child()).not.toHaveProperty("round");
     // The filled text is its whole task; the round then answers with its answer in the skill's place, before the note.
@@ -3146,6 +3149,37 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect([w.child().state === "running", t.round, w.said, worker.asked.length]).toEqual([false, { limit: "cost" }, [], 1]);
   });
 
+  it("loop round fork: a time limit stands still while its subagent has a question open, the round only waiting for it", async () => {
+    let now = 0;
+    let timer: { at: number; fn: () => void } | undefined;
+    const budget = new Budget({ limits: { time: 1000 }, now: () => now, setTimer: (fn, ms) => (timer = { at: now + ms, fn }), clearTimer: () => (timer = undefined) });
+    const pass = (ms: number) => {
+      now += ms;
+      if (timer && now >= timer.at) timer.fn();
+    };
+    let opened!: (id: string | undefined) => void;
+    const open = new Promise<string | undefined>((resolve) => (opened = resolve));
+    let answer!: () => void;
+    // The merge questions: the subagent's stays open until `answer`, told to the controller as the window tells it.
+    const ask: Ask = async (_s, _d, owner) => {
+      if (owner?.id === "t1") return true;
+      pass(400); // it works until it asks, so this counts
+      const closed = budget.question(owner?.id);
+      await new Promise<void>((resolve) => ((answer = resolve), opened(owner?.id)));
+      closed();
+      return true;
+    };
+    const w = await forked({ worker: new FakeProvider("w", [ADD, reply("added it"), reply("done")]), mode: "ask", budget, ask });
+    budget.addStopper(() => w.tasks.budgetStop(budget.snapshot().blocked!));
+    const t = w.start(fork("Add new.txt."));
+    expect(await open).toBe("t2");
+    pass(5000);
+    expect(budget.snapshot().time.used).toBe(400);
+    answer();
+    expect((await t.done).state).toBe("done");
+    expect([t.round, w.added(), budget.snapshot().time.used]).toEqual([{ merged: true }, true, 400]);
+  });
+
   it("loop round fork: a limit used up before its subagent starts starts none, told as the limit", async () => {
     const budget = new Budget({ limits: { requests: 1 } });
     const worker = new FakeProvider("w", []);
@@ -3238,7 +3272,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const worker = new Held();
     const w = await forked({ worker, sandbox: "box", mode: "never" });
     const t = w.start(fork("Now !`add new.txt`"));
-    await asked(worker, 1);
+    await asked(worker, 1, BOXED_FORK_WAIT_MS);
     expect(w.ran).toEqual([{ command: "add new.txt", cwd: "/work" }]);
     expect(text(worker.asked[0]!.messages)).toBe("Now out of add new.txt\n");
     expect([existsSync(path.join(w.work("t2"), "new.txt")), w.added()]).toEqual([true, false]);
