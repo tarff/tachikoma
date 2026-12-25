@@ -1249,7 +1249,7 @@ export class Tasks {
       return { state: "stopped", text: `${text}\n${line}`, stop: { answer: text, line }, hook: ended.stopped };
     }
     if (text.trim() && !failure) return { state: "done", text };
-    if (t.round && !failure) t.round.noAnswer = true;
+    if (t.round && !failure && !t.round.skillNotRun) t.round.noAnswer = true;
     return { state: "failed", text: failure?.message ?? "it ended without an answer" };
   }
 
