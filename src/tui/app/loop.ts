@@ -7,7 +7,7 @@ import type { LoopHow } from "../../core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "../../core/loopRules.js";
 import {
   ALREADY_RUNNING, costAlone, type Every, everyState, FREE_REQUEST, loopFinished, NO_COMMANDS, noRequest, noteBefore, untilState,
-  waitingForLimit, waitingLine, WINDOW_ENDED, WINDOW_NEEDS_LIMIT, WINDOW_USAGE, windowRound,
+  waitingForLimit, waitingLine, WINDOW_ENDED, WINDOW_NEEDS_LIMIT, windowRound,
 } from "../../core/loopText.js";
 import { visible } from "../../core/permissions.js";
 import type { Ended } from "../../core/session.js";
@@ -18,6 +18,7 @@ import { runUntil } from "../../core/untilLoop.js";
 import type { Executor } from "../../exec/executor.js";
 import { headCommand } from "../../exec/log.js";
 import { when } from "../../sandbox/copies.js";
+import type { Skill } from "../../skills/load.js";
 import { nextWaitTool } from "../../tools/loop.js";
 import type { Line } from "../describe.js";
 import type { LoopStart } from "../loopArgs.js";
@@ -26,7 +27,7 @@ import { gray, NAMES } from "./constants.js";
 // /loop in the window (release 13a plan, part 2c; its D1 to D3, D6, D7 and D19), over the few functions it is handed, so
 // that it needs no screen. An until-done loop's rounds, check, stuck rule and order of endings are runUntil's, as -p's are.
 // A timer loop's rounds are background subagents that write, one at a time (D8, D10), which start as -p's do, by timerSchedule
-// (D9, D11). Nothing of a loop is saved.
+// (D9, D11); a skill as its prompt is read afresh for each round, which runs it (D16). Nothing of a loop is saved.
 
 // The lines that only the window says (approved 2026-12-25, answers.md items 347 and 360).
 const WORDS = {
@@ -72,7 +73,9 @@ export interface LoopParts {
   cwd: string;
   budget: Budget;
   models: () => string[]; // everyone taking part now, as `provider:model`
-  skill: (first: string) => boolean; // whether a first word is a skill the user may type
+  skill: (first: string) => Skill | undefined; // the skill a first word names, as read last, when the user may type it
+  // Reads the skills again. One that cannot be read then, as while its folder is copied, throws nothing: it is not found.
+  readSkills: () => Promise<void>;
   bus: Bus; // the window's, for its errors
   say: (line: Line) => void; // escaped already
 }
@@ -125,9 +128,9 @@ export function windowLoops(o: LoopParts) {
     // A command of the window's, which wins over a skill of its name, or a mistyped one, which would be a paid turn.
     if (NAMES.includes(first.toLowerCase()) || (/^\/[^\s/:]+$/.test(first) && !o.skill(first)))
       return refuse(WORDS.command(visible(first)));
-    // A timer round takes no server's prompt, and no skill yet, which may be spelled as one.
-    if (timer && o.skill(first)) return refuse(WINDOW_USAGE);
-    if (timer && /^\/[^\s/:]+:\S/.test(first)) return refuse(WORDS.command(visible(first)));
+    // A timer round takes no server's prompt, but a skill, which may be spelled as one.
+    const named = timer && o.skill(first) ? first : undefined;
+    if (timer && !named && /^\/[^\s/:]+:\S/.test(first)) return refuse(WORDS.command(visible(first)));
     now = { repeat, max, round: 1, sent: 0, stop: new AbortController(), cut: new AbortController(), users: false };
     if ("until" in repeat) {
       o.say(gray(untilState(visible(repeat.until), 1, max)));
@@ -135,7 +138,7 @@ export function windowLoops(o: LoopParts) {
     }
     const starts = everyState(repeat.every, 1, max);
     o.say(gray(o.sandbox === "off" ? `${starts}\n${NO_COMMANDS}` : starts)); // one line said, so no empty row comes between
-    return timed(now, repeat.every, prompt);
+    return timed(now, repeat.every, prompt, named);
   };
 
   // What the work of either kind needs, until `over`, when the loop is: its ledger, the context its requests are made in,
@@ -270,7 +273,8 @@ export function windowLoops(o: LoopParts) {
     return (out <= start ? waitingForLimit : waitingLine)(n, when(at.toISOString()));
   };
 
-  const timed = async (loop: NonNullable<typeof now>, { shortest, longest }: Every, prompt: string): Promise<void> => {
+  // `named`: the prompt's first word, when that is a skill.
+  const timed = async (loop: NonNullable<typeof now>, { shortest, longest }: Every, prompt: string, named?: string): Promise<void> => {
     const { max, stop: { signal }, cut } = loop;
     const { ledger, context, free, over } = opened(loop, "every");
     let look = () => {}; // the wait's, while one goes on
@@ -286,6 +290,7 @@ export function windowLoops(o: LoopParts) {
       const end = new AbortController(); // the wait's: a stop came, or a limit that would refuse the round
       let limited = false; // so: the first such limit stands, though it is raised since
       let up = () => {};
+      let cutRead = () => {}; // ends the wait for the skills' read, which goes on by itself
       const wake = () => {
         const out = o.budget.turnRefusal();
         // Money set aside for a task may be free again by then: the start itself asks about that.
@@ -297,7 +302,10 @@ export function windowLoops(o: LoopParts) {
             // the limit's own line has been said, now or before
           }
         }
-        if (limited || signal.aborted) end.abort();
+        if (limited || signal.aborted) {
+          end.abort();
+          cutRead();
+        }
         up();
       };
       const deaf = [o.listen(wake), o.budget.onChange(wake)]; // the budget tells of a limit that ran out
@@ -312,6 +320,7 @@ export function windowLoops(o: LoopParts) {
           if (line !== undefined) o.say(gray(line));
         };
         if (n > 1) await schedule.wait(chosen?.wait ?? null, null, end.signal, waiting);
+        if (named && !end.signal.aborted) await Promise.race([o.readSkills(), new Promise<void>((r) => (cutRead = r))]);
         while (!end.signal.aborted && o.changing()) await new Promise<void>((r) => (up = r));
       } finally {
         look = () => {};
@@ -325,9 +334,17 @@ export function windowLoops(o: LoopParts) {
       if (limited) return { line: WORDS.limit };
       const costs = costRule(max);
       if (costs !== undefined) return { line: costs };
+      const handed: LoopRound = {};
+      if (named) {
+        const skill = o.skill(named);
+        if (!skill) {
+          refuse(WORDS.command(visible(named))); // gone, renamed or no longer the user's to type (the user's choice, QC)
+          return { line: noRequest(n) };
+        }
+        handed.skill = { skill, args: prompt.slice(named.length).trim() };
+      }
       loop.round = n;
       const before = loop.sent;
-      const handed: LoopRound = {};
       if (longest !== undefined) handed.nextWait = nextWaitTool(shortest, longest, (choice) => (chosen = choice));
       if (chosen?.note) handed.after = [{ type: "text", text: noteBefore(visible(chosen.note)), from: "note" }];
       chosen = undefined;

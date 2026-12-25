@@ -481,7 +481,8 @@ export function App(props: AppProps) {
       tasks: ui.tasks,
       budget: ui.budget?.controller ?? new Budget(),
       models: () => takingPart(ui),
-      skill: (first) => latest.current.typable(first) !== undefined,
+      skill: (first) => latest.current.typable(first),
+      readSkills: () => ui.skills!.read(), // asked for only with a skill as a timer loop's prompt
       bus: ui.bus,
       say: (line) => {
         latest.current.endRun();
