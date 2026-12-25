@@ -2991,10 +2991,12 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const hook = hookOf({ hookSpecificOutput: { hookEventName: "PreSkillShellCommand", permissionDecision: "deny", permissionDecisionReason: "not here" } }, "PreSkillShellCommand");
     const worker = new FakeProvider("w", [reply("done")]);
     const w = await skilled({ worker, sandbox: "box", mode: "never", hooks: hook.hooks });
+    const red: boolean[] = [];
+    w.bus.on("note", (_line, failed) => void red.push(!!failed));
     const t = w.start(deploy("Now !`echo one`"));
     expect(await t.done).toMatchObject({ state: "done" });
     expect([w.ran, text(worker.seen[0])]).toEqual([[], "/deploy|Now [not run: blocked by hook: not here]\n"]);
-    expect([t.round, w.said]).toEqual([{}, ["t1: Not run in /deploy: echo one (blocked by hook: not here)"]]);
+    expect([t.round, w.said, red]).toEqual([{}, ["t1: Not run in /deploy: echo one (blocked by hook: not here)"], [false]]);
     expect(hook.got()).toMatchObject([{ agent_id: "t1", command_name: "deploy", invoked_by: "user", tool_input: { command: "echo one" } }]);
   });
 
