@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
@@ -202,7 +202,7 @@ describe("skill tool", () => {
   // Release 13a plan-stage2c, piece 15a-2 (Q3 (a)): a file refused as the skill's folder is not the one it was loaded from
   // has the skills read again, so that the model's next call works. The skills alpha and beta in a user's, a project's or a
   // built-in place, loaded by a real registry; `replace` puts another folder in the place of alpha's own.
-  async function replaceable(source: Skill["source"] = "userSettings") {
+  async function replaceable(source: Skill["source"] = "userSettings", skipped?: string) {
     const [home, root, builtIn, aside] = [0, 1, 2, 3].map(() => tempDir("tachi-skillagain-")) as [string, string, string, string];
     const top = source === "builtin" ? builtIn : path.join(source === "userSettings" ? home : root, ".tachikoma", "skills");
     const put = async (ref: string, front = "", name = "alpha") => {
@@ -212,6 +212,7 @@ describe("skill tool", () => {
     };
     await put("the old reference");
     await put("beta's reference", "", "beta");
+    if (skipped) await mkdir(path.join(top, skipped)); // a folder with no SKILL.md, there from the start
     const registry = await Registry.open({ home, root, commands: [], builtIn: [builtIn] });
     const s = setup([], [], { registry });
     const ctx = await tempContext();
@@ -271,6 +272,18 @@ describe("skill tool", () => {
     }
     expect([await s.call(), await s.call(), await s.call("ref.md", "beta"), await s.both()]).toEqual([AWAY, "the new reference", "beta's reference", run]);
     expect(s.read).toHaveBeenCalledTimes(2);
+  });
+
+  // Piece 2c-16 (W-2).
+  it("says why the refused skill's new folder is skipped, once, and nothing for a skill already skipped at launch", async () => {
+    const s = await replaceable("projectSettings", "gamma");
+    await s.replace("the new reference");
+    await rm(path.join(s.top, "alpha", "SKILL.md"));
+    const line = `Skipped the skill in ${path.join(await realpath(s.top), "alpha")}: it has no SKILL.md.`;
+    expect([await s.call(), s.notes]).toEqual([AWAY, [line]]);
+    expect([await s.call(), s.notes]).toEqual([AWAY, [line]]);
+    await s.put("the new reference");
+    expect([await s.call(), await s.call(), s.notes]).toEqual([AWAY, "the new reference", [line]]);
   });
 
   it("refuses the next call as unknown when the model may not call the skill now there", async () => {
