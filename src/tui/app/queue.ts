@@ -112,7 +112,8 @@ export interface LoopWindow {
   hold: <T>(work: () => Promise<T> | undefined) => Promise<T | undefined>;
   next: () => GoesNext; // what goes next, for the holder: a look (goesNext, below)
   // Has `wake` called whenever what goes next, a task or the conversation's changing may have changed, held or not, until
-  // the function it gives is called.
+  // the function it gives is called. Not at the end of a queued /clear or /branch the holder itself sent: the holder looks
+  // again by itself.
   listen: (wake: () => void) => () => void;
   changing: () => boolean; // whether the conversation is being changed, as by /clear, so that no round may start
   atWork: (on: boolean) => void; // the holder's own check or wait, which the keys take for work, as a turn's

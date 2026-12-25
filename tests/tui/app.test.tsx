@@ -22793,6 +22793,17 @@ describe("the owner of the window's foreground", { timeout: 30_000 }, () => {
     await h.end();
   });
 
+  it("loop owner: a sleeping holder is woken by a command from a key", async () => {
+    const { app, window } = await mount([], { models });
+    const h = holder(window());
+    expect(h.looks).toEqual(["nothing"]);
+    await press(app, "\u001bp"); // Alt+P, which runs /model
+    await waitFor(() => h.looks.at(-1) === "held"); // its list is open
+    expect(h.looks[1]).toBe("entry");
+    await press(app, "\u001b");
+    await h.end();
+  });
+
   it("loop owner: the holder is held by an open model list and woken as it closes", async () => {
     const { app, window } = await mount([], { models });
     const h = holder(window());
