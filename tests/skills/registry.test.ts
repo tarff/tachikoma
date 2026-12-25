@@ -329,7 +329,7 @@ describe("Registry", () => {
     await m.put("home/.tachikoma/skills/one/SKILL.md", "description: d");
     vi.mocked(readPlace).mockRejectedValueOnce(new Error("disk"));
     const ends = await Promise.allSettled([r.read(), r.read()]);
-    expect(ends).toEqual([{ status: "rejected", reason: new Error("disk") }, { status: "fulfilled", value: undefined }]);
+    expect(ends).toEqual([{ status: "rejected", reason: new Error("disk") }, { status: "fulfilled", value: [] }]);
     expect(r.lookup("one")?.description).toBe("d");
   });
 
@@ -368,6 +368,44 @@ describe("Registry", () => {
     await m.put("home/.tachikoma/skills/TWO/SKILL.md", "description: after");
     await r.read(two);
     expect(r.skills.map((s) => s.description)).toEqual(["after", "the user's"]);
+  });
+
+  // Release 13a piece 2c-16 (W-2): each reading gives whoever asked for it the lines to say, those not said before.
+  it("gives a reading's lines once, those at the opening being said at launch, and one gone and back again as at first", async () => {
+    const m = await machine();
+    const broken = (name: string) => m.at(`home/.tachikoma/skills/${name}`);
+    const line = async (name: string) => `Skipped the skill in ${path.join(realpathSync(m.at("home")), ".tachikoma", "skills", name)}: it has no SKILL.md.`;
+    await mkdir(broken("one"), { recursive: true });
+    const r = await m.open();
+    expect([r.lines, await r.read()]).toEqual([[await line("one")], []]);
+    await mkdir(broken("two"));
+    expect([await r.read(), await r.read()]).toEqual([[await line("two")], []]);
+    await m.put("home/.tachikoma/skills/two/SKILL.md", "description: d");
+    expect(await r.read()).toEqual([]);
+    await rm(m.at("home/.tachikoma/skills/two/SKILL.md"));
+    expect([await r.read(), await r.read()]).toEqual([[await line("two")], []]);
+  });
+
+  it("gives the lines of a reading for a refused skill that is not taken too, once, no later reading saying them or an older one again", async () => {
+    const m = await machine();
+    await m.put("home/.tachikoma/skills/one/SKILL.md", "description: before");
+    await m.put("home/.tachikoma/skills/clear/SKILL.md", "description: named as a command");
+    await mkdir(m.at("home/.tachikoma/skills/broken"));
+    const r = await m.open();
+    expect(r.lines).toHaveLength(2);
+    const one = r.lookup("one")!;
+    await rm(m.at("home/.tachikoma/skills/one/SKILL.md"));
+    const line = `Skipped the skill in ${one.folder}: it has no SKILL.md.`;
+    expect([await r.read(one), await r.read(one), r.lookup("one"), r.lines.length]).toEqual([[line], [], one, 2]);
+    // The whole folder not to be read for a moment.
+    const original = vi.mocked(readPlace).getMockImplementation()!;
+    onTestFinished(() => void vi.mocked(readPlace).mockImplementation(original));
+    const away = "Could not read the skills folder (EBUSY).";
+    vi.mocked(readPlace).mockImplementation(async (dir, source) => (source === "userSettings" ? { skills: [], lines: [away] } : original(dir, source)));
+    expect(await r.read(one)).toEqual([away]);
+    vi.mocked(readPlace).mockImplementation(original);
+    // As after /new-skill saved: this one is taken.
+    expect([await r.read(), r.lookup("one"), r.lines.length]).toEqual([[], undefined, 3]);
   });
 
   it("loads the 19 built-in skills, the superpowers copy's 15 and Tachikoma's four, with no warning", async () => {

@@ -101,7 +101,9 @@ export class Registry {
   // `project:name` (read).
   private reserved = new Set<string>();
   // The last reading started, done or failed.
-  private last: Promise<void> = Promise.resolve();
+  private last: Promise<unknown> = Promise.resolve();
+  // The lines said already: the last taken reading's, and those of readings since that were not taken.
+  private told = new Set<string>();
 
   private constructor(
     private readonly places: Places,
@@ -119,13 +121,15 @@ export class Registry {
   // folder was refused as another one, for which the skills are read again. Its folder may be only half copied back, or no
   // folder be read for a moment, which throws nothing and finds fewer skills, so the reading is then taken only if it finds
   // a skill in that folder, whatever its name, the folder's letter case ignored; else what was found before stays.
-  read(sought?: Skill): Promise<void> {
+  // Gives the reading's lines not said before, for whoever asked for it to say (piece 2c-16): those at the opening are
+  // said at launch, and one the last reading did not have is said again, as after /new-skill saved.
+  read(sought?: Skill): Promise<string[]> {
     const reading = this.last.then(() => this.readPlaces(sought));
     this.last = reading.catch(() => {});
     return reading;
   }
 
-  private async readPlaces(sought?: Skill): Promise<void> {
+  private async readPlaces(sought?: Skill): Promise<string[]> {
     const lines: string[] = [];
     const builtIn: Skill[] = [];
     const ours = new Set<string>();
@@ -140,8 +144,13 @@ export class Registry {
       this.kept.project, path.join(this.places.root, SETTINGS_DIR, SKILLS), "projectSettings");
     const folder = sought?.folder.toLowerCase();
     const found = [...builtIn, ...user.skills, ...project.skills];
-    if (folder !== undefined && !found.some((s) => s.folder.toLowerCase() === folder)) return;
     lines.push(...user.lines, ...project.lines);
+    const fresh = () => lines.filter((l) => !this.told.has(l));
+    if (folder !== undefined && !found.some((s) => s.folder.toLowerCase() === folder)) {
+      const said = fresh();
+      for (const l of said) this.told.add(l);
+      return said;
+    }
     // One skill per name from each place: the first in folder order, the rest skipped with one line each.
     const once = (skills: Skill[]) => {
       const seen = new Map<string, Skill>();
@@ -182,6 +191,9 @@ export class Registry {
     this.lines = lines;
     this.superpowers = ours;
     this.reserved = taken;
+    const said = fresh();
+    this.told = new Set(lines);
+    return said;
   }
 
   // Whether a project skill named `name` is listed as `project:name`, by the rule read uses (the draft review's note,

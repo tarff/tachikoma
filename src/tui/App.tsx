@@ -209,9 +209,8 @@ export interface AppProps {
   // The skills (cli.tsx), for the `/` menu and a typed `/name args` (release 10 plan, step 15): the registry's look-up
   // of a typed name and menu, and the skill tool's run of a typed skill; without them, as in most tests, none can be
   // typed. A draft's save (step 25) takes the skills folders kept at launch, the exact look-up of a name, the read of
-  // the three places again after it, and the lines the last read gave; without them a draft can only be edited or
-  // dropped.
-  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "lines" | "projectTaken"> &
+  // the three places again after it, which gives the lines to say; without them a draft can only be edited or dropped.
+  skills?: Pick<Registry, "find" | "menu" | "lookup" | "kept" | "read" | "projectTaken"> &
     Pick<SkillTool, "typed">;
   // The editor's start for a draft's edit (external.ts, Runner; release 10 plan, step 25): a test's stand-in, so none
   // starts a real editor; the system's when not given.
@@ -482,7 +481,10 @@ export function App(props: AppProps) {
       budget: ui.budget?.controller ?? new Budget(),
       models: () => takingPart(ui),
       skill: (first) => latest.current.typable(first),
-      readSkills: () => ui.skills!.read(), // asked for only with a skill as a timer loop's prompt
+      // Asked for only with a skill as a timer loop's prompt. Its lines are said also when the loop no longer waits for it.
+      readSkills: async () => {
+        for (const line of await ui.skills!.read()) ui.bus.emit("note", line);
+      },
       bus: ui.bus,
       say: (line) => {
         latest.current.endRun();
