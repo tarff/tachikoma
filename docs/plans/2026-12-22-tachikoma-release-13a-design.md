@@ -122,8 +122,8 @@ Docker is not running, a setting is wrong or the project cannot be copied, ends 
 the cause is mended. The same goes for a timer round in the window, by the round's own count of requests:
 one whose copy or container cannot be made ends the loop, with a line saying why.
 
-**If the loop's process dies,** the round it started notices and stops, as at Ctrl-C, so no round goes
-on spending with nobody counting.
+**If the loop's process dies,** the round it started notices and stops, as at Ctrl-C (on Windows the
+system ends it at once), so no round goes on spending with nobody counting.
 
 **Exit codes:** 0 when the rounds were used up, or another limit ran out between rounds; 1 when any
 round failed or was stuck, or when the loop stopped because a round sent no request, gave no result or
@@ -209,7 +209,7 @@ are saved in Tachikoma's data folder ("What is saved, and when"). On resuming:
 nor do edits made to the real project since the copy was taken, and review handles a clash as it does
 now. An until-done loop whose copy was discarded, or that a review ever began to apply, even one file and
 even if it was cut off before finishing, cannot be resumed, and a line says so. Such a copy stays for
-`tachi review`, as today, which now lists a file it applied again when the copy's file has changed since.
+`tachi review`, which lists an applied file again when the copy's file has changed since.
 
 With `live` or `off` nothing was copied: edits made to the project meanwhile, by the user or anything
 else, are there when the loop goes on, and the model is told that files may have changed since.
@@ -232,9 +232,11 @@ still running or cannot be read is left alone, as is one whose container Docker 
 **A resume that fails leaves the loop as it was.** A launch removes its new copy if it stops before the
 session starts. That never applies to a kept copy: if Docker does not start, or the user presses Ctrl-C
 during the start, the copy and its list of files stay untouched, a limit typed for that resume is not
-kept, and the loop can be resumed again. Three things may have been put right by then: a last line of the
+kept, and the loop can be resumed again. Four things may have been put right by then: a last line of the
 conversation that was cut short is marked so, a subagent's merge into the copy that was cut short is
-undone, and the rounds a timer loop left behind are counted.
+undone, a container an earlier run left over the copy is removed, and the rounds a timer loop left behind
+are counted. A timer loop runs again before its first round starts, so a limit typed for it is kept even
+if Docker then fails that round.
 
 **What is saved, and when.** Each loop has one record, and each timer round one of its own. Rows are added
 and flushed to disk, and a row cut short by a crash counts as not written. If a row cannot be written,
@@ -265,7 +267,7 @@ the loop stops, saying why, and spends nothing more.
   the loop's own process alone. The rounds' own time is added only with `--time-counts working`.
 
 **One process for each loop.** A running loop holds a lock on its record from start to end. A second
-`tachi loop resume` is refused, with a line naming the process that has it when that is known, as it can
+`tachi loop resume` is refused, with a line naming the process that has it when that is known. That can
 also be a window with the loop's conversation open, or a review.
 - **The lock** is the kind memory and search use (`src/memory/oslock.ts`), which the system itself lets go
   when its holder dies. Session and copy locks are files holding a process number: two processes can, in
@@ -275,9 +277,10 @@ also be a window with the loop's conversation open, or a review.
   `tachi review <name>`, opening its conversation (`tachi -r`, `tachi -c` and the window's `/resume`), and
   reviewing a subagent's kept copy that merges into the loop's. These leave the loop for a later launch:
   the clean-up of old loops, the undoing at launch of a subagent's merge into its copy that was cut short,
-  and the tidying of the conversation a fork was made from. A window holds the lock only while it has that
-  conversation open. The clean-up of old sessions takes no loop's lock, as it skips any session whose loop
-  still has a record.
+  and the removal of what an interrupted Restore code left in the conversation a fork was made from.
+  Copying the conversation with `--fork-session` only reads it, so that needs no loop's lock. A window
+  holds the lock only while it has that conversation open. The clean-up of old sessions takes no loop's
+  lock, as it skips any session whose loop still has a record.
 - **The list `tachi review` prints** shows a running loop's copy as in use without asking Docker about it.
   Otherwise it holds the loop's lock while it reads the copy's list of files again and counts the
   changes. Today's listing goes by what it read earlier, and could remove the container of a loop resumed
@@ -535,7 +538,9 @@ In the window:
   turn, or the loop's end.
 - **`/clear`, `/resume`, `/branch` and `/rewind` are refused while an until-done loop runs.** They are
   refused during a timer round too, as while any subagent runs, but not between rounds.
-- **`/loop stop` lets an answer to the user's own message finish.** Esc and Ctrl-C stop that too.
+- **`/loop stop` lets an answer to the user's own message finish.** Esc and Ctrl-C stop that too. They
+  end an until-done loop, but not a timer loop, unless Ctrl-C is pressed at a question of one of its
+  rounds, which stops that round.
 - **A timer loop ends when one of its rounds is stopped,** by the user or by the lead, and when a limit
   runs out, also between rounds. After a round that failed or was stuck, the next one follows.
 - **`/resume` still opens a conversation saved with a local lead** while a loop has dollars as its only
@@ -545,10 +550,10 @@ In the window:
 Carrying on:
 
 - **A limit typed for `resume` must be above what the loop has used.**
-- **An until-done loop comes back with all its options:** the seven above, the models, Claude Code
+- **An until-done loop comes back with its saved options:** the seven above, the models, Claude Code
   workers, effort, number of subagents at once, memory and search. What is not saved is read as at any
-  launch, such as hooks, MCP servers and instruction files. No key is saved. If a saved model cannot be
-  used, the resume is refused and the line names it.
+  launch, such as hooks, MCP servers and instruction files. No key is saved. `--json` and `--raw` do not
+  come back. If a saved model cannot be used, the resume is refused and the line names it.
 - **The model is told that the loop was interrupted,** and, if a check failed last, how it failed and
   what it printed.
 - **A kept copy is used again only when it is known to hold no half-done subagent merge.** One that
@@ -571,8 +576,8 @@ Copies, records and locks:
 - **Lock files are never removed,** as two processes could then both hold "the" lock. Two that try a free
   one at the same instant may both be told it is in use, but are never both let in.
 - **The clean-up of old loops** undoes a half-done merge only when it is into that loop's own copy, waits
-  for no lock, gives each Docker command 30 seconds, and passes over a project's folder of loops that is
-  a link.
+  for no lock, gives each Docker command 30 seconds and asks Docker nothing more once one has run out,
+  and passes over a project's folder of loops that is a link.
 - **While the folder of loops cannot be reached,** as when it is a link whose place is away, no old
   conversation is removed, no saved one is opened and no kept copy is reviewed.
 

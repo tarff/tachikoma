@@ -351,12 +351,13 @@ Each round of a `-p` timer loop is a run of its own, given what is left of the l
 any depth, every retry, and every check command.
 
 **The limits:**
-- **Time.** Wall-clock time from the start of the run. Always enforceable.
+- **Time.** Working time, or wall-clock time from the start of the run if the user chooses it; a `-p`
+  timer loop uses wall-clock time unless told otherwise. Always enforceable.
 - **Requests.** Model requests across the whole run, counted before each one is sent. Enforceable
   for the lead and API workers, because Tachikoma makes every one of those requests itself. It is
   **not** enforceable inside a CLI worker. A CLI worker can join a request-limited run only if the
-  run also has a time limit, which is enforced by killing the worker. Any turns it reports when it
-  finishes are added to the count.
+  run also has a time limit, which is enforced by killing the worker. Its own turns are not counted
+  (see "CLI turns" below).
 - **Rounds** (`--max-rounds`), for loops only. How many times the prompt is run; a round cut short
   does not count. It does not bound what a round spends, so it never takes the place of the time or
   request limit that a rule below asks for.
@@ -387,8 +388,8 @@ any depth, every retry, and every check command.
 - **The last request.** After the last permitted request, the tool calls from its reply may still
   run, but no further request starts. Running out of time or money, or Ctrl-C, stops new tool calls
   too.
-- **CLI turns.** A CLI's own turns are counted separately and can go past the request limit. When
-  CLI workers are on, the status line says the request limit covers only Tachikoma's own requests.
+- **CLI turns.** A CLI's own turns are not counted and can go past the request limit. When CLI
+  workers are on, the status line says the request limit covers only Tachikoma's own requests.
 
 **When a limit is hit:**
 1. **Before any work starts** (a model request, a tool run, a worker or a check command), the
@@ -464,7 +465,7 @@ are using. CLI workers and MCP tools run their own actions, under their own rule
 - **Live link:** the project folder is mounted into the container, so edits land in the real
   folder at once. This is the default for interactive sessions.
 - **Copy, then review:** the container works on a copy. When the session ends, Tachikoma shows the
-  diff and the user picks what to keep. This is the default for loops. It also avoids Docker
+  diff and the user picks what to keep. This is the default for `-p` loops. It also avoids Docker
   Desktop's slow reads of Windows folders on large repos.
 
 **Applying a copy-then-review session without losing anyone's work:**
