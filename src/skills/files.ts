@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { visible } from "../core/permissions.js";
@@ -10,7 +11,9 @@ import { walk } from "./walk.js";
 // question for it. The path is walked down from the skills folder holding the skill (walk.ts), so the skill's folder
 // itself is judged too; any link or junction on the way is refused (Q22 (a)). Only a plain file is read, from a handle
 // checked to be the very file the walk found, as src/exec/local.ts's `opened` checks one, and no more of it than the
-// session's cut of a tool's output.
+// session's cut of a tool's output. A file known to have a second name (a hard link) is not read, and a skill's files
+// are read only from the very folder it was loaded from, both looked at again once the file is open (release 13a,
+// piece 15a-0a).
 
 const NO_LINKS = "Tachikoma does not follow links in skills folders";
 
@@ -27,12 +30,13 @@ function whole(buf: Buffer, n: number): number {
   return lead + size > n ? lead : n;
 }
 
-export type SkillFile = { text: string } | { refused: string };
+// `replaced`: refused as the skill's folder is not the one the skill was loaded from.
+export type SkillFile = { text: string } | { refused: string; replaced?: true };
 
 // `kept`: for a user or project skill, its skills folder as kept at launch (registry.ts), which the walk starts from
 // and checks by identity, as the registry's own reads do (Q22, made exact); a built-in skill's is the package's own.
 export async function skillFile(
-  skill: { name: string; folder: string },
+  skill: { name: string; folder: string; folderId: string },
   file: string,
   kept?: Kept,
 ): Promise<SkillFile> {
@@ -48,24 +52,42 @@ export async function skillFile(
   const top = path.dirname(skill.folder);
   // The path from the skills folder, as the model is told it.
   const shown = (at: string) => visible(path.relative(top, at).split(path.sep).join("/"));
-  try {
-    const below = [...(kept?.missing ?? []), path.basename(skill.folder), ...parts];
-    const w = await walk(kept?.real ?? top, below.join("/"));
+  const changed = (at: string) => ({ refused: `${shown(at)} changed as it was opened, so it was not read.` });
+  // Where the file is and what is there, or why it is not read. Down to the skill's folder first, and into it only when
+  // it is the one the skill was loaded from.
+  const look = async (): Promise<{ at: string; was: BigIntStats } | { refused: string; replaced?: true }> => {
+    const own = await walk(kept?.real ?? top, [...(kept?.missing ?? []), path.basename(skill.folder)].join("/"));
     // Not the folder kept at launch; or the walk stopped above the skills folder, as when a folder kept as missing at
     // launch is now a link or not a folder.
-    if ((kept && w.passed[0]!.id !== kept.id) || path.relative(top, w.at).split(path.sep)[0] === "..") return launch;
+    if ((kept && own.passed[0]!.id !== kept.id) || path.relative(top, own.at).split(path.sep)[0] === "..")
+      return launch;
+    const there = own.entry === "folder";
+    if (there && own.passed.at(-1)!.id !== skill.folderId) {
+      const why = `the folder of the skill ${name} is not the one the skill was loaded from`;
+      return { refused: `${visible(file)} was not read: ${why}.`, replaced: true };
+    }
+    const w = there ? await walk(own.at, parts.join("/")) : own;
     if (w.entry === "link") return { refused: `${shown(w.at)} is a link, and ${NO_LINKS}.` };
-    if (w.entry === "missing" || (w.entry === "file" && w.rest.length > 0)) {
+    if (w.entry === "missing" || (w.entry === "file" && (!there || w.rest.length > 0))) {
       return { refused: `The skill ${name} has no file ${visible(file)}.` };
     }
     if (w.entry !== "file") return { refused: `${shown(w.at)} is not a file.` };
-    const changed = { refused: `${shown(w.at)} changed as it was opened, so it was not read.` };
     const was = await lstat(w.at, { bigint: true });
-    if (!was.isFile()) return changed;
-    const handle = await open(w.at, "r");
+    if (!was.isFile()) return changed(w.at);
+    if (was.nlink > 1n) return { refused: `${shown(w.at)} has other names (hard links), so it was not read.` };
+    return { at: w.at, was };
+  };
+  try {
+    const found = await look();
+    if ("refused" in found) return found;
+    const handle = await open(found.at, "r");
     try {
+      // The file opened is the one found, and still the one there, in the same folder, with one name.
+      const again = await look().catch(() => undefined);
       const st = await handle.stat({ bigint: true });
-      if (!st.isFile() || st.dev !== was.dev || st.ino !== was.ino) return changed;
+      const same = (was: BigIntStats) => st.dev === was.dev && st.ino === was.ino;
+      if (!again || "refused" in again || !same(found.was) || !same(again.was) || !st.isFile() || st.nlink > 1n)
+        return changed(found.at);
       // A file over the cut leaves room for the line that ends it, sized for the most it could have to say.
       const cut = st.size > BigInt(MAX_TOOL_OUTPUT);
       const buf = Buffer.alloc(cut ? MAX_TOOL_OUTPUT - cutLine(st.size).length : MAX_TOOL_OUTPUT);

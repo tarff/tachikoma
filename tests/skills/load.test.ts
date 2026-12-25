@@ -1,4 +1,4 @@
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -36,6 +36,7 @@ describe("skillFrom", () => {
       ),
       folder,
       "userSettings",
+      "1:2",
     );
     expect(lines).toEqual([]);
     expect(skill).toEqual({
@@ -57,6 +58,7 @@ describe("skillFrom", () => {
       body: "Run it.\n",
       source: "userSettings",
       folder,
+      folderId: "1:2",
     });
   });
 
@@ -75,6 +77,7 @@ describe("skillFrom", () => {
       body: "Run it.\n",
       source: "builtin",
       folder,
+      folderId: "", // no folder's: its files are refused (skills/files.ts)
     });
   });
 
@@ -299,6 +302,22 @@ describe("readPlace", () => {
       ["a-skill", "A", "projectSettings", p.at("a-skill")],
       ["b-skill", "B", "projectSettings", p.at("b-skill")],
     ]);
+  });
+
+  // Release 13a, piece 15a-0a: what skills/files.ts knows the skill's own folder by.
+  it("gives each skill its folder's identity on disk, a built-in one's too", async () => {
+    const p = await place();
+    await p.put("a-skill/SKILL.md", text("description: A"));
+    await p.put("b-skill/SKILL.md", text("description: B"));
+    const own = fileURLToPath(new URL("../../skills/tachikoma", import.meta.url));
+    const skills = [
+      ...(await readPlace(p.dir, "userSettings")).skills, ...(await readPlace(own, "builtin")).skills,
+    ];
+    expect(skills).toHaveLength(6);
+    for (const s of skills) {
+      const st = await stat(s.folder, { bigint: true });
+      expect(s.folderId, s.name).toBe(`${st.dev}:${st.ino}`);
+    }
   });
 
   it("skips a folder with no SKILL.md, or whose SKILL.md is not a file, with one line each", async () => {
