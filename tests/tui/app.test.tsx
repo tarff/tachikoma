@@ -30,7 +30,7 @@ import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { inLoop, type LoopContext, offeredInWindow, outsideLoop } from "../../src/core/loopContext.js";
 import { Ledger } from "../../src/core/loopLedger.js";
-import { checkFailedPrompt, FREE_REQUEST } from "../../src/core/loopText.js";
+import { checkFailedPrompt, costAlone, FREE_REQUEST } from "../../src/core/loopText.js";
 import { cannot, type Ended, Session, type SessionOptions } from "../../src/core/session.js";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
@@ -15240,6 +15240,19 @@ describe("App's MCP", () => {
     expect(app.lastFrame()).toContain("› second");
   });
 
+  // Release 13a plan, part 2c, piece 6b's review (answers.md items 378 and 386): a loop's first prompt does come back.
+  it("loop: Ctrl-C in the servers' wait for its first prompt gives the whole /loop line back", async () => {
+    const s = starting(["tradingview"]);
+    const lead = new Held();
+    const { app, session } = await mount([], { lead, servers: s.servers });
+    await type(app, "/loop --until true --max-rounds 1 fix it");
+    await until(app, "Waiting for MCP servers: tradingview... · ");
+    await press(app, "\u0003");
+    await until(app, "The loop ended: the turn was stopped.");
+    expect(app.lastFrame()).toContain("› /loop --until true --max-rounds 1 fix it\n");
+    expect([lead.asked, session.messages]).toEqual([[], []]);
+  });
+
   // Choice 26: an MCP grey line is grey, a failure red, each line alone, as it names what failed, as a hook's is; both
   // escaped whole, as they carry what a server sent.
   it("says an MCP note in grey and an MCP failure in red, escaped", async () => {
@@ -23155,6 +23168,16 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     await waitFor(() => held.asked.length === 1);
   });
 
+  it("loop: is refused with a dollar limit alone and a lead that runs on this computer, nothing sent", async () => {
+    const held = new Held("ollama:a");
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const { app } = await mount([], { lead: held, budget, executor: checks().executor });
+    await type(app, '/loop --until "npm test" fix it');
+    await untilOnScreen(app, costAlone("The cost limit", "ollama:a"));
+    expect(held.asked).toHaveLength(0);
+    expect(plain(app)).not.toContain("Loop: until");
+  });
+
   it.each([
     ["/loop fix it", "Usage: /loop --until"],
     ["/Loop stop now", "Usage: /loop --until"],
@@ -23387,7 +23410,7 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       await until(app, STOPPED);
       await waitFor(() => held.asked.length === 2);
       // The stopped prompt had no answer, so the message is in one with it.
-      expect([asked(), started.length]).toEqual([["fix it", "fix it|mine"], 0]);
+      expect([asked(), started.length, box(app)]).toEqual([["fix it", "fix it|mine"], 0, ["›"]]);
     });
 
     it("loop: waits for a command its turn left running, saying so, until Esc", async () => {
@@ -23539,6 +23562,55 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       await press(app, "\u001b");
       await until(app, STOPPED);
       expect([box(app), held.asked.length]).toEqual([[`› ${LINE}`], 0]);
+    });
+
+    it.each([["Esc", "\u001b"], ["Ctrl-C", "\u0003"]])("loop: %s while a SessionStart hook runs gives the whole line back", async (_name, key) => {
+      vi.mocked(runHook).mockClear();
+      const runs = configRuns(() => new Promise<Ran>(() => {}), ["SessionStart"]);
+      const { held, lead } = asking();
+      const { app, session } = await mount([], { lead, executor: checks().executor, hooks: [configHook({ event: "SessionStart" })] });
+      session.start("startup"); // as the launch starts it
+      await type(app, LINE);
+      await until(app, "Esc to stop");
+      expect(runs).toHaveLength(1);
+      await press(app, key);
+      await until(app, STOPPED);
+      expect([box(app), held.asked.length]).toEqual([[`› ${LINE}`], 0]);
+    });
+
+    it("loop: an ordinary message stopped while a SessionStart hook runs is not given back, as before loops", async () => {
+      configRuns(() => new Promise<Ran>(() => {}), ["SessionStart"]);
+      const { held, lead } = asking();
+      const { app, session } = await mount([], { lead, hooks: [configHook({ event: "SessionStart" })] });
+      session.start("startup");
+      await type(app, "mine");
+      await until(app, "Esc to stop");
+      await press(app, "\u001b");
+      await gone(app, "Esc to stop");
+      await tick();
+      expect([box(app), held.asked.length]).toEqual([["›"], 0]);
+    });
+
+    // The text the editor gives back would take the line's place otherwise (handover.tsx, editingBack).
+    it("loop: given back while the external editor is open, the line is in the box once the editor has closed", async () => {
+      const editor = standInEditor();
+      editor.next("edited");
+      vi.stubEnv("VISUAL", editor.command("wait"));
+      let answer!: (r: Ran) => void;
+      vi.mocked(runHook).mockClear();
+      const runs = configRuns(() => new Promise<Ran>((r) => (answer = r)), ["UserPromptSubmit"]);
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor: checks().executor, hooks: [configHook({ event: "UserPromptSubmit" })] });
+      await type(app, LINE);
+      await waitFor(() => runs.length === 1);
+      await press(app, "draft", "\u0007"); // Ctrl+G
+      await waitFor(editor.started);
+      answer(ran(JSON.stringify({ decision: "block", reason: "not yet" })));
+      await tick();
+      editor.go();
+      await until(app, "edited");
+      await until(app, TURN);
+      expect([box(app), held.asked.length]).toEqual([["› edited", `  ${LINE}`], 0]);
     });
 
     it("loop: a later round's note that is refused is not put in the box", async () => {

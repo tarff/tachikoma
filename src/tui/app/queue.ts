@@ -569,6 +569,7 @@ export const queue = (ui: UI, fns: Fns) => {
           const ask = (question: string) =>
             ui.asking.current?.(question, undefined, undefined, true) ?? Promise.resolve(false);
           const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim(), ask);
+          const prompts = ui.session.prompts.length;
           // The turn's end, whatever came back, starts the idle wait (idle, above).
           ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
           if (ended && "unsupplied" in ended) {
@@ -586,6 +587,9 @@ export const queue = (ui: UI, fns: Fns) => {
           else if (ended && "cancelled" in ended) giveBack(false);
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
           else if (ended && ("blocked" in ended || "unsent" in ended)) giveBack();
+          // A loop's first prompt stopped in the wait for SessionStart's hooks or the MCP servers, whose ending has no name:
+          // nothing was sent while the session counts no new prompt (session.ts, #turn). An ordinary message is not given back there.
+          else if (line && !ended && signal.aborted && ui.session.prompts.length === prompts) giveBack(false);
         }
         return { is: "ended", ended, stopped: signal.aborted };
       });
