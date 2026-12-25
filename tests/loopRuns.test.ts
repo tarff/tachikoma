@@ -141,8 +141,8 @@ const said = (r: Run, line: (error: string) => string) => r.stderr().split(line(
 const requestsRanOut = (n: number) => limitLine("requests", { requests: { used: n, max: n } } as BudgetSnapshot, "working", true);
 const TOTALS = ["Time: ", "Requests: ", "Cost: "].map((start) => expect.stringMatching(`^${start}`) as string); // said after a limit
 // A SubagentStart hook that lets one subagent go on at once and holds every other back until `go` is called. It ends by itself
-// once the test's folder is gone.
-const holdSubagents = (h: Harness) => {
+// once the test's folder is gone. `hooks`: more of the test's own.
+const holdSubagents = (h: Harness, hooks: object = {}) => {
   const [script, first, go] = ["hold-subagents.mjs", "first-subagent", "go"].map((name) => path.join(h.top, name)) as [string, string, string];
   writeFileSync(script, `import { existsSync, writeFileSync } from "node:fs";
     import { setTimeout as sleep } from "node:timers/promises";
@@ -150,7 +150,7 @@ const holdSubagents = (h: Harness) => {
     let held = false;
     try { writeFileSync(first, "", { flag: "wx" }); } catch { held = true; }
     while (held && !existsSync(go) && existsSync(top)) await sleep(20);`);
-  settings(h, { hooks: { SubagentStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] } });
+  settings(h, { hooks: { ...hooks, SubagentStart: [{ hooks: [{ type: "command", command: process.execPath, args: [script] }] }] } });
   return () => writeFileSync(go, "");
 };
 const helper = (task: string) => ({ name: "delegate", args: { description: task, task } });
@@ -352,6 +352,23 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     const { id, state } = left(h);
     expect(lines(r.stderr())).toEqual([expect.stringContaining("the stand-in refused"), notFinished(id)]);
     expect([h.sent.length, state.ended, existsSync(path.join(h.top, "check-runs"))]).toEqual([1, "failed", false]);
+  });
+
+  // As in the window (tests/tui/loop.test.ts): the model is told that its subagent failed, and its turn goes on.
+  it("until: a subagent's failed request does not end the loop", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [helper("look here")] } : n === 2 ? { status: 400 } : { text: "done" }));
+    const r = h.tachi([...OFF, "--until", hostCheck(h, 1, 0), "--max-rounds", "3"]);
+    expect([await r.closed, r.stdout()]).toEqual([0, "done\ndone\n"]);
+    expect(lines(r.stderr())).toEqual([expect.stringMatching(/^provider: .*the stand-in refused/), failed(1, 3, 1), checkLine(2, 3, "passed")]);
+    expect(lastText(h.sent[2]!)).toContain("t1 failed: ");
+    expect([h.sent.length, records(h)]).toEqual([4, []]);
+  });
+
+  it("an ordinary run fails when a subagent's request did", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [helper("look here")] } : n === 2 ? { status: 400 } : { text: "done" }));
+    const r = h.tachi(OFF);
+    expect([await r.closed, r.stdout(), h.sent.length]).toEqual([1, "done\n", 3]);
+    expect(lines(r.stderr())).toEqual([expect.stringMatching(/^provider: .*the stand-in refused/)]);
   });
 
   // A step of the shutdown fails after the check passed (answers.md item 57: it must not undo the pass).
@@ -668,38 +685,41 @@ describe("a -p loop", { timeout: 60_000 }, () => {
     expect([h.sent.length, checksRun(h), state.ended]).toEqual([1, 1, "requests"]);
   });
 
-  // Of two subagents, one has the last request, which fails, and the other is refused, so the limit is announced; the model's
-  // report ends the turn with no request of its own to refuse, and the round's result is the failed request. Both
-  // subagents' turns begin before either request is sent, so the one refused is refused as it asks for its request.
+  // The lead's reply is cut off, a failed request of its own, and what it cost is the last of the money, so the limit is
+  // announced before that error. A limit refuses the lead as it does a subagent, so none can be announced by a refusal and a
+  // request of the lead's then fail.
   it("until: a limit already announced wins over a failed request", async () => {
-    const h = await harness((n) =>
-      n === 1 ? { tools: [helper("look here"), helper("look there"), { name: "report_stuck", args: { reason: "no way in" } }] } : { status: 400 });
-    const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3", "--max-requests", "2"]);
+    const h = await harness(() => ({ text: "half a", cut: true, cost: 1 }));
+    const args = ["--lead", "openrouter:lead", "--no-memory", "--sandbox", "off", "-p", "fix it"];
+    const r = h.tachi([...args, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3", "--max-cost", "1"]);
     expect(await r.closed).toBe(3);
     const { id, state } = left(h);
-    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: { message?: string } });
-    expect(events.filter((e) => e.event === "error" && e.data.message?.includes("the stand-in refused"))).toHaveLength(1);
+    const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string; data: { kind?: string } });
+    expect(events.filter((e) => e.event === "limit" || e.event === "error").map((e) => e.data.kind ?? e.event)).toEqual(["limit", "max_tokens"]);
     expect(events.at(-1)).toEqual({ event: "loop", data: { ended: "limit", resume: id } });
-    expect(lines(r.stderr())).toEqual([requestsRanOut(2), stuckLine("no way in"), ...TOTALS, notFinished(id, "requests")]);
-    expect([h.sent.length, checksRun(h), state.ended]).toEqual([2, 0, "requests"]);
+    expect(lines(r.stderr()).slice(1)).toEqual([...TOTALS, notFinished(id, "cost")]);
+    expect([h.sent.length, checksRun(h), state.ended]).toEqual([1, 0, "cost"]);
   });
 
   // The second subagent's turn begins only once the last request is used, so it is refused as it begins (answers.md item 95).
-  it("until: a limit that refuses a subagent as its turn begins wins over a failed request", async () => {
+  // A hook then ends the lead's turn with no request to refuse, which would be a failed round but for the limit.
+  it("until: a limit that refuses a subagent as its turn begins wins over a hook that ends the turn", async () => {
     let go!: () => void;
     const h = await harness((n) => {
-      if (n === 1) return { tools: [helper("look here"), helper("look there"), { name: "report_stuck", args: { reason: "no way in" } }] };
+      if (n === 1) return { tools: [helper("look here"), helper("look there")] };
       go();
-      return { status: 400 };
+      return { text: "found" };
     });
-    go = holdSubagents(h);
+    const ends = path.join(h.top, "ends.mjs");
+    writeFileSync(ends, 'console.log(JSON.stringify({ continue: false, stopReason: "enough" }));');
+    go = holdSubagents(h, { PostToolBatch: [{ hooks: [{ type: "command", command: process.execPath, args: [ends] }] }] });
     const r = h.tachi([...OFF, "--json", "--until", hostCheck(h, 0), "--max-rounds", "3", "--max-requests", "2"]);
     expect(await r.closed).toBe(3);
     const { id, state } = left(h);
     const events = lines(r.stdout()).map((line) => JSON.parse(line) as { event: string });
     expect(events.filter((e) => e.event === "limit")).toEqual([{ event: "limit", data: { limit: "requests", used: 2, max: 2 } }]);
     expect(events.at(-1)).toEqual({ event: "loop", data: { ended: "limit", resume: id } });
-    expect(lines(r.stderr())).toEqual([requestsRanOut(2), stuckLine("no way in"), ...TOTALS, notFinished(id, "requests")]);
+    expect(lines(r.stderr())).toEqual([requestsRanOut(2), ...TOTALS, notFinished(id, "requests")]);
     expect([h.sent.length, checksRun(h), state.ended]).toEqual([2, 0, "requests"]);
   });
 
@@ -1188,6 +1208,14 @@ describe("a timer loop's round", { timeout: 60_000 }, () => {
     const r = h.round(folder, ROUND);
     expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([1, "", [expect.stringContaining("the stand-in refused")]]);
     expect([h.sent.length, state().ended]).toEqual([1, { how: "failed", reason: null }]);
+  });
+
+  it("round: a subagent's request fails, and so the round", async () => {
+    const h = await harness((n) => (n === 1 ? { tools: [helper("look here")] } : n === 2 ? { status: 400 } : { text: "done" }));
+    const { folder, state } = madeRound(h, {});
+    const r = h.round(folder, ROUND);
+    expect([await r.closed, r.stdout(), lines(r.stderr())]).toEqual([1, "done\n", [expect.stringContaining("the stand-in refused")]]);
+    expect([h.sent.length, state().ended]).toEqual([3, { how: "failed", reason: null }]);
   });
 
   it("round: Ctrl-C while the model answers", async () => {

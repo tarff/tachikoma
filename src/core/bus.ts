@@ -24,7 +24,7 @@ export interface ErrorEvent {
   sent?: true;
 }
 
-// Whether an error of this kind fails a -p run (cli.tsx) or, in the window, the turn of a loop it came in (tui/app/loop.ts).
+// Whether an error of this kind fails a -p run (cli.tsx).
 // A judge that cannot be reached refuses one action, as a no does, and fails no run (release 7 plan, choice 65); nor
 // does a transcript that cannot be saved (release 8a plan, Task 5), nor a shortening's line after which the request was
 // sent as it is (Task 13): a later line that ends the turn has no mark, and still fails it. Nor does a hook that failed
@@ -33,6 +33,9 @@ export interface ErrorEvent {
 // half-working (release 11 design).
 const HARMLESS = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
 export const failsRun = (e: ErrorEvent): boolean => !HARMLESS.includes(e.kind) && !(e.kind === "shortening" && e.sent);
+// Whether it ends a loop that runs until a command passes, with -p (cli.tsx) and in the window (tui/app/loop.ts): the same,
+// but for one that a subagent passed on, which names it (tasks.ts), as the lead is told of that and goes on.
+export const failsTurn = (e: ErrorEvent): boolean => failsRun(e) && !/^t\d+: /.test(e.attempted);
 
 // How a tool call ended. "declined": the user said no, the mode refused it, or a skill's disallowed-tools took the tool
 // away (release 10 plan, step 11). "cancelled": the turn
