@@ -5,7 +5,7 @@ import type { TypedSkill } from "../core/session.js";
 import type { Provider, ToolSpec } from "../core/types.js";
 import type { Executor } from "../exec/executor.js";
 import type { Hooks } from "../hooks/hooks.js";
-import { skillFile } from "../skills/files.js";
+import { skillFile, type SkillFile } from "../skills/files.js";
 import { type Forking, type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
 import type { Skill } from "../skills/load.js";
@@ -67,6 +67,28 @@ const typedSkill = (skill: Skill, args: string, context: () => SkillContext): Ty
   run: (signal, waiting) =>
     invoke({ ...context(), skill, args, invokedBy: "user", ...(signal && { signal }), ...(waiting && { waiting }) }),
 });
+
+// One of a skill's own files, read by Tachikoma (release 10 plan, step 13): a user or project skill's is reached from its
+// skills folder as kept at launch (step 13's review), a built-in one's from the package's own.
+const fileOf = (skill: Skill, file: string, kept: Registry["kept"]): Promise<SkillFile> =>
+  skillFile(skill, file, skill.source === "builtin" ? undefined : kept[skill.source === "userSettings" ? "user" : "project"]);
+
+// The maker of a round's `skill_file` (release 13a plan-stage2c, piece 15a-1; its words approved by the user on 2026-12-25):
+// tied to `skill`, the one the loop handed the round, never looked up again by its name, so it reaches no other skill's
+// files. `kept`, the skills folders as kept at launch, is read at each call.
+export type SkillFileMaker = (skill: Skill) => Tool;
+export const skillFileTool = (kept: () => Registry["kept"]): SkillFileMaker => (skill) =>
+  defineTool(
+    "skill_file",
+    "Read a file from the folder of the skill you were given, such as a reference file that the skill's text names. " +
+      "In file, the file's path inside that folder. It only reads: it cannot list the folder, change a file or run anything.",
+    z.object({ file: z.string().min(1).describe("The file's path inside the skill's folder, such as reference.md or docs/steps.md.") }),
+    async ({ file }) => {
+      const f = await fileOf(skill, file, kept());
+      if ("refused" in f) throw new Error(f.refused);
+      return f.text;
+    },
+  );
 
 // Where a loop's round runs its prompt's skill (release 13a plan-stage2c, D16; core/tasks.ts): the round's own folder as
 // its commands see it, gate and hooks, its box's command runner, none with the sandbox off, when no command may run, the
@@ -142,9 +164,7 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       }
       // One of the skill's own files, read by Tachikoma (step 13): the skill does not run, and no use is counted.
       if (file !== undefined) {
-        // A user or project skill's file is reached from its skills folder as kept at launch (step 13's review).
-        const place = skill.source === "userSettings" ? "user" : "project";
-        const f = await skillFile(skill, file, skill.source === "builtin" ? undefined : o.registry.kept[place]);
+        const f = await fileOf(skill, file, o.registry.kept);
         if ("refused" in f) throw new Error(f.refused);
         return f.text;
       }

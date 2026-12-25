@@ -18,7 +18,7 @@ import { readPlace, type Skill, skillFrom } from "../../src/skills/load.js";
 import { type Kept, Registry, SUPERPOWERS } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
-import { skillTool } from "../../src/tools/skill.js";
+import { skillFileTool, skillTool } from "../../src/tools/skill.js";
 import { defineTool } from "../../src/tools/tool.js";
 import { Bus, callTool, FakeProvider, reply, standInRun, tempContext, tempDir } from "../helpers.js";
 
@@ -243,6 +243,77 @@ describe("skill tool", () => {
     const text = `${line("/skills/forky")}forky : out of echo forky\n`;
     expect(lead.seen).toEqual([[{ role: "user", parts: [{ type: "text", text }] }]]);
     expect(b.seen).toHaveLength(2);
+  });
+});
+
+// Release 13a plan-stage2c, piece 15a-1: a loop's round reads its one skill's other files with a tool of its own, tied to
+// that skill when it is made (core/tasks.ts), through the reader the `skill` tool's `file` uses (skills/files.ts).
+describe("skill_file tool", () => {
+  // The user's skills folder with alpha and beta, each with a ref.md of its own, loaded; and how it was kept at launch.
+  async function two() {
+    const top = tempDir("tachi-skillfile-");
+    for (const name of ["alpha", "beta"]) {
+      await mkdir(path.join(top, name));
+      await writeFile(path.join(top, name, "SKILL.md"), `---\nname: ${name}\ndescription: does ${name}\n---\n${name}\n`);
+      await writeFile(path.join(top, name, "ref.md"), `${name}'s reference`);
+    }
+    const st = await stat(top, { bigint: true });
+    const kept: Kept = { real: top, id: `${st.dev}:${st.ino}`, missing: [] };
+    return { top, kept, skills: (await readPlace(top, "userSettings")).skills };
+  }
+  const none: Kept = { refused: "not used" };
+
+  it("takes file alone, in the approved words", async () => {
+    const { kept, skills } = await two();
+    expect(skillFileTool(() => ({ user: kept, project: none }))(skills[0]!).spec).toEqual({
+      name: "skill_file",
+      description:
+        "Read a file from the folder of the skill you were given, such as a reference file that the skill's text names. " +
+        "In file, the file's path inside that folder. It only reads: it cannot list the folder, change a file or run anything.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          file: { type: "string", minLength: 1, description: "The file's path inside the skill's folder, such as reference.md or docs/steps.md." },
+        },
+        required: ["file"],
+        additionalProperties: false,
+      },
+    });
+  });
+
+  it("reads a file of the skill it was made for, whatever skill the call names, and nothing outside its folder", async () => {
+    const { top, kept, skills } = await two();
+    const alpha = skills.find((s) => s.name === "alpha")!;
+    const tool = skillFileTool(() => ({ user: kept, project: none }))(alpha);
+    const ctx = await tempContext();
+    expect(await tool.run({ file: "ref.md" }, ctx)).toBe("alpha's reference");
+    expect(await tool.run({ skill: "beta", file: "ref.md" }, ctx)).toBe("alpha's reference");
+    const beta = path.join(top, "beta", "ref.md");
+    for (const file of ["../beta/ref.md", "..\\beta\\ref.md", beta]) {
+      const run = tool.run({ file }, ctx);
+      await expect(run).rejects.toThrow(`${file} is not inside the folder of the skill alpha.`);
+      await expect(run).rejects.not.toBeInstanceOf(Declined);
+    }
+    await expect(tool.run({ skill: "beta" }, ctx)).rejects.toThrow("Invalid input for skill_file");
+    expect(ctx.asked).toEqual([]);
+  });
+
+  it("reaches a user's, a project's and a built-in skill's file as the skill tool does, by the folders kept at launch", async () => {
+    const { kept, skills } = await two();
+    const ctx = await tempContext();
+    const away = "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.";
+    let now: { user: Kept; project: Kept };
+    const made = skillFileTool(() => now); // read at each call: the launch opens the registry after it made this
+    const [user, project, builtin] = (["userSettings", "projectSettings", "builtin"] as const).map((source) => ({ ...skills.find((s) => s.name === "alpha")!, source }));
+    const answers = async (skill: Skill) => {
+      const lead = setup([skill], [], { kept: now });
+      const both = [() => made(skill).run({ file: "ref.md" }, ctx), () => lead.tool.run({ skill: "alpha", file: "ref.md" }, ctx)];
+      return Promise.all(both.map((run) => run().catch((err: Error) => err.message)));
+    };
+    now = { user: kept, project: none };
+    expect(await Promise.all([user!, project!, builtin!].map(answers))).toEqual([Array(2).fill("alpha's reference"), Array(2).fill(away), Array(2).fill("alpha's reference")]);
+    now = { user: none, project: kept };
+    expect(await Promise.all([user!, project!, builtin!].map(answers))).toEqual([Array(2).fill(away), Array(2).fill("alpha's reference"), Array(2).fill("alpha's reference")]);
   });
 });
 

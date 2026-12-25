@@ -47,6 +47,8 @@ const CASES: [string, Record<string, unknown>, string, Record<string, unknown>][
   ["record_lesson", { lesson: "a lesson" }, "record_lesson", { lesson: "a lesson" }],
   // Release 10 plan, step 9: Claude Code's Skill tool, its input `skill` and `args`.
   ["skill", { skill: "deploy", args: "staging v2" }, "Skill", { skill: "deploy", args: "staging v2" }],
+  // Release 13a plan-stage2c, piece 15a-1: a round's skill's own files, by its own name, as shell_output.
+  ["skill_file", { file: "docs/steps.md" }, "skill_file", { file: "docs/steps.md" }],
 ];
 
 describe("toClaude and fromClaude: every tool both ways", () => {
@@ -65,6 +67,17 @@ describe("toClaude and fromClaude: every tool both ways", () => {
     expect(fromClaude("skill", { skill: "deploy", args: 2 }, HOST))
       .toEqual({ problem: '"args" must be text in quotes' });
     expect(tachikomaName("Skill")).toBe("skill");
+  });
+
+  // Release 13a plan-stage2c, piece 15a-1: `file` is a path in the skill's folder, not the project's, so it goes as given.
+  it("sends skill_file's file as given and takes a rewrite of it, with file required and text", () => {
+    for (const paths of [HOST, WINDOWS, LIVE, COPY]) {
+      expect(toClaude({ name: "skill_file", input: { file: "docs/../ref.md", skill: "other" } }, paths)).toEqual({ tool_name: "skill_file", tool_input: { file: "docs/../ref.md" } });
+      expect(fromClaude("skill_file", { file: "../other/SKILL.md" }, paths)).toEqual({ input: { file: "../other/SKILL.md" } });
+    }
+    expect(fromClaude("skill_file", {}, HOST)).toEqual({ problem: '"updatedInput" has no "file"' });
+    expect(fromClaude("skill_file", { file: 3 }, HOST)).toEqual({ problem: '"file" must be text in quotes' });
+    expect(fromClaude("skill_file", { file: "a.md", skill: "other" }, HOST)).toEqual({ problem: '"skill" is not a field Tachikoma can take' });
   });
 
   it("leaves out the optional fields the model left out", () => {

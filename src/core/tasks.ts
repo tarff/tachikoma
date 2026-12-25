@@ -16,7 +16,7 @@ import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
 import type { Place } from "../tools/files.js";
 import { reportStuckTool } from "../tools/loop.js";
-import type { RoundSkill } from "../tools/skill.js";
+import type { RoundSkill, SkillFileMaker } from "../tools/skill.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type AuthStatusRun, checkSignIn } from "../workers/claudeAuth.js";
 import { workerEnv } from "../workers/claudeEnv.js";
@@ -195,6 +195,9 @@ export interface TasksOptions {
   // How a loop's round runs a skill its prompt is (release 13a plan-stage2c, D16; tools/skill.ts, roundSkills); a launch
   // whose loops start rounds gives it.
   roundSkill?: RoundSkill;
+  // How such a round's skill_file is made, which reads that one skill's other files (piece 15a-1; tools/skill.ts,
+  // skillFileTool); given with it.
+  skillFile?: SkillFileMaker;
 }
 
 // A Claude Code worker's name as listed, from names.ts's reading of it (release 12c plan, step 9).
@@ -1108,13 +1111,14 @@ export class Tasks {
     const ownDelegate = () => delegateTool(this, { headless: this.opts.interactive === false, parent: t.id });
     // A writer in its own box has the shell tool too, its background commands its own (step 26; A16, answer 89).
     const shell = work && boxed && kit?.box ? shellTools(this, { shell: kit.box.shell, headless: this.opts.interactive === false, parent: t.id }) : [];
-    // A loop's round has the loop's tools after them (release 13a plan-stage2c, D8).
-    const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : [])] : [];
+    // A loop's round has the loop's tools after them (release 13a plan-stage2c, D8), then, when its prompt is a skill, the
+    // tool that reads that very skill's files (piece 15a-1).
+    const s = round?.skill?.skill;
+    const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : []), ...(s ? [this.opts.skillFile!(s)] : [])] : [];
     const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate(), ...looped] : [...kit.tools, ...shell]) : this.opts.tools;
     const memory = this.opts.tools.some((tool) => tool.spec.name === "memory_search");
     // What a round's skill takes away from the round is not among the tools its prompt names, as it is not offered (D16); a
     // fork skill takes it from its own subagent instead.
-    const s = round?.skill?.skill;
     const away = s && s.context !== "fork" ? toolsTaken(s.name, s.disallowedTools).names : [];
     const named = tools.map((tool) => tool.spec.name).filter((name) => !takes(away, name));
     const system = work && kit

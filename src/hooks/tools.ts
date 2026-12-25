@@ -178,6 +178,9 @@ const TOOLS: Record<string, Spec> = {
       { ours: "args", theirs: "args", kind: "text" },
     ],
   },
+  // The tool a loop's round reads its skill's own files with (release 13a plan-stage2c, piece 15a-1): Claude Code has none,
+  // so hooks see it by its own name, as shell_output. `file` is a path in the skill's folder, not in the project: text.
+  skill_file: { claude: "skill_file", fields: [{ ours: "file", theirs: "file", kind: "text", required: true }] },
 };
 
 // The Tachikoma tool Claude Code's name stands for, or the name itself for a tool it does not know, for the lines, which
