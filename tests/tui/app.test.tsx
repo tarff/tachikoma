@@ -23697,9 +23697,10 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     });
 
     it.each([
-      ["requests", 9, "ollama:a", "The request limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:a, a model on this computer. Set another limit first, or /loop stop."],
-      ["time", HOUR, "ollama:a\nb", "The time limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:a⏎b, a model on this computer. Set another limit first, or /loop stop."],
-    ] as const)("loop: the %s limit stays when dollars alone would be left with a model on this computer, and the cost limit goes", async (kind, value, id, line) => {
+      ["requests", "lead", 9, "ollama:a", "The request limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:a, a model on this computer. Set another limit first, or /loop stop."],
+      ["time", "lead", HOUR, "ollama:a\nb", "The time limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:a⏎b, a model on this computer. Set another limit first, or /loop stop."],
+      ["requests", "worker", 9, "anthropic:claude-opus-5-5", "The request limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:w, a model on this computer. Set another limit first, or /loop stop."],
+    ] as const)("loop: the %s limit stays when dollars alone would be left with a %s on this computer, and the cost limit goes", async (kind, _who, value, id, line) => {
       const lead = new Held(id);
       const { app, budget, started } = await looping({ cost: UNITS_PER_DOLLAR, [kind]: value }, BARE, { lead, worker: new Held("ollama:w") });
       await press(app, `/budget ${kind} off`, "\r", "/budget cost off", "\r");
