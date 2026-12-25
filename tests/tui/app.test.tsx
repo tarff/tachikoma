@@ -23917,6 +23917,35 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       expect(session.messages).toHaveLength(0);
     });
 
+    it("loop: the line that holds a command back is red", async () => {
+      await inColour(1, async () => {
+        const { app } = await looping("check");
+        await press(app, "/clear", "\r");
+        expect(app.lastFrame()).toContain(`\u001b[31m${waits("/clear")}`);
+      });
+    });
+
+    it("loop: a command read at once from a key brings the view to the bottom, where its line is seen", async () => {
+      const { app, started, held } = await looping("turn", { full: true });
+      held.answer([...Array(60).keys()].map((i) => `row ${i}`).join("\n\n"));
+      await waitFor(() => started.length === 1);
+      await until(app, "row 59");
+      await press(app, "\u001b[5~"); // Page Up
+      expect(plain(app)).not.toContain("row 59");
+      await press(app, "\u001bc");
+      expect([plain(app).includes("row 59"), times(app, waits("/clear"))]).toEqual([true, 1]);
+    });
+
+    it("loop: a command read at once says the open run of quiet calls first, its own line under it", async () => {
+      const { app, ctx, held } = await looping("turn");
+      writeFileSync(path.join(ctx.root, "a.txt"), "a\n");
+      held.answer(callTool("c1", "read_file", { path: "a.txt" }));
+      await waitFor(() => held.asked.length === 2);
+      await press(app, "/loop", "\r");
+      expect([times(app, SHOWN), times(app, "Read 1 file")]).toEqual([2, 1]);
+      expect(plain(app).indexOf("Read 1 file")).toBeLessThan(plain(app).lastIndexOf(SHOWN));
+    });
+
     it("loop: a /clear that waited in the queue before the loop began is held back when it is taken", async () => {
       const { started, executor } = checks();
       const { held, lead } = asking();
@@ -24001,6 +24030,21 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
         budget.settle({ units: UNITS_PER_DOLLAR });
         await tick();
         await press(app, "/exit", "\r");
+        await settled();
+        expect(closed).not.toHaveBeenCalled();
+        await press(app, "\u0003");
+        await waitFor(() => closed.mock.calls.length === 1);
+      });
+
+      it("loop: /exit ends the loop, as the window's closing, while the budget's stop of a task is still waited for", async () => {
+        const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+        const { app, tasks, started, closed } = await looping("check", { budget });
+        tasks.adopt({ ...standInRun(new Promise(() => {})), stopsLater: true, stop: () => {} }, { command: "npm run dev" });
+        budget.settle({ units: UNITS_PER_DOLLAR });
+        await tick();
+        await press(app, "/exit", "\r");
+        started[0]!.run.stop();
+        await until(app, CLOSING);
         await settled();
         expect(closed).not.toHaveBeenCalled();
         await press(app, "\u0003");
