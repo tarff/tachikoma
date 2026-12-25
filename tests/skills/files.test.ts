@@ -15,9 +15,9 @@ import { tempDir } from "../helpers.js";
 // A change made on disk just before a file is opened, so a test can swap the file between the walk and the open.
 const swaps = vi.hoisted(() => new Map<string, () => Promise<void>>());
 // What was opened, how often anything was read from it, whether the next listing of a folder fails, and a change made
-// just before the opened file itself is looked at.
+// just after a file is opened or just before the opened file itself is looked at.
 const fresh = vi.hoisted(() => () => ({
-  opened: [] as FileHandle[], reads: 0, listingFails: false, beforeStat: async () => {},
+  opened: [] as FileHandle[], reads: 0, listingFails: false, afterOpen: async () => {}, beforeStat: async () => {},
 }));
 const disk = vi.hoisted(() => fresh());
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -32,6 +32,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     const look = handle.stat.bind(handle) as (...a: unknown[]) => unknown;
     handle.stat = (async (...a: unknown[]) => (await disk.beforeStat(), look(...a))) as typeof handle.stat;
     disk.opened.push(handle);
+    await disk.afterOpen();
     return handle;
   };
   const readdir = (...a: unknown[]) => {
@@ -324,6 +325,18 @@ describe("skillFile, a second name and the skill's own folder", () => {
     });
     expect(await skillFile(p.skill, "beside.md")).toEqual(CHANGED);
     expect(await skillFile(p.skill, "beside.md")).toEqual({ text: "saved again" });
+  });
+
+  it("refuses a file replaced between the open and the second look, reading nothing", async () => {
+    const p = await place();
+    const file = path.join(p.alpha, "beside.md");
+    await writeFile(`${file}.tmp`, "saved again");
+    disk.afterOpen = async () => {
+      await rename(file, path.join(p.root, "beside-was.md"));
+      await rename(`${file}.tmp`, file);
+    };
+    expect(await skillFile(p.skill, "beside.md")).toEqual(CHANGED);
+    expect([disk.opened.length, disk.reads]).toEqual([1, 0]);
   });
 
   it("refuses a file in another folder put in the skill's folder's place, marked, opening nothing", async () => {
