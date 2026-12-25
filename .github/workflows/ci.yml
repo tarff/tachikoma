@@ -1,7 +1,7 @@
 # The type check, the build and the tests on a clean Windows machine, for each pull request and each push to main. A
 # trial (user, 2026-11-07): Windows only, as the tests have passed only there; Linux, macOS and the fresh-install check
-# come with release 14. Until then the `linux-mode` job below also runs four test files on Linux: the superpowers
-# script's and release 12b's merge test files. Packages install
+# come with release 14. Until then the `linux-mode` job below also runs a few tests on Linux: the superpowers script's,
+# release 12b's merge tests, and release 13a's of a loop's lock and rounds. Packages install
 # through Socket Firewall (sfw), as every registry install does here.
 name: CI
 
@@ -182,11 +182,13 @@ jobs:
           TACHI_TEST_SEARCH_REQUIRED: "1"
 
   # The script that brings in superpowers gives an executable file its mode on disk on Linux and macOS; Windows has no
-  # such bit, so the job above skips that test. This job runs the script's test file on Linux (user, 2026-12-09), with
-  # release 12b's merge test files named in its last step, until release 14 runs the whole suite there.
+  # such bit, so the test job skips that test. This job runs the script's test file on Linux (user, 2026-12-09), with
+  # release 12b's merge tests and release 13a's loop tests named below, until release 14 runs the whole suite there.
   linux-mode:
     runs-on: ubuntu-latest
-    # Not measured yet: the same limit as the test-writers job.
+    # 1.3 to 1.6 minutes in the pull requests of releases 12c and 12d. Release 13a's loop tests add about 53 s on the
+    # user's PC, so about 2.3 minutes here at the test-loops job's 2.6 times. That is an estimate, not yet a measurement:
+    # under 4 minutes in all, well within 30.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -201,5 +203,22 @@ jobs:
           sfw npm ci
           test -d node_modules/typescript || { echo "sfw npm ci installed nothing"; exit 1; }
       # With the Linux-only host tests of release 12b's merge, which all live in mergeLinux.test.ts (release 12b plan,
-      # section 4), and the merge's and its recovery's tests for every system, which the job above runs only on Windows.
-      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts tests/sandbox/mergeLinux.test.ts tests/sandbox/merge.test.ts tests/sandbox/mergeRecover.test.ts
+      # section 4), and the merge's and its recovery's tests for every system, which the test and test-writers jobs run
+      # only on Windows; and the test files of a loop's lock and of a timer loop's rounds (release 13a plan, step 35).
+      - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts tests/sandbox/mergeLinux.test.ts tests/sandbox/merge.test.ts tests/sandbox/mergeRecover.test.ts tests/core/loopLock.test.ts tests/core/timerLoop.test.ts
+      # Of the loop tests that start the real program, those of a round that must stop or not run once its loop is gone,
+      # the one of a round that ends by itself, and the one of live link, which runs nowhere else. `live$`, as another title
+      # begins the same. The `if` is there so that a failure in the step above does not hide these results.
+      - if: ${{ !cancelled() }}
+        run: |
+          node node_modules/vitest/vitest.mjs run tests/loopRuns.test.ts --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/loop-results.json" -t "round: must not run: a channel closed before it starts|round: must not run: a closed record|round: runs with what it was handed, and ends by itself|round: its loop goes away during a request|every: the loop's process is killed in a round|resume: live$"
+      # The step above passes with nothing run when `-t` matches no test, as after a title changed, or only skipped ones.
+      # So each title must be in its results as passed. A title changed in loopRuns.test.ts is changed in both steps too.
+      - run: |
+          node tests/ranTitles.mjs "$RUNNER_TEMP/loop-results.json" \
+            "round: must not run: a channel closed before it starts" \
+            "round: must not run: a closed record" \
+            "round: runs with what it was handed, and ends by itself" \
+            "round: its loop goes away during a request" \
+            "every: the loop's process is killed in a round" \
+            "resume: live"
