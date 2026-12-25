@@ -12,7 +12,7 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { outsideLoop } from "../../core/loopContext.js";
-import { NOT_RUNNING, WINDOW_USAGE } from "../../core/loopText.js";
+import { costLeftAlone, lastLimit, NOT_RUNNING, WINDOW_USAGE } from "../../core/loopText.js";
 import { type Protection, visible } from "../../core/permissions.js";
 import { cannot, type Ended, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
@@ -1086,6 +1086,8 @@ export const queue = (ui: UI, fns: Fns) => {
   // used says its limit's line after it (App.tsx, onLimit; the plan's 3.4). A bad value says W19, anything else W18.
   // After the dollar-limit check, a change that would break a running key task's rules is refused with W110, red,
   // nothing changed (release 12c plan, step 10); a plan task never blocks one (QE's answer 1, answers.md item 8).
+  // After both, a removal that would leave a running loop, of either kind, with no limit at all, or with the cost limit
+  // alone and a model on this computer, is refused with W54 or W55, red, nothing changed (release 13a plan, part 2c, piece 12).
   const budgetCommand = (b: NonNullable<UI["budget"]>, words: string[]) => {
     const { controller } = b;
     if (!words.length) return fns.say(...budgetLines(controller.snapshot(), controller.counts).map(gray));
@@ -1103,6 +1105,8 @@ export const queue = (ui: UI, fns: Fns) => {
     if (model !== undefined) return fns.say({ text: kind === "cost" ? costNotSet(model) : notRemoved(kind, model), color: "error" });
     const broken = controller.keyTaskBreaks(kind, limit);
     if (broken) return fns.say({ text: keyTaskBroken(ui, broken), color: "error" });
+    const left = ui.loops.current?.leavesNoLimit(kind, limit);
+    if (left) return fns.say({ text: left === "none" || kind === "cost" ? lastLimit(kind) : costLeftAlone(kind, visible(left.local)), color: "error" });
     fns.say(gray(limit === undefined ? limitRemoved(kind) : limitSet(kind, limit, controller.counts)));
     controller.set(kind, limit);
   };

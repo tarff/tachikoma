@@ -23628,4 +23628,136 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       expect([box(app), held.asked.length, times(app, BACK)]).toEqual([["›"], 1, 0]);
     });
   });
+
+  // Piece 12: a /budget change waits in the queue, as any command does, and is judged when it is taken, by the limits as they
+  // would be after it. The words are written out here, as the user approved them (W54, W55).
+  describe("taking its limits away", () => {
+    const BARE = '/loop --until "npm test" fix it';
+    const LAST = "The request limit was not removed: the running loop would have no limit left. Set another limit first, or /loop stop.";
+    const REMOVED = "Request limit removed.";
+    const HOUR = 3_600_000;
+    const said = (app: ReturnType<typeof render>, text: string) => plain(app).replace(/\s+/g, " ").split(text).length - 1;
+    const none = { time: undefined, requests: undefined, cost: undefined };
+    const max = (budget: Budget) => {
+      const { time, requests, cost } = budget.snapshot();
+      return { time: time.max, requests: requests.max, cost: cost.max };
+    };
+    // A window with these limits set, and its loop started as `line`, its first turn at work.
+    async function looping(limits: { time?: number; requests?: number; cost?: number }, line = BARE, o: Parameters<typeof mount>[1] = {}) {
+      const budget = new Budget({ limits });
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, ...o, budget, executor });
+      await type(app, line);
+      await until(app, "Working");
+      return { app, budget, started, held };
+    }
+
+    it.each([
+      ["time", HOUR, "The time limit was not removed: the running loop would have no limit left. Set another limit first, or /loop stop."],
+      ["requests", 9, LAST],
+      ["cost", UNITS_PER_DOLLAR, "The cost limit was not removed: the running loop would have no limit left. Set another limit first, or /loop stop."],
+    ] as const)("loop: its only limit, %s, stays when it is to be removed during its turn, told before the check", async (kind, value, line) => {
+      const { app, budget, started, held } = await looping({ [kind]: value });
+      await press(app, `/budget ${kind} off`, "\r", "mine", "\r");
+      held.answer("tried");
+      await waitFor(() => held.asked.length === 2); // the message behind it, which the check waits for
+      expect([said(app, line), said(app, "limit removed."), max(budget), started.length]).toEqual([1, 0, { ...none, [kind]: value }, 0]);
+      held.answer("yours");
+      await waitFor(() => started.length === 1);
+      started[0]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it("loop: its only limit stays when it is to be removed during a check that then fails, told after the next turn", async () => {
+      const { app, budget, started, held } = await looping({ requests: 9 });
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      await press(app, "/budget requests off", "\r");
+      started[0]!.end(1);
+      await waitFor(() => held.asked.length === 2);
+      expect([said(app, LAST), said(app, REMOVED)]).toEqual([0, 0]);
+      held.answer("again");
+      await waitFor(() => started.length === 2);
+      await untilOnScreen(app, LAST);
+      expect([said(app, LAST), said(app, REMOVED), max(budget)]).toEqual([1, 0, { ...none, requests: 9 }]);
+      started[1]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it("loop: its only limit goes when that was typed during a check that then passes, as the loop is over", async () => {
+      const { app, budget, started, held } = await looping({ requests: 9 });
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      await press(app, "/budget requests off", "\r");
+      started[0]!.end(0);
+      await until(app, REMOVED);
+      expect(plain(app).indexOf(PASSED)).toBeLessThan(plain(app).indexOf(REMOVED));
+      expect([times(app, PASSED), said(app, "was not removed"), max(budget)]).toEqual([1, 0, none]);
+    });
+
+    it.each([
+      ["requests", 9, "ollama:a", "The request limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:a, a model on this computer. Set another limit first, or /loop stop."],
+      ["time", HOUR, "ollama:a\nb", "The time limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:a⏎b, a model on this computer. Set another limit first, or /loop stop."],
+    ] as const)("loop: the %s limit stays when dollars alone would be left with a model on this computer, and the cost limit goes", async (kind, value, id, line) => {
+      const lead = new Held(id);
+      const { app, budget, started } = await looping({ cost: UNITS_PER_DOLLAR, [kind]: value }, BARE, { lead, worker: new Held("ollama:w") });
+      await press(app, `/budget ${kind} off`, "\r", "/budget cost off", "\r");
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      await untilOnScreen(app, "Cost limit removed.");
+      expect([said(app, line), said(app, "limit removed."), max(budget)]).toEqual([1, 1, { ...none, [kind]: value }]);
+    });
+
+    it("loop: with a rounds limit of its own the last /budget limit goes, and the loop goes on", async () => {
+      const { app, budget, started, held } = await looping({ requests: 9 }, LINE);
+      await press(app, "/budget requests off", "\r");
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      await untilOnScreen(app, REMOVED);
+      expect([said(app, "was not removed"), max(budget)]).toEqual([0, none]);
+      started[0]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it("loop: a limit may be raised, or go once another is set, and the one then left stays", async () => {
+      const { app, budget, started, held } = await looping({ requests: 5 });
+      await press(app, "/budget requests 9", "\r", "/budget time 1h", "\r", "/Budget Requests OFF", "\r", "/budget time off", "\r");
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      await untilOnScreen(app, "The time limit was not removed: the running loop would have no limit left.");
+      for (const line of ["Request limit set to 9.", "Time limit set to 1h (working time).", REMOVED]) expect(said(app, line)).toBe(1);
+      expect([said(app, "was not removed"), max(budget)]).toEqual([1, { ...none, time: HOUR }]);
+    });
+
+    // /loop stop waits in the queue as well, until piece 7 has it read at once.
+    it("loop: its only limit goes after /loop stop", async () => {
+      const { app, budget, started, held } = await looping({ requests: 9 });
+      await press(app, "/budget requests off", "\r", "/loop stop", "\r", "/budget requests off", "\r");
+      held.answer("tried");
+      await until(app, REMOVED);
+      expect([said(app, LAST), said(app, "The loop was stopped."), max(budget), started.length]).toEqual([1, 1, none, 0]);
+    });
+
+    it("loop: a model with no price is still named first when a limit is to be removed", async () => {
+      const lead = new Held("ollama:a");
+      const { app, budget, started } = await looping({ cost: UNITS_PER_DOLLAR, requests: 9 }, BARE, { lead, worker: new Held("fake:w") });
+      await press(app, "/budget requests off", "\r");
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      await untilOnScreen(app, "The request limit was not removed: fake:w has no price, so the cost limit needs a time or request limit as well.");
+      expect([said(app, "was not removed"), max(budget)]).toEqual([1, { ...none, cost: UNITS_PER_DOLLAR, requests: 9 }]);
+    });
+
+    it("loop: a running key task is still named first when a limit is to be removed", async () => {
+      const lead = new Held("ollama:a");
+      const { app, budget, started } = await looping({ cost: UNITS_PER_DOLLAR, time: HOUR }, BARE, { lead, worker: new Held("ollama:w") });
+      budget.startClaude("t1", "key");
+      await press(app, "/budget time off", "\r");
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      await untilOnScreen(app, "Stop it with /tasks stop t1 first.");
+      expect([said(app, "was not removed"), max(budget)]).toEqual([1, { ...none, cost: UNITS_PER_DOLLAR, time: HOUR }]);
+    });
+  });
 });
