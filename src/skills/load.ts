@@ -1,10 +1,10 @@
-import { readdir, readFile } from "node:fs/promises";
+import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { visible } from "../core/permissions.js";
 import { errorText } from "../core/types.js";
 import { agentNotRead } from "../core/writerText.js";
 import { readFrontmatter, RESTRICTIONS } from "./frontmatter.js";
-import { walk } from "./walk.js";
+import { walk, type Walked } from "./walk.js";
 
 // One skill file made into a skill, and one skills folder read (release 10 plan, step 5). With no `name` the folder's
 // name is used, with no `description` the body's first non-empty line, and the folder's name also finds a skill whose
@@ -37,6 +37,7 @@ export interface Skill {
   body: string;
   source: Source;
   folder: string;
+  folderId: string; // the folder's identity on disk (walk.ts), by which files.ts knows it again
 }
 
 export interface Loaded {
@@ -71,8 +72,9 @@ export const skipped = (folder: string, why: string) => `Skipped the skill in ${
 const READERS = ["Explore", "Plan"];
 export const writes = (skill: Pick<Skill, "agent">) => skill.agent === undefined || skill.agent === "general-purpose";
 
-// The skill in `folder` whose SKILL.md holds `text`.
-export function skillFrom(text: string, folder: string, source: Source): Loaded {
+// The skill in `folder` whose SKILL.md holds `text`. `folderId`: the folder's identity as the walk found it; left out,
+// it is no folder's, so none of the skill's files is read (files.ts).
+export function skillFrom(text: string, folder: string, source: Source, folderId = ""): Loaded {
   const f = readFrontmatter(text);
   const dir = path.basename(folder);
   const name = f.fields.name ?? dir;
@@ -127,8 +129,29 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
     body: f.body,
     source,
     folder,
+    folderId,
   };
   return { skill, lines };
+}
+
+// The whole text of the SKILL.md at `below` in the skills folder `dir`, which the walk found as `w`, or why its skill
+// is skipped (release 13a, piece 15a-0b). It is read from the opened file: one known to have a second name (a hard
+// link) is not read, and once it is read the skill's folder and the file there must still be the ones found and opened,
+// so the text belongs to the folder whose identity the skill keeps.
+async function mainText(dir: string, below: string, w: Walked): Promise<{ text: string } | { why: string }> {
+  const handle = await open(w.at, "r");
+  try {
+    const st = await handle.stat({ bigint: true });
+    if (st.isFile() && st.nlink > 1n) return { why: "its SKILL.md has other names (hard links)" };
+    const text = await handle.readFile("utf8");
+    const again = await walk(dir, below);
+    const same = again.entry === "file" && again.passed.at(-1)!.id === w.passed.at(-1)!.id;
+    const now = same ? await lstat(again.at, { bigint: true }) : undefined;
+    if (now?.dev !== st.dev || now.ino !== st.ino) return { why: "its SKILL.md changed as it was read" };
+    return { text };
+  } finally {
+    await handle.close();
+  }
 }
 
 // Every skill in the skills folder `dir`, in its folders' name order.
@@ -153,12 +176,18 @@ export async function readPlace(dir: string, source: Source): Promise<{ skills: 
       continue;
     }
     try {
-      const w = await walk(dir, path.join(name, "SKILL.md"));
+      const below = path.join(name, "SKILL.md");
+      const w = await walk(dir, below);
       if (w.entry === "missing") out.lines.push(skipped(folder, "it has no SKILL.md"));
       else if (w.entry === "link") out.lines.push(skipped(folder, `its SKILL.md is a link, and ${NO_LINKS}`));
       else if (w.entry !== "file" || w.rest.length > 0) out.lines.push(skipped(folder, "its SKILL.md is not a file"));
       else {
-        const loaded = skillFrom(await readFile(w.at, "utf8"), folder, source);
+        const main = await mainText(dir, below, w);
+        if ("why" in main) {
+          out.lines.push(skipped(folder, main.why));
+          continue;
+        }
+        const loaded = skillFrom(main.text, folder, source, w.passed.at(-1)!.id);
         if (loaded.skill) out.skills.push(loaded.skill);
         out.lines.push(...loaded.lines);
       }

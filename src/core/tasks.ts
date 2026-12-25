@@ -77,6 +77,8 @@ export interface RoundEnd {
   limit?: Reason;
   stuck?: string; // the reason its model gave, a stop after it included
   skillNotRun?: true; // its prompt was a skill that did not run, the reason said to the user already (D16)
+  noAnswer?: true; // its model ended without an answer, though no request of its failed
+  merged?: true; // its changes were merged, all of them, a stop as they were written included
 }
 
 // One subagent, as the panel and /tasks show it.
@@ -937,7 +939,7 @@ export class Tasks {
       const merge = this.#stops.get(t.id)!.merge.signal;
       // Ctrl-C at its merge's question stops the merge alone, by the merge's own owner (mergeCopy), so a round is told here.
       const { round: end } = t;
-      const stopped = end ? { stopped: () => void (end.stoppedBy ??= "user") } : {};
+      const stopped = end ? { stopped: () => void (end.stoppedBy ??= "user"), merged: () => void (end.merged = true) } : {};
       const writer = { id: t.id, description: t.description, stage, signal: merge, ...(seen.own ? { own: seen.own } : {}), ...stopped };
       // Stopped, by any stop or a spending limit's ending (W31), or failed: never merged, W71 said after its words (#run).
       let answer = r?.state === "done" && !signal.aborted ? r.text : undefined;
@@ -1249,6 +1251,7 @@ export class Tasks {
       return { state: "stopped", text: `${text}\n${line}`, stop: { answer: text, line }, hook: ended.stopped };
     }
     if (text.trim() && !failure) return { state: "done", text };
+    if (t.round && !failure && !t.round.skillNotRun) t.round.noAnswer = true;
     return { state: "failed", text: failure?.message ?? "it ended without an answer" };
   }
 

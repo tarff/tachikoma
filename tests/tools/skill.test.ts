@@ -14,7 +14,7 @@ import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { combine } from "../../src/hooks/answer.js";
 import type { Hooks } from "../../src/hooks/hooks.js";
 import type { Invoking } from "../../src/skills/invoke.js";
-import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { readPlace, type Skill, skillFrom } from "../../src/skills/load.js";
 import { type Kept, Registry, SUPERPOWERS } from "../../src/skills/registry.js";
 import { DEFAULT_TIMEOUT } from "../../src/tools/commands.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
@@ -173,11 +173,12 @@ describe("skill tool", () => {
     const folder = path.join(tempDir("tachi-skilltool-"), "alpha");
     await mkdir(folder);
     await writeFile(path.join(folder, "ref.md"), "the reference");
-    const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\n!`echo alpha`\n", folder, "userSettings");
+    await writeFile(path.join(folder, "SKILL.md"), "---\nname: alpha\ndescription: does alpha\n---\n!`echo alpha`\n");
+    const alpha = (await readPlace(path.dirname(folder), "userSettings")).skills[0]!;
     const st = await stat(path.dirname(folder), { bigint: true });
     const kept = { real: path.dirname(folder), id: `${st.dev}:${st.ino}`, missing: [] };
     const hidden = skillOf("hidden", "disable-model-invocation: true\n");
-    const s = setup([alpha.skill!, hidden], [], { kept: { user: kept, project: { refused: "not used" } } });
+    const s = setup([alpha, hidden], [], { kept: { user: kept, project: { refused: "not used" } } });
     const ctx = await tempContext();
     expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).toBe("the reference");
     const missing = s.tool.run({ skill: "alpha", file: "nope.md" }, ctx);
@@ -186,7 +187,7 @@ describe("skill tool", () => {
     await expect(s.tool.run({ skill: "hidden", file: "ref.md" }, ctx)).rejects.toThrow("Unknown skill: hidden");
     expect([s.ran, [...s.uses], s.taken, s.notes]).toEqual([[], [], [], []]);
     // The user's skills folder kept at launch is the one the file is read from (step 13's review).
-    const other = setup([alpha.skill!], [], { kept: { user: { ...kept, id: "0:0" }, project: kept } });
+    const other = setup([alpha], [], { kept: { user: { ...kept, id: "0:0" }, project: kept } });
     await expect(other.tool.run({ skill: "alpha", file: "ref.md" }, ctx)).rejects.toThrow(
       "ref.md was not read: the skills folder of the skill alpha is not the one found at launch.",
     );
@@ -314,10 +315,11 @@ describe("skill tool, the skill's folder line", () => {
     const folder = path.join(tempDir("tachi-skilltool-"), "alpha");
     await mkdir(folder);
     await writeFile(path.join(folder, "ref.md"), "the reference");
-    const alpha = skillFrom("---\nname: alpha\ndescription: does alpha\n---\nalpha\n", folder, "userSettings");
+    await writeFile(path.join(folder, "SKILL.md"), "---\nname: alpha\ndescription: does alpha\n---\nalpha\n");
+    const alpha = (await readPlace(path.dirname(folder), "userSettings")).skills[0]!;
     const st = await stat(path.dirname(folder), { bigint: true });
     const kept = { real: path.dirname(folder), id: `${st.dev}:${st.ino}`, missing: [] };
-    const s = setup([alpha.skill!], [], { kept: { user: kept, project: { refused: "not used" } } });
+    const s = setup([alpha], [], { kept: { user: kept, project: { refused: "not used" } } });
     expect(await s.tool.run({ skill: "alpha", file: "ref.md" }, await tempContext())).toBe("the reference");
   });
 
