@@ -107,11 +107,9 @@ jobs:
   # set-up is the test-writers job's, and they too need neither search's Python nor the type check nor the build.
   test-loops:
     runs-on: windows-latest
-    # Not measured on GitHub yet: 60 is for the first run, and the limit is to be set from that run's log. One file at a
-    # time on the user's PC they took 1,319 s, 22 minutes (2026-12-25, release 13a step 34's run: loopRuns 1,183 s,
-    # loopHarness 77 s, loopWindow 55 s). The estimate: with a minute of set-up 23, times 2.6 = 60. 2.6 is the most a
-    # writer test file took on GitHub against that PC (writerCopy.test.ts in release 12d: 166 s against 63 s).
-    timeout-minutes: 60
+    # 22.9 minutes in its first run (run 51806813236); whether that machine was a fast or a slow one is not known, as
+    # these files had not run on GitHub before. 22.9 x 1.71 (see the test job's limit) = 39.2, so 40.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -137,9 +135,10 @@ jobs:
   # for the checks these two files do not use; cli.test.ts needs search's real Python.
   test-big:
     runs-on: windows-latest
-    # 15.1 to 17.7 minutes in release 12d's runs and 14.4 at the fastest (run 50273092575). Release 13a's window tests
-    # add 232 s on the user's PC, about 2.9 to 3.6 minutes here. That is an estimate, not yet a measurement:
-    # (14.4 + 2.9 to 3.6) x 1.71 (see the test job's limit) = 29.6 to 30.8, so 35.
+    # 15.1 to 17.7 minutes in release 12d's runs and 14.4 at the fastest (run 50273092575). Release 13a's first run
+    # took 24.9 (run 51806813236), on a slow machine: the tests both runs have took 1.56 times as long as in that
+    # fastest one. 24.9 / 1.56 x 1.71 (see the test job's limit) = 27.3; in the slowest run seen (50875219953), the
+    # same tests took 1.12 times as long as in this one, which gives 28. Both are within 35.
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -186,9 +185,8 @@ jobs:
   # release 12b's merge tests and release 13a's loop tests named below, until release 14 runs the whole suite there.
   linux-mode:
     runs-on: ubuntu-latest
-    # 1.3 to 1.6 minutes in the pull requests of releases 12c and 12d. Release 13a's loop tests add about 53 s on the
-    # user's PC, so about 2.3 minutes here at the test-loops job's 2.6 times. That is an estimate, not yet a measurement:
-    # under 4 minutes in all, well within 30.
+    # 1.3 to 1.6 minutes in the pull requests of releases 12c and 12d, and 1.7 in release 13a's first run, its loop
+    # tests included (run 51806813236): well within 30.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -801,6 +801,8 @@ describe("a loop's record: who can read it", () => {
     return execFileSync(system32("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", env }).trim() !== "0";
   };
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of the 8,319 ms it took on CI's Windows machine (release
+  // 13a's first CI run).
   it("keeps the project's loops private to the user, though a lock was made there first, and a round made by another process", () => {
     const loops = loopsDir(tempDir("tachi-a-"), tempDir("tachi-data-"));
     const locks = lockFolder(loops, "loop-1");
@@ -821,10 +823,12 @@ describe("a loop's record: who can read it", () => {
     } finally {
       lock.release();
     }
-  });
+  }, 29_000);
 });
 
 describe("a loop's record: finding and removing", () => {
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of the 5,299 ms it took on CI's Windows machine (release
+  // 13a's first CI run).
   it("finds the record of an id in the project that holds it, damaged or not", () => {
     const data = tempDir("tachi-data-");
     const [one, two] = [loopsDir(tempDir("tachi-a-"), data), loopsDir(tempDir("tachi-b-"), data)];
@@ -834,7 +838,7 @@ describe("a loop's record: finding and removing", () => {
     expect([findRecord("loop-1", data), findRecord("loop-2", data)]).toEqual([one, two]);
     put(recordFolder(two, "loop-2"), "damaged");
     expect(findRecord("loop-2", data)).toBe(two);
-  });
+  }, 19_000);
 
   it("finds none for an unknown id, a folder without a record, the locks' folder, or a name that is a path", () => {
     const data = tempDir("tachi-data-");
