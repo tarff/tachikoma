@@ -94,7 +94,8 @@ export const skillFileTool = (kept: () => Registry["kept"]): SkillFileMaker => (
 // Where a loop's round runs its prompt's skill (release 13a plan-stage2c, D16; core/tasks.ts): the round's own folder as
 // its commands see it, gate and hooks, its box's command runner, none with the sandbox off, when no command may run, the
 // model it started with, the owner its questions name, what it is told the skill's own model with (models.ts), none once
-// that takes part no longer by the round's choice, and the subagents' tasks, for a skill that runs as one (`context: fork`).
+// that takes part no longer by the round's choice, and the subagents' tasks, for a skill that runs as one (`context: fork`),
+// which then has the round's own skill_file too (piece 15a-3).
 export interface RoundPlace {
   root: string;
   gate: PermissionGate;
@@ -104,6 +105,7 @@ export interface RoundPlace {
   owner: Owner;
   picked: (model: Provider | undefined) => void;
   tasks: Forking["tasks"];
+  skillFile: Tool;
 }
 export type RoundSkill = (skill: Skill, args: string, place: RoundPlace) => TypedSkill;
 
@@ -138,7 +140,7 @@ export const roundSkills = (launch: () => RoundLaunch): RoundSkill => (skill, ar
         wait: true,
         tasks: {
           start: (task, opts) => {
-            const t = place.tasks.start(task, { ...opts, parent: place.owner.id });
+            const t = place.tasks.start(task, { ...opts, parent: place.owner.id, skillFile: place.skillFile });
             place.picked(undefined);
             return t;
           },

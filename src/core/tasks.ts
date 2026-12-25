@@ -30,7 +30,7 @@ import { backgroundKillFailed, backgroundStopped, subagentNotStarted, subagentSt
 import { Bus, type ErrorEvent, type Events } from "./bus.js";
 import { LedgerBlocked } from "./loopLedger.js";
 import type { Own, Owner, PermissionGate } from "./permissions.js";
-import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
+import { readerTold, subagentPrompt, writerSubagentPrompt } from "./prompt.js";
 import { type Ended, Session, takes, truncate, truncateLeaving } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Part, type Provider, type Usage } from "./types.js";
@@ -364,6 +364,8 @@ export class Tasks {
   // a reader, or with `writes` a writer, on the host; no fallback is recorded for it, as Claude Code cannot use one.
   // `round`: one round of a timer loop in the window, with `background` and `writes` (release 13a plan-stage2c, D8): it is
   // marked (SubagentTask.round), nothing of it goes to the lead, and its session has the loop's tools beside its own.
+  // `skillFile`: for the subagent such a round's fork skill starts, writing or reading, the round's own skill_file, which it
+  // has as its last tool (piece 15a-3; tools/skill.ts, roundSkills).
   start(
     task: string,
     opts: {
@@ -376,6 +378,7 @@ export class Tasks {
       parent?: string;
       worker?: { form: WorkerForm; model?: string };
       round?: LoopRound;
+      skillFile?: Tool;
     },
   ): SubagentTask {
     // The controller is asked before anything is made: refused, the refusal is thrown (release 12a plan, step 16). A
@@ -414,7 +417,7 @@ export class Tasks {
     // Lent before #run asks for a place, so the child can take it at once; taken back once it has ended (step 24).
     const lent = opts.parent !== undefined && !opts.background ? opts.parent : undefined;
     if (lent !== undefined) this.#lend(lent);
-    t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway, opts.round);
+    t.done = this.#run(t, provider, this.#fallback, stop.signal, opts.takenAway, opts.skillFile, opts.round);
     if (lent !== undefined) {
       const back = () => this.#back(lent);
       void t.done.then(back, back);
@@ -630,6 +633,7 @@ export class Tasks {
     fallback: Provider | undefined,
     signal: AbortSignal,
     takenAway?: readonly string[],
+    skillFile?: Tool,
     round?: LoopRound,
   ): Promise<Result> {
     // Its own file, <id>/subagents/<tN>.jsonl beside the lead's pictures folder, named by a line in the lead's (release 8a
@@ -657,7 +661,7 @@ export class Tasks {
     let result: (Result & { hook?: string }) | null = null;
     if (placed) {
       try {
-        result = await this.#work(t, provider, fallback, signal, own, takenAway, round);
+        result = await this.#work(t, provider, fallback, signal, own, takenAway, skillFile, round);
       } catch (err) {
         result = { state: "failed", text: errorText(err) };
       }
@@ -733,6 +737,7 @@ export class Tasks {
     signal: AbortSignal,
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
+    skillFile: Tool | undefined,
     round: LoopRound | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     // With its place, the controller is asked again, as it may have waited: refused, it ends as failed with W31b, having
@@ -753,8 +758,8 @@ export class Tasks {
       if (err instanceof LedgerBlocked) return Promise.resolve({ state: "failed", text: err.message, ...mark });
       throw err;
     }
-    if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway, round);
-    return provider ? this.#session(t, provider, fallback, signal, own, takenAway) : this.#claude(t, signal, own);
+    if (t.writes) return this.#writer(t, provider, fallback, signal, own, takenAway, skillFile, round);
+    return provider ? this.#session(t, provider, fallback, signal, own, takenAway, skillFile) : this.#claude(t, signal, own);
   }
 
   // Whether a task runs in a container of its own, whose room it takes with its place: a writer with the sandbox live
@@ -794,6 +799,7 @@ export class Tasks {
     signal: AbortSignal,
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
+    skillFile: Tool | undefined,
     round: LoopRound | undefined,
   ): Promise<(Result & { hook?: string }) | null> {
     const kit = this.opts.kit!; // start is given `writes` only with a kit
@@ -925,7 +931,7 @@ export class Tasks {
       // plan, step 16).
       const boxed = { gone: true };
       try {
-        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, copy, seen, { late, placed }, round) : await this.#claude(t, signal, own, copy, boxed);
+        r = provider ? await this.#session(t, provider, fallback, signal, own, takenAway, skillFile, copy, seen, { late, placed }, round) : await this.#claude(t, signal, own, copy, boxed);
       } catch (err) {
         r = { state: "failed", text: errorText(err) };
       }
@@ -1047,6 +1053,7 @@ export class Tasks {
     signal: AbortSignal,
     own: Transcript | undefined,
     takenAway: readonly string[] | undefined,
+    skillFile: Tool | undefined,
     copy?: WriterCopy,
     seen?: { own?: Own; limited?: boolean },
     lent?: { late: () => Promise<boolean>; placed: () => Promise<void> },
@@ -1112,19 +1119,22 @@ export class Tasks {
     // A writer in its own box has the shell tool too, its background commands its own (step 26; A16, answer 89).
     const shell = work && boxed && kit?.box ? shellTools(this, { shell: kit.box.shell, headless: this.opts.interactive === false, parent: t.id }) : [];
     // A loop's round has the loop's tools after them (release 13a plan-stage2c, D8), then, when its prompt is a skill, the
-    // tool that reads that very skill's files (piece 15a-1).
+    // tool that reads that very skill's files (piece 15a-1); the subagent its skill starts has that same tool (`skillFile`,
+    // piece 15a-3).
     const s = round?.skill?.skill;
-    const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : []), ...(s ? [this.opts.skillFile!(s)] : [])] : [];
-    const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate(), ...looped] : [...kit.tools, ...shell]) : this.opts.tools;
+    const ofSkill = s ? this.opts.skillFile!(s) : skillFile;
+    const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : [])] : [];
+    const given = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate(), ...looped] : [...kit.tools, ...shell]) : this.opts.tools;
+    const tools = ofSkill ? [...given, ofSkill] : given;
     const memory = this.opts.tools.some((tool) => tool.spec.name === "memory_search");
     // What a round's skill takes away from the round is not among the tools its prompt names, as it is not offered (D16); a
-    // fork skill takes it from its own subagent instead.
-    const away = s && s.context !== "fork" ? toolsTaken(s.name, s.disallowedTools).names : [];
-    const named = tools.map((tool) => tool.spec.name).filter((name) => !takes(away, name));
+    // fork skill takes it from its own subagent instead (`takenAway`), whose prompt does not name it either.
+    const away = s && s.context !== "fork" ? toolsTaken(s.name, s.disallowedTools).names : (takenAway ?? []);
+    const names = tools.map((tool) => tool.spec.name);
+    const named = names.filter((name) => !takes(away, name));
     const system = work && kit
-      ? [writerSubagentPrompt(at!, named, takenAway), kit.instructions].filter(Boolean).join("\n\n")
-      : at && kit ? [subagentPrompt(at, memory), kit.instructions].filter(Boolean).join("\n\n")
-      : this.opts.system;
+      ? [writerSubagentPrompt(at!, named), kit.instructions].filter(Boolean).join("\n\n")
+      : readerTold(at && kit ? [subagentPrompt(at, memory), kit.instructions].filter(Boolean).join("\n\n") : this.opts.system, names, named);
     // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx),
     // held in its name for working time (answer 78). Its places gain its kept children's folders (#nested; answer 66).
     const places: Place[] = work ? [{ path: work, write: true }] : [];
@@ -1214,7 +1224,7 @@ export class Tasks {
       // A round's skill runs in the round's own place, and is never handed the lead's command runner (D16): with the
       // sandbox off, `ctx` holds that one, and the round has none.
       const skill = round?.skill && this.opts.roundSkill!(round.skill.skill, round.skill.args, {
-        root: at!, gate, model: provider, owner, tasks: this,
+        root: at!, gate, model: provider, owner, tasks: this, skillFile: ofSkill!,
         picked: (model) => void (model ? this.#skillModels.set(t.id, model.id) : this.#skillModels.delete(t.id)),
         ...(hooks ? { hooks } : {}), ...(boxed ? { executor: boxed.executor } : {}),
       });
