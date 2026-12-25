@@ -1,27 +1,32 @@
-import { type Budget, BudgetRefusal, type LimitKind } from "../../core/budget.js";
+import { type Budget, type BudgetOptions, BudgetRefusal, type LimitKind } from "../../core/budget.js";
+import { timeText } from "../../core/budgetText.js";
 import type { Bus, ErrorEvent } from "../../core/bus.js";
 import { inLoop, type LoopContext, loopNow, outsideLoop } from "../../core/loopContext.js";
 import { Ledger } from "../../core/loopLedger.js";
 import type { LoopHow } from "../../core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "../../core/loopRules.js";
 import {
-  ALREADY_RUNNING, costAlone, everyState, FREE_REQUEST, loopFinished, NO_COMMANDS, noRequest, untilState, WINDOW_ENDED,
-  WINDOW_NEEDS_LIMIT, WINDOW_USAGE, windowRound,
+  ALREADY_RUNNING, costAlone, type Every, everyState, FREE_REQUEST, loopFinished, NO_COMMANDS, noRequest, noteBefore, untilState,
+  waitingForLimit, waitingLine, WINDOW_ENDED, WINDOW_NEEDS_LIMIT, WINDOW_USAGE, windowRound,
 } from "../../core/loopText.js";
 import { visible } from "../../core/permissions.js";
 import type { Ended } from "../../core/session.js";
-import type { CommandTask, SubagentTask, Tasks } from "../../core/tasks.js";
+import type { CommandTask, LoopRound, SubagentTask, Tasks } from "../../core/tasks.js";
+import { timerSchedule } from "../../core/timerLoop.js";
 import type { Part } from "../../core/types.js";
 import { runUntil } from "../../core/untilLoop.js";
 import type { Executor } from "../../exec/executor.js";
 import { headCommand } from "../../exec/log.js";
+import { when } from "../../sandbox/copies.js";
+import { nextWaitTool } from "../../tools/loop.js";
 import type { Line } from "../describe.js";
 import type { LoopStart } from "../loopArgs.js";
 import { gray, NAMES } from "./constants.js";
 
 // /loop in the window (release 13a plan, part 2c; its D1 to D3, D6, D7 and D19), over the few functions it is handed, so
 // that it needs no screen. An until-done loop's rounds, check, stuck rule and order of endings are runUntil's, as -p's are.
-// A timer loop's rounds are background subagents that write, one at a time (D8, D10). Nothing of a loop is saved.
+// A timer loop's rounds are background subagents that write, one at a time (D8, D10), which start as -p's do, by timerSchedule
+// (D9, D11). Nothing of a loop is saved.
 
 // The lines that only the window says (approved 2026-12-25, answers.md items 347 and 360).
 const WORDS = {
@@ -53,15 +58,15 @@ export interface LoopParts {
   // really ended.
   send: (prompt: string | Part[], stop: AbortSignal) => Promise<TurnSent>;
   next: () => GoesNext; // a look: it changes nothing and wakes nobody
-  // Has `wake` called whenever what goes next, or a task, may have changed, until the function it gives is called.
+  // Has `wake` called whenever what goes next, a task or `changing` may have changed, until the function it gives is called.
   listen: (wake: () => void) => () => void;
+  // Whether the conversation is being changed, as by /clear, so that no timer round may start: a look, as `next` is.
+  changing: () => boolean;
   // The working line's label while the loop itself is at work, its check or its wait for commands, when a key's stop is
   // stop("turn"); undefined when it no longer is, or while something is held. It must not throw.
   doing: (label: string | undefined) => void;
   tasks: Pick<Tasks, "all" | "start" | "stop" | "writes">;
-  // The wait before a timer loop's round `n`, its second or a later one: over when that round may start, or at once when
-  // `stop` comes or has come.
-  wait: (n: number, stop: AbortSignal) => Promise<void>;
+  clock?: Pick<BudgetOptions, "now" | "setTimer" | "clearTimer">; // for tests, a timer loop's, which must be the budget's
   sandbox: "off" | "live" | "copy";
   executor: Pick<Executor, "start">; // the check's, with `cwd`
   cwd: string;
@@ -80,10 +85,17 @@ export interface RunningLoop {
   readonly repeat: LoopStart["repeat"];
   readonly max: number | undefined; // the rounds limit
   round: number; // a timer loop's: the last that was started, also between rounds
+  next?: number; // a timer loop's between rounds: when the next starts, by the clock; gone by while that round is held back
   sent: number; // the requests its own work has made
 }
 
 export function windowLoops(o: LoopParts) {
+  const clock: Required<NonNullable<LoopParts["clock"]>> = {
+    now: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+    ...o.clock,
+  };
   // `stop`: its own, which its ledger uses too. `cut`: for what it lets go first, which its ledger never stops, nor does
   // /loop stop while that is the user's own (`users`; answers.md item 382); and for a timer loop's round, which goes on to
   // its end after a request that cost nothing.
@@ -123,7 +135,7 @@ export function windowLoops(o: LoopParts) {
     }
     o.say(gray(everyState(repeat.every, 1, max)));
     if (o.sandbox === "off") o.say(gray(NO_COMMANDS));
-    return timed(now, prompt);
+    return timed(now, repeat.every, prompt);
   };
 
   // What the work of either kind needs, until `over`, when the loop is: its ledger, the context its requests are made in,
@@ -248,22 +260,81 @@ export function windowLoops(o: LoopParts) {
     if (line !== undefined) o.say(gray(line));
   };
 
-  const timed = async (loop: NonNullable<typeof now>, prompt: string): Promise<void> => {
+  // The line as a wait begins for round `n`, which starts then; none for a time too far off for any date.
+  const waitsFor = (n: number, start: number): string | undefined => {
+    const { counts } = o.budget;
+    const { used, max } = o.budget.snapshot().time;
+    const out = counts === "wall" && max !== undefined ? clock.now() + max - used : Infinity;
+    const at = new Date(Math.min(start, out));
+    if (Number.isNaN(at.getTime())) return undefined;
+    return (out <= start ? waitingForLimit : waitingLine)(n, when(at.toISOString()));
+  };
+
+  const timed = async (loop: NonNullable<typeof now>, { shortest, longest }: Every, prompt: string): Promise<void> => {
     const { max, stop: { signal }, cut } = loop;
     const { ledger, context, free, over } = opened(loop, "every");
-    // Runs round `n` to its end, its merge included. Gives how the loop ends, by the first of D10's reasons that holds, with
-    // its last line if that is still to be said; undefined when another round follows.
-    const round = async (n: number): Promise<{ line?: string } | undefined> => {
+    let look = () => {}; // the wait's, while one goes on
+    // Each of its looks at the clock is one at the budget too, whose own timer does not count the time the computer sleeps.
+    const schedule = timerSchedule({ shortest, longest: longest ?? null }, {
+      ...clock, setTimer: (fn, ms) => clock.setTimer(() => (fn(), look()), ms),
+    });
+    let chosen: { wait: number; note: string | null } | undefined; // by the last round's model
+    type Over = { line?: string }; // how the loop ends, with its last line if that is still to be said
+    // Runs round `n`, once it may start, to its end, its merge included. Gives how the loop ends, by the first of D10's
+    // reasons that holds; undefined when another round follows.
+    const round = async (n: number): Promise<Over | undefined> => {
+      const end = new AbortController(); // the wait's: a stop came, or a limit that would refuse the round
+      let limited = false; // so: the first such limit stands, though it is raised since
+      let up = () => {};
+      const wake = () => {
+        const out = o.budget.turnRefusal();
+        // Money set aside for a task may be free again by then: the start itself asks about that.
+        if (!limited && out !== undefined && out !== "aside") {
+          limited = true;
+          try {
+            o.budget.admit("subagent");
+          } catch {
+            // the limit's own line has been said, now or before
+          }
+        }
+        if (limited || signal.aborted) end.abort();
+        up();
+      };
+      const deaf = [o.listen(wake), o.budget.onChange(wake)]; // the budget tells of a limit that ran out
+      signal.addEventListener("abort", wake);
+      look = wake;
+      try {
+        wake();
+        loop.next = clock.now();
+        const waiting = (_: unknown, start: number) => {
+          loop.next = start;
+          const line = waitsFor(n, start);
+          if (line !== undefined) o.say(gray(line));
+        };
+        if (n > 1) await schedule.wait(chosen?.wait ?? null, null, end.signal, waiting);
+        while (!end.signal.aborted && o.changing()) await new Promise<void>((r) => (up = r));
+      } finally {
+        look = () => {};
+        loop.next = undefined;
+        for (const off of deaf) off();
+        signal.removeEventListener("abort", wake);
+      }
+      // From that last look on nothing is waited for, so nothing can have changed as the round starts.
       if (loop.by) return { line: WINDOW_ENDED[loop.by] };
       if (ledger.blocked) return { line: free() };
-      // A limit that has run out comes first: the start below is refused, which has it said.
-      const costs = o.budget.turnRefusal() === undefined ? costRule(max) : undefined;
+      if (limited) return { line: WORDS.limit };
+      const costs = costRule(max);
       if (costs !== undefined) return { line: costs };
       loop.round = n;
       const before = loop.sent;
+      const handed: LoopRound = {};
+      if (longest !== undefined) handed.nextWait = nextWaitTool(shortest, longest, (choice) => (chosen = choice));
+      if (chosen?.note) handed.after = [{ type: "text", text: noteBefore(visible(chosen.note)), from: "note" }];
+      chosen = undefined;
+      schedule.begin();
       let t: SubagentTask;
       try {
-        t = inLoop(context, () => o.tasks.start(prompt, { description: WORDS.round(n), background: true, writes: true, round: {} }));
+        t = inLoop(context, () => o.tasks.start(prompt, { description: WORDS.round(n), background: true, writes: true, round: handed }));
       } catch (err) {
         if (err instanceof BudgetRefusal) return { line: WORDS.limit };
         throw err;
@@ -295,9 +366,9 @@ export function windowLoops(o: LoopParts) {
       ended();
       return n === max ? { line: loopFinished(n, max) } : undefined;
     };
-    let end: Awaited<ReturnType<typeof round>>;
+    let end: Over | undefined;
     try {
-      for (let n = 1; !(end = await round(n)); ) await o.wait(++n, signal);
+      for (let n = 1; !(end = await round(n)); ) n++;
     } finally {
       over();
     }
@@ -324,15 +395,30 @@ export function windowLoops(o: LoopParts) {
     return local === undefined ? undefined : { local };
   };
 
+  // What /loop alone shows of the running loop (W52); undefined with none.
+  const state = (): string | undefined => {
+    if (!now) return undefined;
+    const { repeat, round, max, next } = now;
+    if ("until" in repeat) return untilState(visible(repeat.until), round, max);
+    return everyState(repeat.every, round, max, next === undefined ? undefined : untilNext(next - clock.now()));
+  };
+
   return {
     get running(): Readonly<RunningLoop> | undefined {
       return now;
     },
     start,
     stop,
+    state,
     leavesNoLimit,
   };
 }
+
+// The time to the next round as the status line writes it (StatusLine.tsx, untilNext; D14).
+const untilNext = (ms: number) => {
+  const unit = ms >= 60_000 ? 60_000 : 1000;
+  return timeText(Math.max(0, Math.ceil(ms / unit) * unit)) || "0s";
+};
 
 // Whether an error reported during the loop's own turn is a failed request of that turn's: of a kind that fails a -p run
 // (cli.tsx), and not one that another task passed on, which names the task (tasks.ts).

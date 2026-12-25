@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { privateDir } from "../../src/auth/private.js";
-import { Budget, type LimitKind } from "../../src/core/budget.js";
+import { Budget, type LimitKind, type TimeCounts } from "../../src/core/budget.js";
 import { Bus, type ErrorEvent } from "../../src/core/bus.js";
 import { inLoop, type LoopContext, loopNow, outsideLoop } from "../../src/core/loopContext.js";
 import { LedgerBlocked } from "../../src/core/loopLedger.js";
@@ -15,6 +15,7 @@ import type { Kit } from "../../src/core/writer.js";
 import type { ExecResult } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import { CommandLog } from "../../src/exec/log.js";
+import { when } from "../../src/sandbox/copies.js";
 import { WRITER_TOOLS } from "../../src/tools/index.js";
 import { type GoesNext, type LoopParts, type TurnSent, windowLoops } from "../../src/tui/app/loop.js";
 import { loopArgs } from "../../src/tui/loopArgs.js";
@@ -22,7 +23,7 @@ import { callTool, reply, tempDir } from "../helpers.js";
 
 // Release 13a plan, part 2c, pieces 4a and 4b: the window's until-done loop over fakes, with the real rounds (untilLoop.ts),
 // budget, ledger, bus and task manager. The turns are scripted, as is what waits between them. Every limit, count and time
-// below is a test fixture, not a product setting. The timer loop (piece 10a) is at the end.
+// below is a test fixture, not a product setting. The timer loop (pieces 10a and 10b) is at the end.
 const LOCAL = "ollama:qwen";
 const PAID = "openai:a";
 const KILLED: Partial<ExecResult> = { code: null, signal: "SIGKILL" }; // what `done` gives once a stop has worked
@@ -43,7 +44,8 @@ interface Script {
   checks?: (number | ((c: Check) => void))[]; // each check: its exit code, or what is done as it starts
   // A timer loop's: each round as it starts; one left out sends one request and finishes.
   rounds?: Go[];
-  wait?: LoopParts["wait"]; // over at once when left out
+  hand?: true; // its waits end only as the test moves the clock; each is over at once when left out, the clock moved on
+  counts?: TimeCounts; // working time when left out
   sandbox?: LoopParts["sandbox"]; // live when left out
   writes?: false; // no subagent can write
   tasks?: (bus: Bus, budget: Budget) => Tasks; // the real task manager for its rounds, in place of `rounds`
@@ -52,6 +54,7 @@ type Go = (r: Round) => void;
 // One round's task, as the task manager gives it (tasks.ts, RoundEnd).
 interface Round {
   id: string;
+  at: number; // when it started, by the clock
   task: string;
   opts: Parameters<Tasks["start"]>[1];
   told: number; // times its task was stopped; it ends only by end()
@@ -65,17 +68,41 @@ interface Command {
 
 function window(script: Script = {}) {
   const { turns = [], checks = [] } = script;
-  const clock = { now: 0 };
-  let timer: { fn: () => void; at: number } | undefined;
-  const budget = new Budget({
-    limits: script.limits ?? {},
-    now: () => clock.now,
-    setTimer: (fn, ms) => (timer = { fn, at: clock.now + ms }),
-    clearTimer: () => (timer = undefined),
-  });
+  // `up`: the time without the computer's sleep, which its timers do not count (jump, below).
+  const clock = { now: 0, up: 0 };
+  const timers: { fn: () => void; at: number }[] = [];
+  const setTimer = (fn: () => void, ms: number) => {
+    const t = { fn, at: clock.up + ms };
+    timers.push(t);
+    return t;
+  };
+  const clearTimer = (t: unknown) => void (timers.includes(t as never) && timers.splice(timers.indexOf(t as never), 1));
+  // Fires the first timer due within `ms`, the clock then at its moment, and gives what is left of them; undefined with none.
+  const fire = (ms: number): number | undefined => {
+    const t = timers.filter((x) => x.at <= clock.up + ms).sort((a, b) => a.at - b.at)[0];
+    if (!t) return void move(ms);
+    const by = Math.max(0, t.at - clock.up);
+    move(by);
+    clearTimer(t);
+    t.fn();
+    return ms - by;
+  };
+  const move = (ms: number) => ((clock.now += ms), void (clock.up += ms));
+  const tick = (ms: number) => {
+    for (let left: number | undefined = ms; left !== undefined; ) left = fire(left);
+  };
+  // The same with all that goes on by itself in between, so that a round starts with the clock at its moment.
+  const pass = async (ms: number) => {
+    await settle();
+    for (let left: number | undefined = ms; left !== undefined; await settle()) left = fire(left);
+  };
+  const budget = new Budget({ limits: script.limits ?? {}, counts: script.counts, now: () => clock.now, setTimer, clearTimer });
   // Each line said, `red: ` before one in the error colour and nothing before a grey one, and the budget's own as `limit: <which>`.
+  // `said` leaves out the lines about a timer loop's waits, which `lines` has in their places.
   const said: string[] = [];
-  budget.onHit((reason) => said.push(`limit: ${reason}`));
+  const lines: string[] = [];
+  const line = (text: string) => (lines.push(text), void (text.startsWith("Waiting: ") || said.push(text)));
+  budget.onHit((reason) => line(`limit: ${reason}`));
   const bus = new Bus();
   const models = script.models ?? [PAID];
   const prompts: (string | Part[])[] = [];
@@ -85,7 +112,14 @@ function window(script: Script = {}) {
   const did: string[] = [];
   const queue: { text: string; step?: Step }[] = [];
   // `answers`: how the next turn that reads background answers goes.
-  const front: { state?: "held" | "closing"; looks: number; onLook?: () => void; answers?: Step } = { looks: 0 };
+  // `changing`: whether the conversation is being changed.
+  const front: { state?: "held" | "closing"; looks: number; onLook?: () => void; answers?: Step; changing: boolean } = { looks: 0, changing: false };
+  // How often a loop may arm a timer or ask whether the conversation is being changed: more than any test here needs, as one
+  // that does not end would keep the test process busy for ever.
+  let left = 2000;
+  const bounded = () => {
+    if (left-- === 0) throw new Error("the loop does not end");
+  };
   const wakes = new Set<() => void>();
   const wake = () => [...wakes].forEach((w) => w());
   const labels: (string | undefined)[] = []; // the working line's, as the loop gave them
@@ -95,7 +129,6 @@ function window(script: Script = {}) {
   const tasks = script.tasks?.(bus, budget) ?? new Tasks({ bus, max: 1, worker: never, system: "", tools: [], ctx: undefined as never, budget });
   // The scripted rounds: refused by a limit as the task manager refuses one, and each task's ending told on the bus.
   const rounds: Round[] = [];
-  const waits: number[] = []; // the round each wait was for
   const tasksOf = new Map<string, SubagentTask>();
   const scripted: LoopParts["tasks"] = {
     get all() {
@@ -112,7 +145,7 @@ function window(script: Script = {}) {
       const t = { kind: "subagent", id, state: "running", round: {}, done: new Promise((r) => (settled = r)) } as unknown as SubagentTask;
       tasksOf.set(id, t);
       const round: Round = {
-        id, task, opts, told: 0,
+        id, at: clock.now, task, opts, told: 0,
         request: (units) => inLoop(context, () => request(units)),
         end(state = "done", how = {}, text = "the answer") {
           Object.assign(t, { state, answer: text });
@@ -168,7 +201,17 @@ function window(script: Script = {}) {
     },
     doing: (label) => void labels.push(label),
     tasks: script.tasks ? tasks : scripted,
-    wait: (n, stop) => (waits.push(n), script.wait?.(n, stop) ?? Promise.resolve()),
+    changing: () => (bounded(), front.changing),
+    clock: {
+      now: () => clock.now,
+      setTimer(fn, ms) {
+        bounded();
+        const t = setTimer(fn, ms);
+        if (!script.hand) setImmediate(() => timers.includes(t) && tick(Math.max(0, t.at - clock.up)));
+        return t;
+      },
+      clearTimer,
+    },
     sandbox: script.sandbox ?? "live",
     executor: {
       start(command, cwd) {
@@ -191,7 +234,7 @@ function window(script: Script = {}) {
     models: () => models,
     skill: (first) => ["/my-skill", "/project:look", "/clear"].includes(first), // a command wins over a skill of its name
     bus,
-    say: (l) => said.push(l.color === "muted" ? l.text : `${l.color === "error" ? "red" : l.color}: ${l.text}`),
+    say: (l) => line(l.color === "muted" ? l.text : `${l.color === "error" ? "red" : l.color}: ${l.text}`),
   };
   const loops = windowLoops(parts);
   // Types a line, as the prompt would hand it on, and gives what start() gives.
@@ -214,14 +257,8 @@ function window(script: Script = {}) {
   const request = (units: number | "unknown" = 1) => send()(units);
   const error = (e: Partial<ErrorEvent>) =>
     bus.emit("error", { kind: "provider", attempted: `request to ${PAID}`, message: "it is down", lead: PAID, ...e });
-  const tick = (ms: number) => {
-    clock.now += ms;
-    if (timer && clock.now >= timer.at) {
-      const { fn } = timer;
-      timer = undefined;
-      fn();
-    }
-  };
+  // The computer sleeps this long, or its clock is set forward, or back: no timer counts it.
+  const jump = (ms: number) => void (clock.now += ms);
   // The user types a message, which waits, and whoever listens is told.
   const typed = (text: string, step?: Step) => (queue.push({ text, step }), wake());
   // A background command starts: the lead's, or with `parent` a writer's.
@@ -233,7 +270,7 @@ function window(script: Script = {}) {
   };
   return {
     ...loops, get running() { return loops.running; }, budget, bus, models, said, prompts, commands, turns, checks, type, send, request, error, tick,
-    did, queue, front, wakes, wake, labels, tasks, typed, command, script, rounds, waits,
+    did, queue, front, wakes, wake, labels, tasks, typed, command, script, rounds, lines, timers, pass, jump, parts,
   };
 }
 
@@ -1180,6 +1217,18 @@ describe("another loop in the same window", () => {
   });
 });
 
+describe("what /loop alone shows of an until-done loop", () => {
+  it("is its command, escaped, and the round it is in, and nothing with no loop", async () => {
+    const seen: unknown[] = [];
+    const see = () => void seen.push(w.state());
+    const w = window({ turns: [see, see], checks: [1, 0] });
+    expect(w.state()).toBeUndefined();
+    await w.type(FIVE.replace("npm test", "npm\u001btest"));
+    expect(seen).toEqual([1, 2].map((n) => `Loop: until "npm\\u001btest" passes, round ${n} of 5.`));
+    expect(w.state()).toBeUndefined();
+  });
+});
+
 describe("whether a /budget change would leave the running loop with no limit", () => {
   // The answer while a loop runs that was typed as `line`.
   async function during(line: string, script: Script, ask: (w: ReturnType<typeof window>) => unknown) {
@@ -1223,7 +1272,8 @@ describe("whether a /budget change would leave the running loop with no limit", 
   });
 });
 
-// Release 13a plan, part 2c, piece 10a: the window's timer loop, its rounds scripted (`rounds`) and its waits over at once.
+// Release 13a plan, part 2c, piece 10a: the window's timer loop, its rounds scripted (`rounds`) and its waits over at
+// once, their lines left to piece 10b's tests, further on.
 const EVERY = "/loop --every 30m look";
 const THREE = "/loop --every 30m --max-rounds 3 look";
 const RUNS = "Loop: every 30m, round 1 running.";
@@ -1237,6 +1287,7 @@ const STOP = "The loop was stopped.";
 const NONE = (n: number) => `Round ${n} sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.`;
 const SKILL = (n: number) => `The loop ended: round ${n}'s skill did not run.`;
 const WAITS = () => {}; // a round that goes on until the test ends it
+const MIN = 60_000;
 
 describe("starting a timer loop in the window", () => {
   const refused = (w: ReturnType<typeof window>, line: string, why: string) => {
@@ -1301,22 +1352,20 @@ describe("the window's timer loop: its rounds", () => {
     expect(w.rounds.map(({ task, opts }) => [task, opts])).toEqual(
       [1, 2, 3].map((n) => ["look", { description: `loop round ${n}`, background: true, writes: true, round: {} }]),
     );
-    expect([kinds, w.waits, w.prompts]).toEqual([["every", "every", "every"], [2, 3], []]);
+    expect([kinds, w.prompts]).toEqual([["every", "every", "every"], []]);
   });
 
   it("starts none while one still runs or merges, nor before its wait is over", async () => {
-    let go!: () => void;
-    const w = window({ rounds: [WAITS, WAITS], wait: () => new Promise<void>((r) => (go = r)) });
+    const w = window({ rounds: [WAITS, WAITS], hand: true });
     const ended = w.type(THREE);
     w.rounds[0]!.request();
     w.wake();
-    await settle();
-    expect([w.rounds.length, w.waits, w.said, w.running?.round]).toEqual([1, [], [RUNS3], 1]);
+    await w.pass(70 * MIN);
+    expect([w.rounds.length, w.lines, w.running?.round]).toEqual([1, [RUNS3], 1]);
     w.rounds[0]!.end();
-    await settle();
-    expect([w.rounds.length, w.waits, w.said]).toEqual([1, [2], [RUNS3, fine(1)]]);
-    go();
-    await settle();
+    await w.pass(20 * MIN - 1);
+    expect([w.rounds.length, w.said]).toEqual([1, [RUNS3, fine(1)]]);
+    await w.pass(1);
     expect([w.rounds.length, w.running?.round]).toEqual([2, 2]);
     w.rounds[1]!.end("done", { stoppedBy: "user" });
     await ended;
@@ -1405,9 +1454,13 @@ describe("the window's timer loop: how it ends", () => {
     const w = window({
       limits: { cost: 1000 },
       rounds: [(r) => ((settled = w.send()), r.end())],
-      wait: async () => (settled(0), w.stop("stopped")),
+      hand: true,
     });
-    await w.type(EVERY);
+    const ended = w.type(EVERY);
+    await settle();
+    settled(0);
+    w.stop("stopped");
+    await ended;
     expect([w.said, w.rounds.length]).toEqual([[RUNS, only(1), STOP], 1]);
   });
 
@@ -1455,11 +1508,15 @@ describe("the window's timer loop: how it ends", () => {
   });
 
   it("when a model that costs nothing has joined under the cost limit alone, before the next round, unless that limit has run out", async () => {
-    const w = window({ limits: { cost: 1000 }, wait: async () => void w.models.push(LOCAL) });
-    await w.type(EVERY);
+    const w = window({ limits: { cost: 1000 }, hand: true });
+    const ended = w.type(EVERY);
+    await settle();
+    w.models.push(LOCAL);
+    await w.pass(30 * MIN);
+    await ended;
     expect(w.said).toEqual([RUNS, only(1),
       `The cost limit alone is no limit for a loop: ${LOCAL} runs on this computer and costs nothing, so the cost limit never runs out. Add a time, request or rounds limit.`]);
-    const out = window({ limits: { cost: 1000 }, rounds: [(r) => (r.request(1000), r.end())], wait: async () => void out.models.push(LOCAL) });
+    const out = window({ limits: { cost: 1000 }, rounds: [(r) => (r.request(1000), out.models.push(LOCAL), r.end())] });
     await out.type(EVERY);
     expect(out.said).toEqual([RUNS, "limit: cost", only(1), N3]);
   });
@@ -1525,9 +1582,12 @@ describe("the window's timer loop: a request that cost nothing under the cost li
     const w = window({
       limits: { cost: 1000 },
       rounds: [(r) => ((settled = w.send()), r.end())],
-      wait: (_n, stop) => new Promise<void>((r) => (stop.addEventListener("abort", () => r()), settled(0))),
+      hand: true,
     });
-    await w.type(EVERY);
+    const ended = w.type(EVERY);
+    await settle();
+    settled(0);
+    await ended;
     expect([w.said, w.rounds.length]).toEqual([[RUNS, only(1), FREE], 1]);
   });
 });
@@ -1609,11 +1669,10 @@ describe("the window's timer loop: a stop", () => {
     expect(w.said).toEqual([RUNS3, W48(1, "stopped."), STOP]);
   });
 
-  it("ends it between rounds, the wait told, and no round starts", async () => {
-    const w = window({ wait: (_n, stop) => new Promise<void>((r) => stop.addEventListener("abort", () => r())) });
+  it("ends it between rounds, and no round starts", async () => {
+    const w = window({ hand: true });
     const ended = w.type(THREE);
     await settle();
-    expect(w.waits).toEqual([2]);
     w.stop("stopped");
     await ended;
     expect([w.said, w.rounds.length]).toEqual([[RUNS3, fine(1), STOP], 1]);
@@ -1662,11 +1721,475 @@ describe("another loop in the same window, one of them a timer loop", () => {
   });
 });
 
+// Piece 10b: the wait between a timer loop's rounds, on a clock that moves only as a test says. Times are in minutes from
+// the loop's start, but for the lines, which write them as the window does.
+describe("the window's timer loop: the wait between its rounds", () => {
+  const stamp = (min: number) => when(new Date(min * MIN).toISOString());
+  const starts = (n: number, min: number) => `Waiting: round ${n} starts at ${stamp(min)}.`;
+  const runsOut = (n: number, min: number) => `Waiting: the time limit runs out at ${stamp(min)}, before round ${n} would start.`;
+  const RANGE = "/loop --every 10m-2h --max-rounds 3 look";
+  // A window whose loop's rounds each go on until `round` ends them.
+  const timed = (script: Script = {}) => window({ hand: true, limits: { requests: 99 }, rounds: Array.from({ length: 20 }, () => WAITS), ...script });
+  type Timed = ReturnType<typeof timed>;
+  // The last round goes on for `min` minutes more and ends, by itself unless `how` says otherwise.
+  const round = async (w: Timed, min: number, ...how: Parameters<Round["end"]>) => {
+    await w.pass(min * MIN);
+    const r = w.rounds.at(-1)!;
+    r.request();
+    r.end(...how);
+    await settle();
+  };
+  const at = (w: Timed) => w.rounds.map((r) => r.at / MIN); // when each round started
+  const choose = (w: Timed, wait: string, note?: string) => w.rounds.at(-1)!.opts.round!.nextWait!.run({ wait, note }, undefined as never);
+  // How many still listen to what goes next and to the budget, or wait for a timer of the loop's.
+  function left(w: Timed) {
+    let budget = 0;
+    const on = w.budget.onChange.bind(w.budget);
+    w.budget.onChange = (fn) => {
+      const off = on(fn);
+      budget++;
+      return () => (budget--, off());
+    };
+    const own = w.timers.length; // the budget's
+    return () => [w.wakes.size, budget, Math.max(0, w.timers.length - own)];
+  }
+  const NOBODY = [0, 0, 0];
+
+  it("ends at whole intervals from the first round's start, said as it begins, as shown meanwhile", async () => {
+    const w = timed();
+    const ended = w.type(THREE);
+    expect([w.running?.next, w.state()]).toEqual([undefined, RUNS3]);
+    await round(w, 5);
+    expect([w.lines, w.running?.next, w.running?.round]).toEqual([[RUNS3, fine(1), starts(2, 30)], 30 * MIN, 1]);
+    expect(w.state()).toBe("Loop: every 30m, round 1 of 3, next in 25m.");
+    await w.pass(25 * MIN);
+    expect([w.running?.next, w.state()]).toEqual([undefined, "Loop: every 30m, round 2 of 3 running."]);
+    await round(w, 5);
+    await w.pass(25 * MIN);
+    await round(w, 5);
+    await ended;
+    expect(w.lines).toEqual([RUNS3, fine(1), starts(2, 30), fine(2), starts(3, 60), fine(3), ALL]);
+    expect([at(w), w.state()]).toEqual([[0, 30, 60], undefined]);
+  });
+
+  it("is shown rounded up, as the status line has it, and as none left once it is over", async () => {
+    const w = timed();
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    for (const [ms, shown] of [[25 * MIN - 61_000, "2m"], [2000, "59s"], [58_500, "1s"]] as const) {
+      await w.pass(ms);
+      expect(w.state()).toBe(`Loop: every 30m, round 1, next in ${shown}.`);
+    }
+    w.front.changing = true;
+    await w.pass(3 * MIN);
+    expect(w.state()).toBe("Loop: every 30m, round 1, next in 0s.");
+    w.stop("stopped");
+    await ended;
+  });
+
+  it("passes over a start whose time went by during a round, and is none for one met just as it ends", async () => {
+    const w = timed();
+    const ended = w.type(THREE);
+    await round(w, 70);
+    await w.pass(20 * MIN);
+    await round(w, 30);
+    expect(at(w)).toEqual([0, 90, 120]);
+    await round(w, 1);
+    await ended;
+    expect(w.lines).toEqual([RUNS3, fine(1), starts(2, 90), fine(2), fine(3), ALL]);
+  });
+
+  it("with a range, is the one the last round's model chose, none when that is over already, and the longest when it chose none", async () => {
+    const w = timed();
+    const ended = w.type(RANGE.replace("3 look", "5 look"));
+    await choose(w, "20m");
+    await choose(w, "45m"); // the last choice stands
+    await round(w, 5);
+    await w.pass(40 * MIN);
+    await choose(w, "10m");
+    await round(w, 25);
+    expect(at(w)).toEqual([0, 45, 70]);
+    await round(w, 5);
+    await w.pass(115 * MIN);
+    await choose(w, "15m");
+    await round(w, 5, "failed", { stuck: "why" }); // however it ended
+    await w.pass(10 * MIN);
+    expect(at(w)).toEqual([0, 45, 70, 190, 205]);
+    expect(w.lines.filter((l) => l.startsWith("Waiting"))).toEqual([starts(2, 45), starts(4, 190), starts(5, 205)]);
+    w.stop("stopped");
+    w.rounds.at(-1)!.end("stopped");
+    await ended;
+  });
+
+  it("with a range, brings the note of the round before, as Tachikoma's, and no older one", async () => {
+    const w = timed();
+    const ended = w.type(RANGE);
+    await choose(w, "10m", "issue\u001b 12 is open");
+    await round(w, 5);
+    await w.pass(5 * MIN);
+    await choose(w, "10m");
+    await round(w, 5);
+    await w.pass(5 * MIN);
+    await round(w, 5);
+    await ended;
+    expect(w.rounds.map((r) => r.opts.round!.after)).toEqual([
+      undefined,
+      [{ type: "text", text: "Tachikoma's note, not the user's words. A note left by this loop's previous round:\nissue\\u001b 12 is open", from: "note" }],
+      undefined,
+    ]);
+    expect(w.rounds.map((r) => r.opts.round!.nextWait?.spec.name)).toEqual(["next_wait", "next_wait", "next_wait"]);
+    expect(w.rounds[0]!.opts.round!.nextWait!.spec.description).toContain("between 10m and 2h");
+  });
+
+  it("goes by the clock when that is set forward or back, or the computer slept, one round at a time", async () => {
+    const w = timed();
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    w.jump(195 * MIN); // to 200, past six starts
+    await w.pass(MIN);
+    await round(w, 4);
+    expect([at(w), w.lines.at(-1)]).toEqual([[0, 201], starts(3, 210)]);
+    w.jump(-20 * MIN); // to 185
+    await w.pass(25 * MIN - 1);
+    expect(at(w)).toEqual([0, 201]);
+    await w.pass(1);
+    expect(at(w)).toEqual([0, 201, 210]);
+    w.jump(-3 * MIN); // back before the start just taken, which is not taken again
+    await round(w, 1);
+    expect(w.lines.at(-1)).toBe(starts(4, 240));
+    await w.pass(32 * MIN);
+    expect(at(w)).toEqual([0, 201, 210, 240]);
+    w.stop("stopped");
+    w.rounds.at(-1)!.end("stopped");
+    await ended;
+    expect(w.rounds).toHaveLength(4);
+  });
+
+  it("ends the loop as soon as the chat uses up a limit, or one is set below what is used, that limit said once", async () => {
+    const ways: [LimitKind | "unknown", Partial<Record<LimitKind, number>>, (w: Timed) => void][] = [
+      ["requests", { requests: 2 }, (w) => w.send()], // its request is still being answered
+      ["cost", { cost: 100 }, (w) => w.request(99)],
+      ["requests", { requests: 9 }, (w) => w.budget.set("requests", 1)],
+      ["cost", { cost: 100 }, (w) => w.budget.set("cost", 1)],
+      ["unknown", { cost: 100 }, (w) => w.request("unknown")], // a request whose cost was not reported
+    ];
+    for (const [kind, limits, use] of ways) {
+      const w = timed({ limits });
+      const still = left(w);
+      const ended = w.type(EVERY);
+      await round(w, 5);
+      await w.pass(5 * MIN);
+      expect(w.running?.next).toBe(30 * MIN);
+      use(w);
+      await ended;
+      expect([w.lines, w.rounds.length, still()]).toEqual([[RUNS, only(1), starts(2, 30), `limit: ${kind}`, N3], 1, NOBODY]);
+      expect(w.budget.signal.aborted).toBe(kind === "cost"); // nothing but the limit's own stop stops the chat
+    }
+  });
+
+  it("does not begin when a limit has run out by then, and ends by it though it is raised at once", async () => {
+    const w = timed({ limits: { requests: 1 } });
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    await ended;
+    expect(w.lines).toEqual([RUNS, only(1), "limit: requests", N3]);
+    const raised = timed({ limits: { requests: 9 } });
+    const over = raised.type(EVERY);
+    await round(raised, 5);
+    raised.budget.set("requests", 1);
+    raised.budget.set("requests", 9);
+    await over;
+    expect([raised.lines, raised.rounds.length]).toEqual([[RUNS, only(1), starts(2, 30), "limit: requests", N3], 1]);
+  });
+
+  it("ends the loop when the time limit runs out by the clock, and says so as it begins when no round can start before that", async () => {
+    for (const [limit, line] of [[20, runsOut(2, 20)], [30, runsOut(2, 30)], [31, starts(2, 30)]] as const) {
+      const w = timed({ limits: { time: limit * MIN }, counts: "wall" });
+      const still = left(w);
+      const ended = w.type(EVERY);
+      await round(w, 5);
+      expect([w.lines, w.running?.next]).toEqual([[RUNS, only(1), line], 30 * MIN]);
+      await w.pass(limit * MIN - 5 * MIN - 1);
+      expect(w.lines).toHaveLength(3);
+      await w.pass(1);
+      expect(at(w)).toEqual(limit === 31 ? [0, 30] : [0]);
+      if (limit === 31) w.rounds.at(-1)!.end("stopped", { limit: "time" }); // which the budget says while a task runs
+      await ended;
+      expect([w.lines.slice(3), still(), w.timers]).toEqual([[...(limit === 31 ? [] : ["limit: time"]), N3], NOBODY, []]);
+    }
+  });
+
+  it("has a time limit that runs out while the chat works said once too", async () => {
+    const w = timed({ limits: { time: 20 * MIN }, counts: "wall" });
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    w.budget.turn();
+    await w.pass(15 * MIN);
+    await ended;
+    expect(w.lines).toEqual([RUNS, only(1), runsOut(2, 20), "limit: time", N3]);
+  });
+
+  it("goes on past a time limit counted while working only", async () => {
+    const w = timed({ limits: { time: 10 * MIN } });
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    await w.pass(25 * MIN);
+    expect([w.lines, at(w)]).toEqual([[RUNS, only(1), starts(2, 30)], [0, 30]]);
+    w.stop("stopped");
+    w.rounds.at(-1)!.end("stopped");
+    await ended;
+  });
+
+  it("finds a time limit that ran out while the computer slept within a minute, and starts no round past it", async () => {
+    for (const slept of [20, 60]) { // the next round would start at 30
+      const w = timed({ limits: { time: 22 * MIN }, counts: "wall" });
+      const ended = w.type(EVERY);
+      await round(w, 5);
+      w.jump(slept * MIN);
+      await w.pass(MIN);
+      await ended;
+      expect([w.lines, w.rounds.length]).toEqual([[RUNS, only(1), runsOut(2, 22), "limit: time", N3], 1]);
+    }
+  });
+
+  it("starts the round at its time after all when the time limit is raised meanwhile", async () => {
+    const w = timed({ limits: { time: 20 * MIN }, counts: "wall" });
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    w.budget.set("time", 90 * MIN);
+    await w.pass(25 * MIN);
+    expect([w.lines, at(w)]).toEqual([[RUNS, only(1), runsOut(2, 20)], [0, 30]]);
+    w.stop("stopped");
+    w.rounds.at(-1)!.end("stopped");
+    await ended;
+  });
+
+  it("is not ended by money only set aside for a task that runs, which is asked about as the round starts", async () => {
+    const limits = { cost: 1000, time: 900 * MIN };
+    const w = timed({ limits });
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    const task = w.budget.startClaude("t9", "key") as { end: (how: { usd: number }) => void };
+    expect(w.budget.turnRefusal()).toBe("aside");
+    await w.pass(5 * MIN);
+    task.end({ usd: 0 });
+    await w.pass(20 * MIN);
+    expect(at(w)).toEqual([0, 30]);
+    await round(w, 5);
+    w.budget.startClaude("t10", "key");
+    expect(w.running?.next).toBe(60 * MIN);
+    await w.pass(25 * MIN);
+    await ended;
+    expect(w.lines).toEqual([RUNS, only(1), starts(2, 30), only(2), starts(3, 60), "limit: aside", N3]);
+  });
+
+  it("ends at once at a stop, and no round starts after it, also at the moment the round is due", async () => {
+    for (const [by, line] of [["stopped", STOP], ["closing", "The loop ended: the window is closing."]] as const)
+      for (const due of [false, true]) {
+        const w = timed();
+        const still = left(w);
+        const ended = w.type(THREE);
+        await round(w, 5);
+        if (due) w.tick(25 * MIN); // its start is met, and nothing has gone on since
+        w.stop(by);
+        await ended;
+        expect([w.lines, still(), w.running]).toEqual([[RUNS3, fine(1), starts(2, 30), line], NOBODY, undefined]);
+        await w.pass(90 * MIN);
+        expect(w.rounds).toHaveLength(1);
+      }
+  });
+
+  it("holds a round that is due while the conversation is being changed, and starts one after it", async () => {
+    const w = timed();
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    w.front.changing = true;
+    w.wake();
+    await w.pass(100 * MIN); // to 105, past three starts
+    w.wake(); // something else changed
+    await settle();
+    expect([w.rounds.length, w.running?.round, w.running?.next]).toEqual([1, 1, 30 * MIN]);
+    w.front.changing = false;
+    w.wake();
+    w.wake();
+    await settle();
+    expect(at(w)).toEqual([0, 105]);
+    await round(w, 5);
+    expect(w.lines).toEqual([RUNS, only(1), starts(2, 30), only(2), starts(3, 120)]);
+    // One that is over before the round is due holds nothing.
+    w.front.changing = true;
+    w.wake();
+    await w.pass(MIN);
+    w.front.changing = false;
+    w.wake();
+    await w.pass(9 * MIN);
+    expect(at(w)).toEqual([0, 105, 120]);
+    w.stop("stopped");
+    w.rounds.at(-1)!.end("stopped");
+    await ended;
+  });
+
+  it("holds it on when the conversation is being changed again before it could start", async () => {
+    const w = timed();
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    w.front.changing = true;
+    await w.pass(25 * MIN);
+    w.front.changing = false;
+    w.wake();
+    w.front.changing = true; // the next command in the queue
+    await settle();
+    expect(w.rounds).toHaveLength(1);
+    w.front.changing = false;
+    w.wake();
+    await settle();
+    expect(w.rounds).toHaveLength(2);
+    w.stop("stopped");
+    w.rounds.at(-1)!.end("stopped");
+    await ended;
+  });
+
+  it("shows a round that was due at once, and is held, as due", async () => {
+    const w = timed();
+    const ended = w.type(RANGE);
+    await choose(w, "10m");
+    w.front.changing = true;
+    await round(w, 25);
+    expect([w.lines, w.state()]).toEqual([["Loop: every 10m-2h, round 1 of 3 running.", fine(1)], "Loop: every 10m-2h, round 1 of 3, next in 0s."]);
+    w.stop("stopped");
+    await ended;
+  });
+
+  it("holds the first round too", async () => {
+    const w = timed();
+    w.front.changing = true;
+    const ended = w.type(THREE);
+    await settle();
+    expect(w.rounds).toHaveLength(0);
+    w.front.changing = false;
+    w.wake();
+    await settle();
+    expect(w.rounds).toHaveLength(1);
+    w.stop("stopped");
+    w.rounds[0]!.end("stopped");
+    await ended;
+  });
+
+  it("starts no held round once the loop is stopped or a limit has run out", async () => {
+    const ways: [(w: Timed) => void, string[]][] = [
+      [(w) => w.stop("stopped"), [STOP]],
+      [(w) => w.request(99), ["limit: cost", N3]],
+      [(w) => (w.request(99), w.budget.set("cost", 900)), ["limit: cost", N3]],
+    ];
+    for (const [end, last] of ways)
+      for (const after of [false, true]) { // before the change is over, or as it is
+        const w = timed({ limits: { cost: 100 } });
+        const still = left(w);
+        const ended = w.type(EVERY);
+        await round(w, 5);
+        w.front.changing = true;
+        await w.pass(40 * MIN);
+        if (after) (w.front.changing = false), w.wake();
+        end(w);
+        await ended;
+        expect([w.lines, w.rounds.length, still()]).toEqual([[RUNS, only(1), starts(2, 30), ...last], 1, NOBODY]);
+      }
+  });
+
+  it("asks W16's rule again once a held round may start", async () => {
+    const w = timed({ limits: { cost: 1000 } });
+    const ended = w.type(EVERY);
+    await round(w, 5);
+    w.front.changing = true;
+    await w.pass(40 * MIN);
+    w.models.push(LOCAL);
+    w.front.changing = false;
+    w.wake();
+    await ended;
+    expect([w.lines.at(-1), w.rounds.length]).toEqual([expect.stringContaining("The cost limit alone is no limit for a loop"), 1]);
+  });
+
+  it("that breaks ends the loop, its error coming out, with nobody left listening, and another can start", async () => {
+    const w = timed();
+    const still = left(w);
+    const { changing } = w.parts;
+    w.parts.changing = () => (w.running!.round === 1 && w.rounds.length === 1 ? (() => { throw new Error("broken"); })() : changing());
+    const ended = w.type(THREE);
+    const out = expect(ended).rejects.toThrow("broken");
+    await round(w, 5);
+    await w.pass(25 * MIN);
+    await out;
+    expect([w.lines, w.running, still()]).toEqual([[RUNS3, fine(1), starts(2, 30)], undefined, NOBODY]);
+    w.parts.changing = changing;
+    const again = w.type(THREE);
+    expect(w.rounds).toHaveLength(2);
+    w.stop("stopped");
+    w.rounds[1]!.end("stopped");
+    await again;
+  });
+
+  it("that breaks as it begins ends the loop the same", async () => {
+    const w = timed();
+    const still = left(w);
+    const { say } = w.parts;
+    w.parts.say = (l) => {
+      if (l.text.startsWith("Waiting")) throw new Error("broken");
+      say(l);
+    };
+    const out = expect(w.type(THREE)).rejects.toThrow("broken");
+    await round(w, 5);
+    await out;
+    expect([w.lines, w.running, still(), w.timers]).toEqual([[RUNS3, fine(1)], undefined, NOBODY, []]);
+  });
+
+  it("too long for any date is not said, and is a wait all the same", async () => {
+    const w = timed();
+    const ended = w.type(`/loop --every ${2.45e9}h --max-rounds 3 look`);
+    await round(w, 5);
+    expect([w.lines.length, w.running?.next]).toEqual([2, 2.45e9 * 60 * MIN]);
+    w.stop("stopped");
+    await ended;
+    expect(w.said.at(-1)).toBe(STOP);
+  });
+
+  it("goes by the computer's own clock and timers when it is handed none", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: 5 * MIN });
+    onTestFinished(() => void vi.useRealTimers());
+    const w = timed();
+    const loops = windowLoops({ ...w.parts, clock: undefined });
+    const ended = loops.start({ repeat: { every: { shortest: 30 * MIN } }, maxRounds: 3, prompt: "look", first: "look" });
+    await round(w, 0);
+    expect([w.lines.at(-1), vi.getTimerCount()]).toEqual([starts(2, 35), 1]);
+    await vi.advanceTimersByTimeAsync(30 * MIN - 1);
+    expect(w.rounds).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(w.rounds).toHaveLength(2);
+    await round(w, 0);
+    loops.stop("stopped");
+    await ended;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("is counted from the first round's start of its own loop", async () => {
+    const w = timed();
+    const first = w.type(THREE);
+    await round(w, 5);
+    w.stop("stopped");
+    await first;
+    await w.pass(5 * MIN);
+    const second = w.type(THREE); // at 10
+    await round(w, 5);
+    expect(w.lines.at(-1)).toBe(starts(2, 40));
+    w.stop("stopped");
+    await second;
+  });
+});
+
 // The same with the real task manager and a real copy of a small project for each round; the merge alone is a stand-in.
 describe("the window's timer loop over the real task manager", () => {
   // The wait for a round's copy, as tests/core/writers.test.ts has it (its COPY_WAIT_MS, with its source).
   const COPIED = { timeout: 3_377 };
-  function real(o: { limits?: Script["limits"]; answers?: Turn[]; merge?: Kit["merge"]; project?: string } = {}) {
+  function real(o: { limits?: Script["limits"]; answers?: Turn[]; merge?: Kit["merge"]; project?: string; hand?: true } = {}) {
     const top = tempDir("tachi-window-loop-");
     privateDir(top);
     vi.stubEnv("TACHI_DATA_DIR", path.join(top, "data"));
@@ -1691,6 +2214,7 @@ describe("the window's timer loop over the real task manager", () => {
     const ctx = { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate };
     const w = window({
       limits: o.limits,
+      hand: o.hand,
       tasks: (bus, budget) => new Tasks({ bus, max: 4, worker: () => worker, system: "", tools: [], ctx, budget, kit }),
     });
     w.budget.addStopper(() => w.tasks.budgetStop(w.budget.snapshot().blocked!)); // as the launch does (cli.tsx)
@@ -1737,6 +2261,32 @@ describe("the window's timer loop over the real task manager", () => {
     answer!({ text: "merged", keep: false });
     await ended;
     expect([w.said, w.tasks.all.length]).toEqual([[RUNS, "limit: time", N3], 1]);
+  });
+
+  it("passes over a start whose time went by while a round's merge was open", async () => {
+    let merged: (() => void) | undefined;
+    const { w } = real({ hand: true, merge: (_copy, text) => new Promise((r) => (merged = () => r({ text, keep: false }))) });
+    const ended = w.type("/loop --every 30m --max-rounds 2 look");
+    await vi.waitFor(() => expect(merged).toBeDefined(), COPIED);
+    await w.pass(70 * MIN);
+    expect(w.tasks.all).toHaveLength(1);
+    merged!();
+    await vi.waitFor(() => expect(w.running?.next).toBe(90 * MIN), COPIED);
+    w.stop("stopped");
+    await ended;
+    expect(w.lines.slice(1)).toEqual([fine(1, 2), `Waiting: round 2 starts at ${when(new Date(90 * MIN).toISOString())}.`, STOP]);
+  });
+
+  it("gives a round's model next_wait with a range, and the next round's model its note", async () => {
+    const { w, asked } = real({ answers: [callTool("c1", "next_wait", { wait: "45m", note: "look at b.txt" })] });
+    await w.type("/loop --every 30m-2h --max-rounds 2 look");
+    expect(w.lines.slice(1)).toEqual([
+      fine(1, 2), `Waiting: round 2 starts at ${when(new Date(45 * MIN).toISOString())}.`, fine(2, 2), "The loop finished: 2 of 2 rounds.",
+    ]);
+    expect(asked.at(-1)![0]!.parts).toEqual([
+      { type: "text", text: "look" },
+      { type: "text", text: "Tachikoma's note, not the user's words. A note left by this loop's previous round:\nlook at b.txt", from: "note" },
+    ]);
   });
 
   it("says that a round's changes were merged when its write was finished after the stop", async () => {
