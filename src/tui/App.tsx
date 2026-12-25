@@ -815,15 +815,18 @@ export function App(props: AppProps) {
   // The working line's spinner and time, while something runs; the panel's times, once a second, while
   // only subagents or commands do; and the status line's time limit, once a second, while it is shown to the second and
   // its clock runs, whatever runs (release 12a plan, step 22; answers.md item 50: the controller says when its clock
-  // starts or stops). At minute precision the minute's redraw serves.
+  // starts or stops). At minute precision the minute's redraw serves. The countdown to a timer loop's next round too, once
+  // a second, while it waits (release 13a plan, part 2c, D14): the loop asks for no redraw of its own.
   const budget = ui.budget?.controller;
   const timeMax = budget?.snapshot().time.max;
   const seconds = budget !== undefined && budget.clockRunning && timeMax !== undefined && timeMax % 60_000 !== 0;
+  const loop = ui.loops.current?.running;
+  const waits = loop?.next !== undefined;
   useEffect(() => {
-    if (!ui.busy && !ui.running && !seconds) return;
+    if (!ui.busy && !ui.running && !seconds && !waits) return;
     const spin = setInterval(() => ui.setNow(Date.now()), ui.busy ? SPIN_MS : 1000);
     return () => clearInterval(spin);
-  }, [ui.busy, ui.running, seconds]);
+  }, [ui.busy, ui.running, seconds, waits]);
   useInput(fns.onInput);
 
   // A pasted block goes in whole, its line breaks as new lines: it is never sent by them; one of only paths to picture
@@ -1063,6 +1066,7 @@ export function App(props: AppProps) {
     ...memoryMarker(ui.memory?.service.state),
     ...indexProgress(ui.searchService?.state),
     ...(ui.budget && { budget: ui.budget.controller.snapshot() }),
+    ...(loop && { loop: loop.next === undefined ? { round: loop.round, max: loop.max } : { nextIn: loop.next - Date.now() } }),
   };
   // The status line's rows, one or two as it wraps (StatusLine.tsx, statusLines), for the frame and the lists' rows.
   // Once it has needed two, it keeps two until the width changes (the user's "Stay two rows", release 12a, answers.md
