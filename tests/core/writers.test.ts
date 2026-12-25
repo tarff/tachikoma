@@ -2991,11 +2991,35 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const hook = hookOf({ hookSpecificOutput: { hookEventName: "PreSkillShellCommand", permissionDecision: "deny", permissionDecisionReason: "not here" } }, "PreSkillShellCommand");
     const worker = new FakeProvider("w", [reply("done")]);
     const w = await skilled({ worker, sandbox: "box", mode: "never", hooks: hook.hooks });
+    const red: boolean[] = [];
+    w.bus.on("note", (_line, failed) => void red.push(!!failed));
     const t = w.start(deploy("Now !`echo one`"));
     expect(await t.done).toMatchObject({ state: "done" });
     expect([w.ran, text(worker.seen[0])]).toEqual([[], "/deploy|Now [not run: blocked by hook: not here]\n"]);
-    expect([t.round, w.said]).toEqual([{}, ["t1: Not run in /deploy: echo one (blocked by hook: not here)"]]);
+    expect([t.round, w.said, red]).toEqual([{}, ["t1: Not run in /deploy: echo one (blocked by hook: not here)"], [false]]);
     expect(hook.got()).toMatchObject([{ agent_id: "t1", command_name: "deploy", invoked_by: "user", tool_input: { command: "echo one" } }]);
+  });
+
+  // The window's colours for a typed skill's reason (tui/app/queue.ts): red for a failure, grey for a refusal.
+  it.each<[string, string, boolean, Partial<Parameters<typeof skilled>[0]>, string?, object?]>([
+    ["the sandbox off with a command in it", "/deploy was not run: it has commands", true, { sandbox: "off" }],
+    ["a command that fails", 'Shell command failed for pattern "fail"', true, { mode: "never" }, "!`fail`"],
+    ["a shell the sandbox has not", "Skill deploy requires PowerShell", true, { mode: "never" }, "shell: powershell"],
+    ["an error of the run's own", "broken", true, { ask: () => Promise.reject(new Error("broken")) }],
+    ["the user's no", failed("echo one"), false, { ask: async () => false }],
+    ["never mode's no", failed("git push --force"), false, { mode: "never" }, "!`git push --force`"],
+    ["the judge's no", failed("echo one"), false, { mode: "auto", judge: async () => ({ allow: false, reason: "not now" }) }],
+    ["a hook's stop", "Operation stopped by hook: enough", false, { mode: "never" }, undefined, { continue: false, stopReason: "enough" }],
+  ])("loop round skill: the line saying why it did not run is told as a failure or as a no: %s", async (_name, line, failure, o, what = "!`echo one`", answer) => {
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", ...o, ...(answer && { hooks: hookOf(answer, "PreSkillShellCommand").hooks }) });
+    const notes: unknown[][] = [];
+    const errors: unknown[] = [];
+    w.bus.on("note", (...note) => void notes.push(note));
+    w.bus.on("error", (e) => void errors.push(e));
+    const t = w.start(what.startsWith("shell: ") ? deploy("!`echo one`", `${what}\n`) : deploy(what));
+    await t.done;
+    expect([t.round, notes, errors, worker.seen]).toEqual([{ skillNotRun: true }, [[expect.stringContaining(`t1: ${line}`), failure]], [], []]);
   });
 
   it("loop round skill: a round without a skill and an ordinary subagent fire no UserPromptExpansion, whatever their task says", async () => {

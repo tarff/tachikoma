@@ -53,7 +53,10 @@ export interface Events {
   "tool-end": [{ id: string; outcome: ToolOutcome }];
   todo: [TodoItem[]]; // the lead's new to-do list
   tasks: []; // a subagent started, changed or finished
-  note: [string]; // a line for the user that is neither a failure nor the conversation, such as pictures left out
+  // A line for the user that is neither a failure nor the conversation, such as pictures left out. `failed`: it says why
+  // the skill of a loop's round failed, which the window shows in red as a typed skill's, and nothing logs or counts as an
+  // error (release 13a plan-stage2c, piece 15b).
+  note: [line: string, failed?: boolean];
   shortened: [string]; // the history was shortened into one message; the summary (release 8a plan, Task 12)
   // A hook's grey line, such as its systemMessage (release 8b plan, choice 23). `named`: a subagent's line that names it
   // already, so Tasks passes it on without its id in front (the user's choice, 2026-11-09).
