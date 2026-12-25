@@ -165,6 +165,7 @@ export const NAMES = [
   "/new-skill", // release 10 plan, step 23: so `/new-skill some words` is a command, and wins over a skill of that name
   "/index", // release 11 plan, step 19: so `/index some words` is a command, its usage said, never a paid prompt
   "/budget", // release 12a plan, step 20: so `/budget cost 3` is a command, never a paid prompt
+  "/loop", // release 13a plan, part 2c: so `/loop some words` is a command, never a paid prompt; not with -p (cli.tsx)
 ];
 export const isCommand = (text: string, skill: (first: string) => boolean = () => false) =>
   NAMES.includes(text.split(/\s+/)[0]!.toLowerCase()) || /^\/[a-z]+$/i.test(text) || /^\/[^\s/:]+:\S/.test(text) ||

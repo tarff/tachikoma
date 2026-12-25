@@ -12,6 +12,7 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { outsideLoop } from "../../core/loopContext.js";
+import { costLeftAlone, lastLimit, NOT_RUNNING, WINDOW_USAGE } from "../../core/loopText.js";
 import { type Protection, visible } from "../../core/permissions.js";
 import { cannot, type Ended, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
@@ -47,6 +48,7 @@ import type { Fns, WindowMemory } from "../App.js";
 import { typeOf, unquoted } from "../clipboard.js";
 import { asBlock, callLines, type Line, stepLines } from "../describe.js";
 import { conversationLines } from "../fold.js";
+import { loopArgs } from "../loopArgs.js";
 import { markdownLines } from "../markdown.js";
 import { offers } from "../menus.js";
 import type { Now } from "../phase.js";
@@ -62,7 +64,7 @@ import {
   SESSION_WORDS, SHORTEN_WORDS,
 } from "./constants.js";
 import { turnSent } from "./foreground.js";
-import type { GoesNext } from "./loop.js";
+import type { GoesNext, TurnSent } from "./loop.js";
 import type { UI } from "./state.js";
 
 // How long the window waits after the lead's turn ends before Notification's idle_prompt: the design's figure, Claude
@@ -71,7 +73,7 @@ const IDLE_MS = 60_000;
 
 // Everyone taking part now, by their `provider:model` ids (release 12a plan, A18): the lead, its fallback, the worker,
 // the launch's judge, and each running or waiting subagent's model and fallback.
-const takingPart = (ui: UI) =>
+export const takingPart = (ui: UI) =>
   [ui.session.lead.id, ui.session.fallback?.id, ui.tasks.worker.id, ui.budget?.judge, ...ui.tasks.takingPart()]
     .flatMap((id) => (id === undefined ? [] : [id]));
 // The dollar-limit check before `id` takes part (release 12a plan, step 21): the first model with no price among it and
@@ -131,10 +133,11 @@ export const queue = (ui: UI, fns: Fns) => {
   // however it ended: 60 s on, unless a key (state.ts, keyed), a new turn (perform) or the window's closing (leave,
   // App.tsx) ended the wait first, and unless a background subagent is running or waiting then; a background command
   // holds nothing back. Once for the wait, the lead's hooks running it, not waited for, as a run outside a turn.
+  // While a loop holds the foreground the window waits for no input, whatever turn has ended: its end starts the wait (hold).
   const idle = () => {
     clearTimeout(ui.idleWait.current);
     const hooks = ui.hooks;
-    if (!hooks || ui.leaving.current) return; // none once the window is closing (leave, below)
+    if (!hooks || ui.leaving.current || ui.foreground.held) return; // none once the window is closing (leave, below)
     ui.idleWait.current = setTimeout(() => {
       if (ui.tasks.all.some((t) => t.kind === "subagent" && (t.state === "running" || t.state === "waiting"))) return;
       const fields = { message: "Tachikoma is waiting for your input", title: "Tachikoma", notification_type: "idle_prompt" };
@@ -221,16 +224,98 @@ export const queue = (ui: UI, fns: Fns) => {
     if (h.phase.kind === "review" || h.waiting || ui.working.current) return "held";
     const waits = front(h);
     if (typeof waits !== "object") return waits ?? "nothing";
-    const send = async (stop: AbortSignal) => {
-      const cut = () => ui.abort.current?.abort();
-      stop.addEventListener("abort", cut);
-      try {
-        return turnSent(await outsideLoop(() => fns.perform(waits.take(), !waits.users)));
-      } finally {
-        stop.removeEventListener("abort", cut);
-      }
+    return { users: waits.users, send: (stop) => stoppable(stop, () => outsideLoop(() => fns.perform(waits.take(), !waits.users))) };
+  };
+  // Sends something for the loop, whose `stop` is the stop of whatever then runs, until it has ended.
+  const stoppable = async (stop: AbortSignal, send: () => Promise<Sent>): Promise<TurnSent> => {
+    const cut = () => ui.abort.current?.abort();
+    stop.addEventListener("abort", cut);
+    try {
+      return turnSent(await send());
+    } finally {
+      stop.removeEventListener("abort", cut);
+    }
+  };
+  // A turn of the loop's own (loop.ts, send), in its context, which the caller is in: its first prompt as typed, or a later
+  // round's note.
+  const sendRound = (what: string | Part[], stop: AbortSignal): Promise<TurnSent> => {
+    const line = ui.loopLine.current;
+    ui.loopLine.current = null;
+    return stoppable(stop, () => (typeof what === "string" ? fns.perform({ text: what, spans: [] }, false, line) : fns.sendParts(what)));
+  };
+  // The working line while the loop itself is at work, its check or its wait for commands (loop.ts, doing), with a stop of
+  // its own, which ends the loop as any does (state.ts, abort). Taken away it leaves what something else works at alone, as
+  // a model pick's shortening.
+  const loopDoing = (label: string | undefined) => {
+    ui.foreground.atWork = label !== undefined;
+    if (label === undefined) {
+      if (!ui.working.current) ui.setBusy(false);
+      return;
+    }
+    ui.abort.current = new AbortController();
+    ui.doing.current = { label, at: Date.now(), from: null };
+    ui.setNow(ui.doing.current.at);
+    ui.setBusy(true);
+  };
+  // Holds the foreground for a loop (foreground.ts, hold), what goes on after it called through the latest drawing, as a
+  // loop can outlive many. One that ran ends the idle wait, which starts again at its end (idle, above).
+  const hold = <T>(work: () => Promise<T> | undefined): Promise<T | undefined> => {
+    let ran = false;
+    const holding = () => {
+      const over = work();
+      if (over) clearTimeout(ui.idleWait.current);
+      ran = over !== undefined;
+      return over;
     };
-    return { users: waits.users, send };
+    return ui.foreground.hold(holding, () => {
+      if (ran && !ui.foreground.closing) idle();
+      ui.late.latest.current.next();
+    });
+  };
+  // /loop (release 13a plan, part 2c): alone, the running loop's line (W52); `stop`; or a loop to start, which goes on once
+  // this has given way. True when it must wait, in the queue: for an open list, a question, or a change of the conversation,
+  // each read with it in one read of the terminal, whose end goes on with the queue.
+  const loopCommand = (typed: Draft): boolean | void => {
+    const loops = ui.loops.current!;
+    const red = (text: string) => fns.say({ text: visible(text), color: "error" });
+    const asked = loopArgs(typed.text);
+    if (asked === "show") return fns.say(gray(loops.state() ?? NOT_RUNNING));
+    if (asked === "stop") return loops.running ? loops.stop("stopped") : fns.say(gray(NOT_RUNNING));
+    if ("refused" in asked) return red(asked.refused);
+    const { start } = asked;
+    if (loops.running) return void loops.start(start); // it says that one runs
+    if ("every" in start.repeat) return red(WINDOW_USAGE); // no timer loops in the window yet (the plan's piece 11)
+    if (ui.happening().waiting || ui.foreground.changing) {
+      ui.queue.current.push(typed);
+      return true;
+    }
+    const run = () => {
+      ui.loopLine.current = typed;
+      const over = loops.start(start);
+      if (!over) ui.loopLine.current = null; // refused
+      // Over before its first prompt was sent at all, as with a limit used up already.
+      return over?.then(() => {
+        if (ui.loopLine.current) loopLineBack(ui.loopLine.current);
+        ui.loopLine.current = null;
+      });
+    };
+    void hold(run).catch((err) => fns.say({ text: errorText(err), color: "error", block: true }));
+  };
+  // Whether what is typed while something works is read at once all the same, not from the queue, by the reading perform
+  // uses: any /loop line while a loop runs, or is still being stopped; and while one holds the foreground, /exit, and what
+  // is refused until it has ended (stillRunning, below).
+  const readAtOnce = (text: string): boolean => {
+    const [first = "", ...words] = text.trim().split(/\s+/);
+    const command = first.toLowerCase();
+    if (command === "/loop") return ui.loops.current?.running !== undefined;
+    if (!ui.foreground.held) return false;
+    return command === "/branch" || (!words.length && ["/exit", "/clear", "/resume", "/rewind", "/undo", "/checkpoint"].includes(command));
+  };
+  // The whole /loop line back in the prompt box, its first prompt not sent, and only that: what waits in the queue goes as
+  // ordinary messages after the loop (the user's choices, 2026-12-25; answers.md items 378 and 387).
+  const loopLineBack = (line: Draft, said = true) => {
+    if (ui.editingBack.current) ui.editingBack.current.push(line);
+    else fns.putBack([line], said);
   };
   // The offers of a skill the session said (release 10 plan, step 22b), once the window is free: the first whose
   // conversation is still the session's is asked, those before it dropped (Q29 (a)). True when one is asked.
@@ -318,13 +403,14 @@ export const queue = (ui: UI, fns: Fns) => {
     }
   };
 
-  // What is typed, or a turn of the background answers waiting (`answers`), and how it went (Sent).
-  const perform = async (raw: Draft, answers = false): Promise<Sent> => {
-    const did = await performed(raw, answers);
+  // What is typed, or a turn of the background answers waiting (`answers`), and how it went (Sent). `line`: the /loop line
+  // whose first prompt this is, which comes back into the prompt box in its place.
+  const perform = async (raw: Draft, answers = false, line: Draft | null = null): Promise<Sent> => {
+    const did = await performed(raw, answers, line);
     return typeof did === "object" ? did : did ? { is: "list" } : { is: "ended", ended: undefined, stopped: false };
   };
   // Its work: a command gives true when it opened a list.
-  const performed = async (raw: Draft, answers: boolean): Promise<Sent | boolean | void> => {
+  const performed = async (raw: Draft, answers: boolean, line: Draft | null): Promise<Sent | boolean | void> => {
     const message = trimmed(raw);
     const { text } = message;
     if (!text && !answers) return;
@@ -366,6 +452,7 @@ export const queue = (ui: UI, fns: Fns) => {
         return t ? fns.openDetail(fns.recordOf(t), recordPrinted(t), t) : fns.say(...fns.tasksCommand(words));
       }
       if (command === "/budget" && ui.budget) return budgetCommand(ui.budget, words);
+      if (command === "/loop") return loopCommand(message);
       if (command === "/lead" && !listing) return await leadTo(words.join(" "));
       // The window's saved sessions (release 8a plan, Task 7). A name is the rest of the first line as typed, and so is
       // /export's file, so none holds a line break.
@@ -473,6 +560,7 @@ export const queue = (ui: UI, fns: Fns) => {
           // The message's pictures sent before it, which a blocked prompt's words do not take back (promptKeys.ts, giveBack).
           const before = new Set(message.spans.flatMap((s) => (ui.pictures.sent(s.id) ? [s.id] : [])));
           const read = await fns.readsEnded(message, signal);
+          const giveBack = (said = true) => (line ? loopLineBack(line, said) : fns.giveBack(read.draft, before, said));
           // What the MCP servers supply goes after the typed words, marked the server's (choice 34), got by the session once
           // the first prompt's wait and UserPromptSubmit are done (Task 13's fix round). One that cannot be got stops the
           // send, its line said; a stop meanwhile says nothing. Either way the words and their pictures come back into the
@@ -491,23 +579,27 @@ export const queue = (ui: UI, fns: Fns) => {
           const ask = (question: string) =>
             ui.asking.current?.(question, undefined, undefined, true) ?? Promise.resolve(false);
           const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim(), ask);
+          const prompts = ui.session.prompts.length;
           // The turn's end, whatever came back, starts the idle wait (idle, above).
           ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
           if (ended && "unsupplied" in ended) {
             if (refused) fns.say({ text: refused.line, color: "error", block: true }); // the words-back line goes under it
-            fns.giveBack(read.draft, before, refused?.said ?? false);
+            giveBack(refused?.said ?? false);
           }
           // A typed skill that did not run: its one line, then the words back, as a prompt's missing argument's; grey
           // for a refusal (the user's no, the gate, a hook's continue: false), red for a failure (step 15's review).
           else if (ended && "unexpanded" in ended) {
             fns.say({ text: ended.unexpanded, color: ended.declined ? "muted" : "error", block: true });
-            fns.giveBack(read.draft, before);
+            giveBack();
           }
           // The user's stop before anything was sent, the words back alone, as at one while a server's prompt is got
           // (step 15's review, the user's choices).
-          else if (ended && "cancelled" in ended) fns.giveBack(read.draft, before, false);
+          else if (ended && "cancelled" in ended) giveBack(false);
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
-          else if (ended && ("blocked" in ended || "unsent" in ended)) fns.giveBack(read.draft, before);
+          else if (ended && ("blocked" in ended || "unsent" in ended)) giveBack();
+          // A loop's first prompt stopped in the wait for SessionStart's hooks or the MCP servers, whose ending has no name:
+          // nothing was sent while the session counts no new prompt (session.ts, #turn). An ordinary message is not given back there.
+          else if (line && !ended && signal.aborted && ui.session.prompts.length === prompts) giveBack(false);
         }
         return { is: "ended", ended, stopped: signal.aborted };
       });
@@ -1004,6 +1096,8 @@ export const queue = (ui: UI, fns: Fns) => {
   // used says its limit's line after it (App.tsx, onLimit; the plan's 3.4). A bad value says W19, anything else W18.
   // After the dollar-limit check, a change that would break a running key task's rules is refused with W110, red,
   // nothing changed (release 12c plan, step 10); a plan task never blocks one (QE's answer 1, answers.md item 8).
+  // After both, a removal that would leave a running loop, of either kind, with no limit at all, or with the cost limit
+  // alone and a model on this computer, is refused with W54 or W55, red, nothing changed (release 13a plan, part 2c, piece 12).
   const budgetCommand = (b: NonNullable<UI["budget"]>, words: string[]) => {
     const { controller } = b;
     if (!words.length) return fns.say(...budgetLines(controller.snapshot(), controller.counts).map(gray));
@@ -1021,6 +1115,8 @@ export const queue = (ui: UI, fns: Fns) => {
     if (model !== undefined) return fns.say({ text: kind === "cost" ? costNotSet(model) : notRemoved(kind, model), color: "error" });
     const broken = controller.keyTaskBreaks(kind, limit);
     if (broken) return fns.say({ text: keyTaskBroken(ui, broken), color: "error" });
+    const left = ui.loops.current?.leavesNoLimit(kind, limit);
+    if (left) return fns.say({ text: left === "none" || kind === "cost" ? lastLimit(kind) : costLeftAlone(kind, visible(left.local)), color: "error" });
     fns.say(gray(limit === undefined ? limitRemoved(kind) : limitSet(kind, limit, controller.counts)));
     controller.set(kind, limit);
   };
@@ -1198,9 +1294,14 @@ export const queue = (ui: UI, fns: Fns) => {
   // window leaves as -p's second Ctrl-C does, and a write cut off so is found and undone at the next launch, before its
   // sandbox is set up, as a crash's is (release 12b plan, step 31; writerCopy.ts, recoverWriters). The writers' copies
   // left are settled once the window has ended and every writer with it (cli.tsx, endWriters).
+  // While a loop holds the foreground /exit is read at once (readAtOnce), so its turn, its check or what it lets go first may
+  // run: that is stopped first of all, and the loop waited for with the writers, so that its last line is said and no box
+  // goes while a check's kill runs (release 13a plan, part 2c, piece 7).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
+    ui.loops.current?.stop("closing");
+    if (ui.foreground.held) ui.abort.current?.abort(); // a model pick's work too, which the loop only waits for
     ui.foreground.wake(); // a loop asleep in the foreground hears of it
     clearTimeout(ui.idleWait.current); // the window is closing: no idle_prompt (idle, above)
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
@@ -1209,17 +1310,20 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.cancelMerges();
     ui.rerender((n) => n + 1);
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
-    void Promise.race([stopping.catch(() => {}), cut]).then(() => {
+    void Promise.race([stopping.then(() => true, () => true), cut]).then((ended) => {
       ui.budgetWait.current = null;
-      closeAll();
+      closeAll(ended === true);
     });
   };
-  const closeAll = () => {
+  // `waits`: whether it waits for a loop, not once a second close has cut the wait before this one.
+  const closeAll = (waits = true) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
-    void Promise.race([ui.tasks.finishing(), cut])
+    // Its last line drawn before Ink ends, as SessionEnd's are (endSession, below).
+    const looped = waits && ui.foreground.over?.then(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    void Promise.race([Promise.all([ui.tasks.finishing(), looped]), cut])
       .then(() => {
         ui.budgetWait.current = null;
         return c ? review(c) : false;
@@ -1310,8 +1414,10 @@ export const queue = (ui: UI, fns: Fns) => {
       .then((applied) => applied === true);
   // /clear, /resume and /branch are refused while a subagent or a background command runs, so no answer or ending can
   // arrive in the wrong session (release 8a design, "Resuming"; background commands design, confirmed); during a turn
-  // they wait in the queue, as every command does. Null when none runs.
+  // they wait in the queue, as every command does. Null when none runs. While a loop holds the foreground they are refused
+  // until it has ended, as its conversation is this one (N10; the user's choice, 2026-12-25; answers.md item 347).
   const stillRunning = (command: string): Line | null => {
+    if (ui.foreground.held) return { text: `${command} waits until the loop has ended; /loop stop ends it.`, color: "error" };
     const ids = ui.tasks.all.filter((t) => t.state === "running" || t.state === "waiting").map((t) => t.id).join(", ");
     return ids ? { text: `${command} waits until no subagent or command is running: ${ids} still running. /tasks stop stops them.`, color: "error" } : null;
   };
@@ -1526,9 +1632,9 @@ export const queue = (ui: UI, fns: Fns) => {
     fns.say(gray(`Exported to ${to}.`));
   };
   return {
-    submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume,
+    submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume, readAtOnce,
     pickSession, closeSessions, branch, rename, exportTo, mcpAction, closeMcp, between, switchHooked, switchAllowed,
-    recordPrinted, sendParts, goesNext,
+    recordPrinted, sendParts, goesNext, sendRound, loopDoing, hold, typable,
   };
 };
 

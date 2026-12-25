@@ -1389,7 +1389,7 @@ const REFUSAL_RULE =
   "and the tool result says when one was not allowed; then do not reach the same result another way.";
 
 describe("tachi's saved sessions", { timeout: 15_000 }, () => {
-  type Sent = { messages: { role: string; content?: unknown }[] };
+  type Sent = { messages: { role: string; content?: unknown }[]; tools?: { function: { name: string } }[] };
   async function standIn(status = 200) {
     const sent: Sent[] = [];
     const server = http.createServer((req, res) => {
@@ -3002,6 +3002,78 @@ setInterval(() => {}, 1000);`,
         "/index builds or refreshes this project's index for search by meaning and offers to remove the\n" +
         "indexes of project folders that no longer exist,\n/screen switches",
     );
+  });
+
+  // Release 13a plan, part 2c, piece 6b: /loop typed in the window launched for real on the stand-in terminal, an ordinary
+  // message before it and one after. The model is the stand-in, answering "done", and the check, run for real, makes a
+  // folder. report_stuck is the loop's turn's alone (cli.tsx, offeredNow; D5). 60 s and 15 s waits, as above.
+  it("in the window, runs /loop --until with its check in the project's folder, and offers report_stuck in its turn alone",
+    { timeout: 60_000 }, async () => {
+      const { proj, data } = place();
+      const { url, sent } = await standIn();
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      const w = windowLater(where(proj, data, url));
+      const shows = (text: string) => vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(text), { timeout: 15_000 });
+      const typed = async (words: string) => {
+        w.write(words);
+        await sleep(200);
+        w.write("\r");
+      };
+      await shows(`Tachikoma ${version}`);
+      await typed("first");
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 15_000 });
+      await typed('/loop --until "mkdir checked" --max-rounds 1 fix it');
+      await shows("The loop is done: the check passed.");
+      await typed("last");
+      await vi.waitFor(() => expect(sent).toHaveLength(3), { timeout: 15_000 });
+      expect(await w.exit()).toBe(0);
+      // The first message goes after what the session starts with.
+      const said = (s: Sent) => String(s.messages.at(-1)!.content).split("\n").at(-1);
+      const offered = sent.map((s) => [said(s), s.tools!.some((t) => t.function.name === "report_stuck")]);
+      expect(offered).toEqual([["first", false], ["fix it", true], ["last", false]]);
+      expect(readdirSync(proj)).toEqual(["checked"]);
+    });
+
+  // Its piece 7: /exit typed during the check, a program that starts another and never ends by itself while the window
+  // stands (both do after 60 s, whatever happens). The window's own tests have a stand-in check, so only this shows that
+  // nothing of a real one is left, that the program ends, and that the terminal keeps the loop's last line.
+  it("in the window, /exit during a loop's check leaves at once, with nothing of the check left running", { timeout: 60_000 }, async () => {
+    const { proj, data } = place();
+    const { url, sent } = await standIn();
+    writeFileSync(path.join(proj, "check.mjs"), [
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });',
+      'writeFileSync("pids", [process.pid, child.pid].join(" "));',
+      "setTimeout(() => {}, 60000);",
+    ].join("\n"));
+    const pids = () => (existsSync(path.join(proj, "pids")) ? readFileSync(path.join(proj, "pids"), "utf8") : "").split(" ").filter(Boolean).map(Number);
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    onTestFinished(() => {
+      for (const pid of pids()) if (alive(pid)) process.kill(pid);
+    });
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    const w = windowLater(where(proj, data, url));
+    const shown = () => stripVTControlCharacters(w.stdout());
+    await vi.waitFor(() => expect(shown()).toContain(`Tachikoma ${version}`), { timeout: 15_000 });
+    w.write('/loop --until "node check.mjs" --max-rounds 2 fix it');
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(pids()).toHaveLength(2), { timeout: 15_000 });
+    expect(pids().map(alive)).toEqual([true, true]);
+    const typed = Date.now();
+    expect(await w.exit()).toBe(0);
+    expect(Date.now() - typed).toBeLessThan(15_000); // the wait each step above has
+    await vi.waitFor(() => expect(pids().map(alive)).toEqual([false, false]), { timeout: 1000 });
+    expect(shown()).toContain("The loop ended: the window is closing.");
+    expect(sent).toHaveLength(1);
   });
 });
 
