@@ -1,10 +1,15 @@
 // What the real launch hands a timer loop's round in the window (release 13a plan-piece-15a, section 6, "Added to piece 15"):
-// the real command, through tests/loopHarness.ts, with a stand-in model, terminal and Docker. Only the window's drawing is
-// replaced, by a script given what the launch hands the window, the task manager and the skills as cli.tsx made them among it.
+// the real command, through tests/loopHarness.ts, with a stand-in model, terminal and Docker. In the first test only the
+// window's drawing is replaced, by a script given what the launch hands the window, the task manager and the skills as cli.tsx
+// made them among it. In the second nothing is: the loops are typed in the real window.
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import { describe, expect, it } from "vitest";
+import { SETTINGS, settingsDir } from "../src/core/datadir.js";
 import { nothingChanged } from "../src/core/writerText.js";
 import { onPath } from "../src/exec/env.js";
 import { harness, LEAD, type Reply, type Request } from "./loopHarness.js";
@@ -34,16 +39,36 @@ export function drawWindow(_theme, { session, tasks, skills }) {
 }`;
 const imported = (text: string) => `data:text/javascript,${encodeURIComponent(text)}`;
 
+const standin = (name: string) => pathToFileURL(path.resolve("tests/standin", name)).href;
+// What the window takes for a terminal (tests/standin/terminal.mjs), as tests/cli.test.ts's screenLater gives it.
+const TERMINAL = { CI: "0", CONTINUOUS_INTEGRATION: "0", TACHI_CLASSIC: "1", WT_SESSION: "" };
+type Harness = Awaited<ReturnType<typeof harness>>;
+const READ: Reply = { tools: [{ name: "skill_file", args: { file: "reference.md" } }] };
+const inSkill = (h: Harness, name: string, file: string) => path.join(h.proj, ".tachikoma", "skills", name, file);
+const reference = (h: Harness, name: string) => inSkill(h, name, "reference.md");
+const skillText = (name: string, body: string, front = "") => `---\nname: ${name}\ndescription: Deploys\n${front}---\n${body}\n`;
+// The project's two skills, the second handing its work to a subagent; and search off, so no launch looks for its programs.
+function twoSkills(h: Harness, body: (name: string) => string) {
+  for (const [name, front] of [["plain", ""], ["forked", "context: fork\n"]] as const) {
+    mkdirSync(path.dirname(reference(h, name)), { recursive: true });
+    writeFileSync(inSkill(h, name, "SKILL.md"), skillText(name, body(name), front));
+    writeFileSync(reference(h, name), `${name}, first`);
+  }
+  mkdirSync(settingsDir(h.home));
+  writeFileSync(path.join(settingsDir(h.home), SETTINGS), JSON.stringify({ search: false }));
+}
+// How often a request offers skill_file, and what its calls were given.
+const offered = (q: Request) => q.tools!.filter((t) => t.function.name === "skill_file").length;
+const read = (q: Request) => q.messages.filter((m) => m.role === "tool").map((m) => m.content);
+
 describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, () => {
   it.each(["off", "live", "copy"] as const)("with the sandbox %s, reads its project skill's reference.md on the host, an edit of it seen by the next read, as does a fork skill's subagent; the lead is not offered skill_file", async (sandbox) => {
-    const READ: Reply = { tools: [{ name: "skill_file", args: { file: "reference.md" } }] };
-    const reference = (name: string) => path.join(h.proj, ".tachikoma", "skills", name, "reference.md");
     // The files of every copy a round or its subagent works in, at a request: notes.txt is the project's own.
     const copies: string[][] = [];
     const answers: (() => Reply)[] = [
       () => ({ text: "hi" }), // the lead
       () => READ, // the first round, two reads by one tool, the file edited between them
-      () => (writeFileSync(reference("plain"), "plain, edited"), READ),
+      () => (writeFileSync(reference(h, "plain"), "plain, edited"), READ),
       () => ({ text: "read twice" }),
       () => READ, // the second round's skill hands its work to a subagent, which reads
       () => ({ text: "the subagent read" }),
@@ -55,11 +80,7 @@ describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, 
       copies.push(all.filter((f) => /[\\/]work[\\/]/.test(f)).map((f) => f.split(/[\\/]/).slice(1).join("/")).sort());
       return answers[n - 1]!();
     });
-    for (const [name, front] of [["plain", ""], ["forked", "context: fork\n"]] as const) {
-      mkdirSync(path.dirname(reference(name)), { recursive: true });
-      writeFileSync(path.join(path.dirname(reference(name)), "SKILL.md"), `---\nname: ${name}\ndescription: Deploys\n${front}---\nSee reference.md of ${name}.\n`);
-      writeFileSync(reference(name), `${name}, first`);
-    }
+    twoSkills(h, (name) => `See reference.md of ${name}.`);
     const [drawing, mounts, out] = ["draw.mjs", "mounts.mjs", "ends.json"].map((name) => path.join(h.top, name)) as [string, string, string];
     writeFileSync(drawing, DRAWING(out, ["plain", "forked"]));
     // Live link is refused where folders ignore letter case, as on Windows and macOS: here the launch is told they do not.
@@ -72,11 +93,10 @@ describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, 
           : got.url === ${JSON.stringify(`${build}sandbox/mounts.js`)} && context.parentURL === ${JSON.stringify(`${build}clilib.js`)} ? ${JSON.stringify(pathToFileURL(mounts).href)} : undefined;
         return other ? { url: other, format: "module", shortCircuit: true } : got;
       } });`);
-    const terminal = pathToFileURL(path.resolve("tests/standin/terminal.mjs")).href;
     const run = h.tachi([...LEAD, "--sandbox", sandbox], {
-      imports: [inPlace, terminal],
+      imports: [inPlace, standin("terminal.mjs")],
       env: {
-        CI: "0", CONTINUOUS_INTEGRATION: "0", TACHI_CLASSIC: "1", WT_SESSION: "", TACHI_TEST_STANDIN_DOCKER: "host-box",
+        ...TERMINAL, TACHI_TEST_STANDIN_DOCKER: "host-box",
         ...(sandbox === "live" && { PATH: path.dirname(onPath("git")!) }), // live link reads git's own settings first
       },
     });
@@ -86,9 +106,7 @@ describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, 
     expect(JSON.parse(readFileSync(out, "utf8"))).toEqual([
       { state: "done", text: `read twice\n\n${nothingChanged("t1")}` }, { state: "done", text: `the round answered\n\n${nothingChanged("t2")}` },
     ]);
-    const offered = (q: Request) => q.tools!.filter((t) => t.function.name === "skill_file").length;
     expect(h.sent.map(offered)).toEqual([0, 1, 1, 1, 1, 1, 1]);
-    const read = (q: Request) => q.messages.filter((m) => m.role === "tool").map((m) => m.content);
     expect(h.sent.map(read)).toEqual([[], [], ["plain, first"], ["plain, first", "plain, edited"], [], ["forked, first"], []]);
     // The second round reads its subagent's answer.
     expect(JSON.stringify(h.sent[6]!.messages)).toContain("the subagent read");
@@ -103,5 +121,71 @@ describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, 
     });
     const its = ["t1", "t2", "t3"].map((id) => [`tachikoma.subagent=${id}`, `writers/${id}/work`]);
     expect(boxes).toEqual({ off: [], live: [["the lead's", "the project"], ...its], copy: [["the lead's", "copies/work"], ...its] }[sandbox]);
+  });
+
+  // The whole way a user goes, with nothing replaced but the terminal and the model. Both files of the skill are changed
+  // between the rounds: skill_file reads the disk at each call, so only SKILL.md's text shows that the loop reads the skill
+  // again. The harness ends the window however the test goes. It takes about 16 s here, so up to 55 s on GitHub's machines,
+  // 3.4 times slower; and a step that never comes is told after its own 30 s (WAIT), inside the limit.
+  it("typed in the window as /loop --every's prompt, a skill is read afresh for each round, with its words and its files, a fork skill's subagent's too; a message typed beside it is not offered skill_file", { timeout: 90_000 }, async () => {
+    let edited!: () => void;
+    const held = new Promise<void>((resolve) => (edited = resolve));
+    const [lead, rounds]: [Request[], Request[]] = [[], []];
+    const answers: (() => Reply | Promise<Reply>)[] = [
+      () => READ,
+      () => held.then(() => ({ text: "looked once" })), // the first round goes on once the message is answered and the skill edited
+      () => READ,
+      () => ({ text: "looked twice" }),
+      () => READ, // the fork skill's subagent, then its round
+      () => ({ text: "the subagent read" }),
+      () => ({ text: "the round answered" }),
+    ];
+    const h = await harness((_n, q) => {
+      if (JSON.stringify(q.messages).includes("hello there")) return lead.push(q), { text: "the lead answers" };
+      return answers[rounds.push(q) - 1]!();
+    });
+    twoSkills(h, (name) => `Old text of ${name}, for $ARGUMENTS.`);
+    const cli = fileURLToPath(`${h.env.TACHI_TEST_BUILD}cli.js`);
+    const child = spawn(process.execPath, [...["terminal.mjs", "register.mjs", "hold.mjs"].flatMap((name) => ["--import", standin(name)]), cli, ...LEAD, "--sandbox", "off"], {
+      cwd: h.proj, env: { ...h.env, ...TERMINAL }, stdio: "pipe", windowsHide: true,
+    });
+    child.stdin.on("error", () => {}); // it ended early, which a wait below tells
+    let [stdout, stderr] = ["", ""];
+    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    const closed = new Promise<number | null>((resolve, reject) => child.on("error", reject).on("close", resolve));
+    const shows = (text: string) => h.until(() => expect(stripVTControlCharacters(stdout)).toContain(text));
+    const typed = async (words: string) => {
+      child.stdin.write(words);
+      await sleep(200); // Enter as a key of its own, as tests/cli.test.ts's exit types it
+      child.stdin.write("\r");
+    };
+    await shows("openai:lead");
+    await typed("/loop --every 1s --max-rounds 2 /plain the given words");
+    await h.until(() => expect(rounds).toHaveLength(2));
+    await typed("hello there");
+    await shows("the lead answers");
+    writeFileSync(inSkill(h, "plain", "SKILL.md"), skillText("plain", "New text of plain, for $ARGUMENTS."));
+    writeFileSync(reference(h, "plain"), "plain, edited");
+    edited();
+    await shows("Loop round 1 of 2 (t1): finished.");
+    await shows("Loop round 2 of 2 (t2): finished.");
+    await shows("The loop finished: 2 of 2 rounds.");
+    await typed("/loop --every 1s --max-rounds 1 /forked other words");
+    await shows("Loop round 1 of 1 (t3): finished.");
+    await shows("The loop finished: 1 of 1 rounds.");
+    await typed("/exit");
+    expect([await closed, stripVTControlCharacters(stderr)]).toEqual([0, ""]);
+
+    expect([lead.map(offered), rounds.map(offered)]).toEqual([[0], [1, 1, 1, 1, 1, 1, 1]]);
+    expect(rounds.map(read)).toEqual([[], ["plain, first"], [], ["plain, edited"], [], ["forked, first"], []]);
+    // What each round was sent first, and the fork skill's subagent (t4).
+    const task = (q: Request) => q.messages.find((m) => m.role === "user")!.content;
+    const plain = (text: string) => `/plain the given words\n${text} text of plain, for the given words.\n`;
+    const forked = "Old text of forked, for other words.\n";
+    expect(rounds.map(task)).toEqual([
+      plain("Old"), plain("Old"), plain("New"), plain("New"), forked, forked, `/forked other words\nthe subagent read\n\n${nothingChanged("t4")}`,
+    ]);
+    expect(readdirSync(h.proj).sort()).toEqual([".tachikoma", "notes.txt"]);
   });
 });
