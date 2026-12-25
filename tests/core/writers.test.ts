@@ -2154,7 +2154,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
         const { w, t, answer } = await asking();
         answer(yes);
         expect(await t.done).toEqual({ state: "done", text: yes ? MERGED : notMerged(NOT_MERGED.userNo) });
-        expect(t.round).toEqual({});
+        expect(t.round).toEqual(yes ? { merged: true } : {});
         expect(existsSync(path.join(w.project, "new.txt"))).toBe(yes);
       }
     });
@@ -2177,6 +2177,18 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
     });
 
+    it("loop round: a stop while its merge is checked, just before the write, is told, and nothing is merged", async () => {
+      const held = holdMerge("check");
+      const w = await merging({ worker: writing("new.txt", "hi\n") });
+      const t = w.tasks.start("change things", { description: "loop round 1", background: true, writes: true, round: {} });
+      await held.reached();
+      expect(w.tasks.stop("t1")).toBe(true);
+      held.free();
+      expect(await t.done).toEqual({ state: "done", text: notMerged(NOT_MERGED.cancelled) });
+      expect(t.round).toEqual({ stoppedBy: "user" });
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+    });
+
     it("loop round: a stop once its merge is being written is told, and the write is finished", async () => {
       const held = holdMerge("write");
       const w = await merging({ worker: writing("new.txt", "hi\n") });
@@ -2185,8 +2197,57 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       expect(w.tasks.stop("t1")).toBe(true);
       held.free();
       expect(await t.done).toEqual({ state: "done", text: MERGED });
-      expect(t.round).toEqual({ stoppedBy: "user" });
+      expect(t.round).toEqual({ stoppedBy: "user", merged: true });
       expect(file(w.project, "new.txt")).toBe("hi\n");
+    });
+
+    // The stop comes as the write is made, whose result is then `how`'s; the project holds none of its changes, or not all.
+    const start = (w: Awaited<ReturnType<typeof merging>>) =>
+      w.tasks.start("change things", { description: "loop round 1", background: true, writes: true, round: {} });
+    const unmade = { log: "", backups: "", error: "the disk is full", changed: [] };
+    const HOW: [string, Written | "a step fails", string][] = [
+      ["was refused", { kind: "refused", why: "the disk is full" }, "every change was undone"],
+      ["failed and was undone", "a step fails", "every change was undone"],
+      ["failed and was not all undone", { kind: "notUndone", ...unmade, undoError: "the undo failed", notPut: [] }, "not every change could be undone"],
+    ];
+    it.each(HOW)("loop round: a stop during a write that %s does not mark it merged", async (_name, how, why) => {
+      const w = await merging({ worker: writing("new.txt", "hi\n") });
+      const real = vi.mocked(writeMerge).getMockImplementation()!;
+      vi.mocked(writeMerge).mockImplementationOnce(async (copy, target, folder, plan, opts) => {
+        w.tasks.stop("t1");
+        if (how !== "a step fails") return how;
+        return real(copy, target, folder, plan, { ...opts, step: () => { throw new Error("the disk is full"); } });
+      });
+      const t = start(w);
+      expect((await t.done).text).toContain(why);
+      expect(t.round).toEqual({ stoppedBy: "user" });
+      expect(existsSync(path.join(w.project, "new.txt"))).toBe(false);
+    });
+
+    it("loop round: a stop during a merge that leaves a file out does not mark it merged", async () => {
+      const worker = new FakeProvider("w", turns(
+        callTool("c1", "write_file", { path: "new.txt", content: "hi\n" }),
+        callTool("c2", "write_file", { path: ".vscode/settings.json", content: "{}\n" }),
+        reply("done"),
+      ));
+      const w = await merging({ worker, onAsk: (q) => !q.summary.startsWith("merge ") });
+      const real = vi.mocked(writeMerge).getMockImplementation()!;
+      vi.mocked(writeMerge).mockImplementationOnce((...a) => (w.tasks.stop("t1"), real(...a)));
+      const t = start(w);
+      expect((await t.done).text).toContain("Merged 1 file from t1: new.txt (added).\nNot merged: .vscode/settings.json");
+      expect(t.round).toEqual({ stoppedBy: "user" });
+    });
+
+    it("loop round: one that changed no file is not marked merged, stopped at its merge or not", async () => {
+      for (const stop of [true, false]) {
+        const w = await merging({
+          worker: new FakeProvider("w", turns(reply("done"))),
+          wrap: (merge) => (...a) => (stop && w.tasks.stop("t1"), merge(...a)),
+        });
+        const t = start(w);
+        expect((await t.done).text).toBe("done\n\nt1 changed no file, so there was nothing to merge.");
+        expect(t.round).toEqual(stop ? { stoppedBy: "user" } : {});
+      }
     });
 
     it.each([["yes", true], ["no", false]] as const)("loop round: a spending stop during its merge question leaves it open; answered %s, the merge is as answered and the limit is told", async (_name, yes) => {
@@ -2197,7 +2258,7 @@ describe("the merge joined up", { timeout: 30_000 }, () => {
       answer(yes);
       expect(await t.done).toEqual({ state: "done", text: yes ? MERGED : notMerged(NOT_MERGED.userNo) });
       await stopped;
-      expect(t.round).toEqual({ limit: "cost" });
+      expect(t.round).toEqual({ limit: "cost", ...(yes ? { merged: true } : {}) });
       expect(existsSync(path.join(w.project, "new.txt"))).toBe(yes);
     });
     const owner = (w: Awaited<ReturnType<typeof merging>>) => w.merges()[0]!.owner!.signal.aborted;
@@ -2357,6 +2418,7 @@ describe("a loop's round", { timeout: 15_000 }, () => {
   const ENDS: [string, { turns?: (Turn | Error)[]; hook?: true; stop?: true }, string, string, object][] = [
     ["finished", { turns: [add, reply("done")] }, "done", "merged: done", {}],
     ["failed", { turns: [new Error("rate limited")] }, "failed", `rate limited\n\n${nothingMerged("t1", NOT_MERGED.failed, false)}`, {}],
+    ["answered nothing", { turns: [add, reply(" ")] }, "failed", `it ended without an answer\n\n${nothingMerged("t1", NOT_MERGED.failed, true)}`, { noAnswer: true }],
     ["was stopped by a hook", { turns: [add, reply("done")], hook: true }, "stopped", `t1 was stopped by a hook: enough\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`, { stoppedBy: "hook" }],
     ["was stopped by the user", { stop: true }, "stopped", `${BY_USER}\n\n${nothingMerged("t1", NOT_MERGED.stopped, false)}`, { stoppedBy: "user" }],
     ["was refused by a limit", { turns: [add, new BudgetRefusal("cost", "request")] }, "failed", `${subagentStopped("t1", "cost")}\n\n${nothingMerged("t1", NOT_MERGED.stopped, true)}`, { limit: "cost" }],

@@ -274,21 +274,22 @@ export function windowLoops(o: LoopParts) {
       else cut.signal.addEventListener("abort", stopRound);
       await t.done.finally(() => cut.signal.removeEventListener("abort", stopRound));
 
-      const { stoppedBy, limit, stuck, skillNotRun } = t.round!;
+      const { stoppedBy, limit, stuck, skillNotRun, noAnswer, merged } = t.round!;
       const sent = loop.sent > before;
-      const how = stoppedBy || limit ? "stopped" : stuck !== undefined ? { stuck: visible(stuck) } : t.state === "done" ? "finished" : "failed";
+      const how = stoppedBy || limit ? (merged ? "merged" : "stopped") : stuck !== undefined ? { stuck: visible(stuck) }
+        : t.state === "done" ? "finished" : noAnswer ? "noAnswer" : "failed";
       const ended = () => o.say(gray(windowRound(n, max, t.id, how)));
       const by = loop.by ?? (stoppedBy === "user" || stoppedBy === "tool" ? "stopped" : undefined);
       if (by) {
         // Stopped just after it had ended by itself, it may be one whose line would not be true: no request of its failed.
-        if (how === "stopped" || (sent && !skillNotRun)) ended();
+        if (stoppedBy || limit || (sent && !skillNotRun)) ended();
         return { line: WINDOW_ENDED[by] };
       }
       if (limit) return { line: WORDS.limit };
       if (ledger.blocked) return { line: free() };
       if (skillNotRun) return { line: WORDS.skill(n) };
       if (!sent) {
-        o.say(gray(visible(headCommand(t.answer ?? ""))));
+        o.say(gray(visible(headCommand((t.answer ?? "").replace(/\s*[\r\n]+\s*/g, " ")))));
         return { line: noRequest(n) };
       }
       ended();

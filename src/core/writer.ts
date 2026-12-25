@@ -105,7 +105,8 @@ export interface WriterBox {
 // and what the judge is handed after the lead's calls, its session's own calls (Own). `signal`: the writer's stop that
 // cancels its merge (step 21; Tasks): its own stop, Esc in a turn that waits for it and the window's close, never a
 // spending limit's stop (A22). `stopped`: called when the user stops the merge at its own question (Ctrl-C), just before it
-// is cancelled (release 13a plan-stage2c, piece 5a: a loop's round, whose loop that ends).
+// is cancelled (release 13a plan-stage2c, piece 5a: a loop's round, whose loop that ends). `merged`: called once every one
+// of its changes is written, none left out (piece 10a: a round stopped meanwhile says so).
 export interface Merger {
   id: string;
   description: string;
@@ -113,6 +114,7 @@ export interface Merger {
   own?: Own;
   signal?: AbortSignal;
   stopped?: () => void;
+  merged?: () => void;
 }
 
 // A kept copy's folders the lead's file tools may read and never write (step 6's places; step 20): its work/ and its
@@ -327,6 +329,7 @@ export async function mergeCopy(copy: WriterCopy, answer: string, w: Merger, m: 
       }
       const written = got.written;
       if (written.kind === "done") {
+        if (!decided.leftOut.length) w.merged?.();
         m.filesChanged();
         const left = decided.leftOut.length ? `\n${notMerged(decided.leftOut)}` : "";
         const files = decided.write.map((f) => ({ path: f.path, how: f.how }));

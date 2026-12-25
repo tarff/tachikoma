@@ -1322,6 +1322,12 @@ describe("the window's timer loop: its rounds", () => {
     await ended;
   });
 
+  it("goes on after one whose model answered nothing, though its request worked", async () => {
+    const w = window({ rounds: [(r) => (r.request(), r.end("failed", { noAnswer: true }))] });
+    await w.type(THREE);
+    expect(w.said).toEqual([RUNS3, W48(1, "ended without an answer. /tasks t1 shows it."), fine(2), fine(3), ALL]);
+  });
+
   it("goes on after one that was stuck, that failed after a request of its own, or that a hook stopped", async () => {
     const w = window({
       rounds: [
@@ -1332,7 +1338,7 @@ describe("the window's timer loop: its rounds", () => {
     });
     await w.type(THREE);
     expect(w.said).toEqual([
-      RUNS3, W48(1, "the model reported it was stuck: no\\u001bway Nothing was merged; /tasks t1 shows what was kept."), badly(2), W48(3, "stopped."), ALL,
+      RUNS3, W48(1, "the model reported it was stuck: no\\u001bway. Nothing was merged; /tasks t1 shows what was kept."), badly(2), W48(3, "stopped."), ALL,
     ]);
   });
 
@@ -1370,6 +1376,39 @@ describe("the window's timer loop: how it ends", () => {
     const long = window({ rounds: [undefined!, (r) => r.end("failed", {}, "x".repeat(1001))] });
     await long.type(THREE);
     expect(long.said.slice(1)).toEqual([fine(1), `${"x".repeat(1000)}… [+1 chars]`, NONE(2)]);
+  });
+
+  it("with those words on one line, each run of line breaks one space before the cut", async () => {
+    for (const [text, said] of [
+      ["No API key is set.\n\nNothing was merged from t1: it failed.", "No API key is set. Nothing was merged from t1: it failed."],
+      ["one \r\n  two\nthree", "one two three"],
+      [`${"x".repeat(999)}\n\nyy`, `${"x".repeat(999)} … [+2 chars]`],
+    ]) {
+      const w = window({ rounds: [(r) => r.end("failed", {}, text)] });
+      await w.type(THREE);
+      expect(w.said).toEqual([RUNS3, said, NONE(1)]);
+    }
+  });
+
+  it("by the first reason in order, when several hold", async () => {
+    for (const [how, line] of [
+      [{ limit: "requests" }, N3], // and a request that cost nothing
+      [{ skillNotRun: true }, FREE], // the same
+      [{ limit: "requests", skillNotRun: true }, N3],
+    ] as [RoundEnd, string][]) {
+      const w = window({ limits: { cost: 1000 }, rounds: [(r) => (r.request(how.limit && how.skillNotRun ? 5 : 0), r.end("failed", how))] });
+      await w.type(EVERY);
+      expect([w.said, w.rounds.length]).toEqual([[RUNS, line], 1]);
+    }
+    // Between rounds: a stop, and a request that cost nothing.
+    let settled!: (units: number) => void;
+    const w = window({
+      limits: { cost: 1000 },
+      rounds: [(r) => ((settled = w.send()), r.end())],
+      wait: async () => (settled(0), w.stop("stopped")),
+    });
+    await w.type(EVERY);
+    expect([w.said, w.rounds.length]).toEqual([[RUNS, only(1), STOP], 1]);
   });
 
   it("the same after one a hook stopped before its first request", async () => {
@@ -1519,12 +1558,31 @@ describe("the window's timer loop: a stop", () => {
       }
   });
 
-  it("wins over a limit, a stuck model and a skill that did not run", async () => {
-    for (const how of [{ limit: "time" }, { stuck: "why" }, { skillNotRun: true }] as const) {
+  it("wins over a limit, a stuck model, a skill that did not run and no answer", async () => {
+    for (const how of [{ limit: "time" }, { stuck: "why" }, { skillNotRun: true }, { noAnswer: true }] as const) {
       const w = window({ rounds: [(r) => (r.request(), r.end("stopped", { ...how, stoppedBy: "user" }))] });
       await w.type(THREE);
       expect(w.said).toEqual([RUNS3, W48(1, "stopped."), STOP]);
     }
+  });
+
+  it("that comes once the round's changes are merged says so, whoever's it is", async () => {
+    const line = W48(1, "stopped, but its changes had already been merged. /tasks t1 shows them.");
+    for (const how of [{ stoppedBy: "user" }, { stoppedBy: "tool" }, { stoppedBy: "user", limit: "time" }] as const) {
+      const w = window({ rounds: [(r) => (r.request(), r.end("done", { ...how, merged: true }))] });
+      await w.type(THREE);
+      expect(w.said).toEqual([RUNS3, line, STOP]);
+    }
+    const w = window({ rounds: [WAITS] });
+    const ended = w.type(THREE);
+    w.stop("stopped");
+    w.rounds[0]!.end("done", { merged: true });
+    await ended;
+    expect(w.said).toEqual([RUNS3, line, STOP]);
+    // One not stopped finished, and a limit's ending is said as any is.
+    const fine3 = window({ rounds: [(r) => (r.request(), r.end("done", { merged: true })), (r) => (r.request(), r.end("done", { limit: "time", merged: true }))] });
+    await fine3.type(THREE);
+    expect(fine3.said).toEqual([RUNS3, fine(1), N3]);
   });
 
   it("that comes as the round has just ended by itself leaves its line as it was, and ends the loop", async () => {
@@ -1658,7 +1716,13 @@ describe("the window's timer loop over the real task manager", () => {
   it("goes on after a round whose model was stuck", async () => {
     const { w } = real({ answers: [callTool("c1", "report_stuck", { reason: "no way on" })] });
     await w.type("/loop --every 30m --max-rounds 2 look");
-    expect(w.said.slice(1, 3)).toEqual([W48(1, "the model reported it was stuck: no way on Nothing was merged; /tasks t1 shows what was kept.", 2), fine(2, 2)]);
+    expect(w.said.slice(1, 3)).toEqual([W48(1, "the model reported it was stuck: no way on. Nothing was merged; /tasks t1 shows what was kept.", 2), fine(2, 2)]);
+  });
+
+  it("goes on after a round whose model answered nothing", async () => {
+    const { w } = real({ answers: [reply("")] });
+    await w.type("/loop --every 30m --max-rounds 2 look");
+    expect(w.said.slice(1, 3)).toEqual([W48(1, "ended without an answer. /tasks t1 shows it.", 2), fine(2, 2)]);
   });
 
   it("ends for a limit that ran out while a merge question was open, though it is raised before the answer", async () => {
@@ -1673,6 +1737,21 @@ describe("the window's timer loop over the real task manager", () => {
     answer!({ text: "merged", keep: false });
     await ended;
     expect([w.said, w.tasks.all.length]).toEqual([[RUNS, "limit: time", N3], 1]);
+  });
+
+  it("says that a round's changes were merged when its write was finished after the stop", async () => {
+    let writing = false;
+    const { w } = real({
+      merge: (_copy, answer, writer) => new Promise((r) => {
+        writing = true;
+        writer.signal!.addEventListener("abort", () => (writer.merged!(), r({ text: answer, keep: false })));
+      }),
+    });
+    const ended = w.type(THREE);
+    await vi.waitFor(() => expect(writing).toBe(true), COPIED);
+    w.stop("stopped");
+    await ended;
+    expect(w.said).toEqual([RUNS3, W48(1, "stopped, but its changes had already been merged. /tasks t1 shows them."), STOP]);
   });
 
   it("stops the round at /loop stop, and at a stop of its task, and ends", async () => {
