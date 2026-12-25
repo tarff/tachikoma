@@ -3846,8 +3846,8 @@ command of the model's. If your settings file sets one of those modes, add `--mo
   timer; the lead is not told of it.
 - **Stopping:** `/loop stop` ends the loop and the round or check under way. An answer to a message
   of your own goes on, and so do subagents and commands the loop left in the background: `/tasks
-  stop` ends those. Esc also ends a loop that runs until a command passes, but not one on a timer.
-  Stopping a round with `/tasks stop` ends its loop too.
+  stop` ends those. Esc or Ctrl-C also ends a loop that runs until a command passes, but not one on
+  a timer. Stopping a round with `/tasks stop`, or with Ctrl-C at its question, ends its loop too.
 - **Loops started with `/loop` are not saved:** closing the window ends them, and `tachi loop` does
   not list them.
 - **Until a command passes:** a message you type goes to the model between the loop's turn and its

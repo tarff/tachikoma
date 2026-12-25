@@ -917,7 +917,7 @@ describe("what an until-done loop needs on disk", () => {
   const DISCARDED = (id: string) => ({ refused: `Loop ${id} cannot be carried on: its copy was discarded.` }); // W32
   // W33
   const APPLIED = (id: string) => ({
-    refused: `Loop ${id} cannot be carried on: a review began to apply its copy, so later edits to those files might never be shown. The copy stays for tachi review ${id}.`,
+    refused: `Loop ${id} cannot be carried on: a review began to apply its copy. The copy stays for tachi review ${id}.`,
   });
   const link = (to: string, at: string) => symlinkSync(to, at, "junction");
   const cut = (at: string) => rmSync(at, { recursive: true });

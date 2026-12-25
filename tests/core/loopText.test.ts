@@ -292,7 +292,7 @@ describe("loopText: tachi loop resume (W30 to W37, W68, W70, W73, W81)", () => {
   it("says why a loop cannot be carried on", () => {
     expect(T.copyDiscarded("ab12")).toBe("Loop ab12 cannot be carried on: its copy was discarded.");
     expect(T.copyApplied("ab12")).toBe(
-      "Loop ab12 cannot be carried on: a review began to apply its copy, so later edits to those files might never be shown. The copy stays for tachi review ab12.",
+      "Loop ab12 cannot be carried on: a review began to apply its copy. The copy stays for tachi review ab12.",
     );
     expect(T.onHold("ab12")).toBe(
       "Loop ab12 has a request whose charge was not reported, so the cost limit cannot be counted on alone: add --max-time or --max-requests to carry it on.",
