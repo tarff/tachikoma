@@ -143,7 +143,7 @@ export const review = (ui: UI, fns: Fns) => {
 
   // A save to `place`: the look, then for a name already there the question, then the write. Undefined once saved:
   // the skills read again, so the `/` menu, a typed `/name` and the model's list have it, then the saved line, naming
-  // `/name` only when that read lists the file under it, then any line that read gives that the last did not, grey
+  // `/name` only when that read lists the file under it, then any line that read gives that was not said before, grey
   // as at launch (step 25's review, the user's choice: "Show warnings"); a read that fails gives the plain saved line,
   // then its own red line. Otherwise the draft to come back to the choices with, renamed when it was. An error from
   // the look or the write (a folder removed meanwhile, one that cannot be written) says its line, as a refusal and a
@@ -177,15 +177,14 @@ export const review = (ui: UI, fns: Fns) => {
       const written = await write(found).catch((err: unknown) => ({ error: err }));
       if ("error" in written) return failed(written.error);
       if (written.kind === "changed") return stopped(W.changed(file));
-      const before = new Set(skills.lines);
+      let fresh: string[];
       try {
-        await skills.read();
+        fresh = await skills.read();
       } catch (err) {
         fns.say(gray(W.saved(file)), red(visible(errorText(err))));
         return undefined;
       }
       const folder = path.join(found.passed[0]!.path, ...found.below.slice(0, -1));
-      const fresh = skills.lines.filter((l) => !before.has(l));
       fns.say(gray(W.saved(file, typedAs(folder, found.name))), ...fresh.map(gray));
       return undefined;
     }

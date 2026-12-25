@@ -3524,6 +3524,23 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect(hook.got()).toMatchObject([{ agent_id: "t1", tool_name: "skill_file", tool_input: { file: "reference.md" }, tool_response: "deploy's reference" }]);
   });
 
+  // Piece 2c-16 (W-1): as for read_file, the hook changes what the model is given of a read already made, and no more.
+  it("loop round skill file: a PostToolUse hook's text goes to the model in place of the file's, and what is not text is not used, as for read_file", async () => {
+    const after = (updatedToolOutput: unknown) => ({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput } });
+    for (const [output, told] of [["a key was taken out", "a key was taken out"], [{ text: "no" }, "deploy's reference"]] as const) {
+      const hook = hookOf(after(output), "PostToolUse", ["skill_file"]);
+      expect(await hooked(hook.hooks)).toEqual({ asked: [], told: [told], read: ["reference.md"] });
+      expect(hook.got()).toMatchObject([{ tool_name: "skill_file", tool_response: "deploy's reference" }]);
+    }
+    // One for Read is not run for it, and none reaches a file the reader refuses.
+    const others = hookOf(after("not this"), "PostToolUse", ["Read"]);
+    expect((await hooked(others.hooks)).told).toEqual(["deploy's reference"]);
+    const outside = hookOf(before({ updatedInput: { file: "../other/SKILL.md" } }), "PreToolUse", ["skill_file"]);
+    const never = hookOf(after("not this"), "PostToolUse", ["skill_file"]);
+    expect((await hooked([...outside.hooks, ...never.hooks])).told).toEqual(["../other/SKILL.md is not inside the folder of the skill deploy."]);
+    expect([others.got(), never.got()]).toEqual([[], []]);
+  });
+
   // Piece 15a-3: the subagent a round's `context: fork` skill starts has the tool made for the round, and a subagent's
   // instructions name the tools it really has.
   const FORK = "context: fork\n";

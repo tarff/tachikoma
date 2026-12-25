@@ -361,5 +361,5 @@ export const loopPart = (n: number, max?: number) => `loop ${ofMax(n, max)}`;
 export const nextPart = (next: string) => `loop: next in ${next}`;
 
 // W59: the commands list; the / menu.
-export const LOOP_COMMAND = "/loop [--until <command> | --every <time>] [--max-rounds <n>] <prompt>";
+export const LOOP_COMMAND = "/loop [--until <command>|--every <time> [--max-rounds <n>] <prompt>|stop]";
 export const LOOP_MENU = { label: "/loop", note: "Repeat a prompt until a command passes, or on a timer; /loop stop ends it" };
