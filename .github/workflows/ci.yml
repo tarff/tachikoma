@@ -207,8 +207,10 @@ jobs:
       # only on Windows; and the test files of a loop's lock and of a timer loop's rounds (release 13a plan, step 35).
       - run: node node_modules/vitest/vitest.mjs run tests/scripts/updateSuperpowers.test.ts tests/sandbox/mergeLinux.test.ts tests/sandbox/merge.test.ts tests/sandbox/mergeRecover.test.ts tests/core/loopLock.test.ts tests/core/timerLoop.test.ts
       # Of the loop tests that start the real program, those of a round that must stop or not run once its loop is gone,
-      # and the one of live link, which runs nowhere else. `live$`, as another title begins the same.
-      - run: |
+      # the one of a round that ends by itself, and the one of live link, which runs nowhere else. `live$`, as another title
+      # begins the same. The `if` is there so that a failure in the step above does not hide these results.
+      - if: ${{ !cancelled() }}
+        run: |
           node node_modules/vitest/vitest.mjs run tests/loopRuns.test.ts --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/loop-results.json" -t "round: must not run: a channel closed before it starts|round: must not run: a closed record|round: runs with what it was handed, and ends by itself|round: its loop goes away during a request|every: the loop's process is killed in a round|resume: live$"
       # The step above passes with nothing run when `-t` matches no test, as after a title changed, or only skipped ones.
       # So each title must be in its results as passed. A title changed in loopRuns.test.ts is changed in both steps too.
