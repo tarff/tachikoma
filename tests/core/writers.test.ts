@@ -3595,6 +3595,14 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     }
   });
 
+  it("loop round skill file: a writing subagent whose skill takes every tool away, and a round whose skill does, are told of none", async () => {
+    for (const [front, id, answers] of [[FORK, "t2", [reply("deployed"), reply("done")]], ["", "t1", [reply("done")]]] as const) {
+      const w = await forkRound(`${front}disallowed-tools: ["*"]\n`, [...answers]);
+      const lines = writerPrompt(w.work(id), ["read_file"]).split("\n");
+      expect([w.got[0]!.tools, w.got[0]!.system.split("\n")]).toEqual([[], [...lines.slice(0, 2), ...lines.slice(3)]]);
+    }
+  });
+
   // A fork skill the user typed in the window, its subagent the lead's own.
   it("loop round skill file: outside a round no fork skill's subagent has it; a reader's instructions change only for tools its skill took away", async () => {
     const today = "You can only read, with read_file, find_files and search_files. Call them directly.";
