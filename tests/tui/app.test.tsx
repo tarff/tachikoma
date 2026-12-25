@@ -25322,19 +25322,19 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     });
 
     it("loop: a pick from the model list is refused in a wait", async () => {
-      const models: ModelGroup[] = [{ provider: "openrouter", models: ["lead/model"] }, { provider: "llamacpp", models: ["x"] }];
+      const models: ModelGroup[] = [{ provider: "openrouter", models: ["lead/model"] }, { provider: "llamacpp", models: ["x\ny"] }];
       const m = await waiting({ ...dollars(), models }, BARE);
       await type(m.app, "/model");
       await until(m.app, `● ${LEAD}`);
       await tick(); // the picker starts reading keys just after it first appears
       await press(m.app, "\u001b[B", "\r");
-      await waitFor(() => count(m.app, NOT_LEAD.replace("ollama:x", "llamacpp:x")) === 1);
+      await waitFor(() => count(m.app, NOT_LEAD.replace("ollama:x", "llamacpp:x⏎y")) === 1);
       expect([m.session.lead.id, count(m.app, "lead is now")]).toEqual([LEAD, 0]);
       await goesOn(m);
     });
 
     it("loop: a session picked in /resume whose saved lead is one opens in a wait, the window's lead staying", async () => {
-      const lead = Object.assign(new FakeProvider("a", [reply("noted")]), { id: "ollama:x" });
+      const lead = Object.assign(new FakeProvider("a", [reply("noted")]), { id: "ollama:x\ny" });
       const first = await mount([], { lead, save: true });
       await type(first.app, "another talk");
       await until(first.app, "noted");
@@ -25344,7 +25344,7 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await until(m.app, "another talk");
       await press(m.app, "\r");
       await until(m.app, "Resumed: another talk.");
-      await waitFor(() => count(m.app, NOT_LEAD) === 1);
+      await waitFor(() => count(m.app, NOT_LEAD.replace("ollama:x", "ollama:x⏎y")) === 1);
       expect([m.session.id, m.session.lead.id, count(m.app, "lead is now")]).toEqual([first.session.id, LEAD, 0]);
       await goesOn(m);
     });
