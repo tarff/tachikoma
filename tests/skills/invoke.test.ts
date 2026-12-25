@@ -164,6 +164,15 @@ describe("invoke, with nothing to run commands in", () => {
   });
 });
 
+// Release 13a plan-stage2c, piece 15a-2: a loop's round cannot open the skill's folder on the host, sandbox or not, so its
+// text has no line naming that; `${CLAUDE_SKILL_DIR}` is filled in as for anyone.
+it("invoke, run for a subagent, begins a skill's text without the folder's line, though its commands run on the host", async () => {
+  const s = setup(skillOf("---\nname: deploy\ndescription: Deploys\n---\nDeploy $ARGUMENTS from ${CLAUDE_SKILL_DIR}: !`git status`\n"));
+  const text = "Deploy staging from /skills/deploy: out of git status\n";
+  expect(await invoke({ ...s.i, invokedBy: "user", subagent: true })).toEqual({ text, taken: [], notes: [] });
+  expect(await invoke({ ...s.i, invokedBy: "user" })).toEqual({ text: FOLDER + text, taken: [], notes: [] });
+});
+
 describe("invoke, a fork skill", () => {
   const FORKED =
     "---\nname: deploy\ndescription: Deploys\ncontext: fork\ndisallowed-tools: [Write]\n---\n" +

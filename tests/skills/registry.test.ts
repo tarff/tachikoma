@@ -1,9 +1,16 @@
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { readPlace } from "../../src/skills/load.js";
 import { Registry, SUPERPOWERS, TACHIKOMA } from "../../src/skills/registry.js";
 import { tempDir } from "../helpers.js";
+
+// Release 13a piece 15a-2's holds: the reading of one skills folder, run as it is unless a test holds or fails it.
+vi.mock("../../src/skills/load.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/skills/load.js")>();
+  return { ...real, readPlace: vi.fn(real.readPlace) };
+});
 
 // The one registry of skills (release 10 plan, step 5): the three places, which skill wins a name (the design, "Two
 // skills with one name"), the other spellings (Q4: `project:name`, `superpowers:name`, the folder's name),
@@ -281,6 +288,49 @@ describe("Registry", () => {
     expect(r.model().map((s) => s.name)).toEqual(["fresh", "old"]);
     expect(r.menu().map((e) => e.name)).toEqual(["fresh", "old"]);
     expect(r.lookup("fresh")?.description).toBe("new");
+  });
+
+  // Release 13a plan-stage2c, piece 15a-2: the lead's `skill` tool reads the places again too, so two readings can meet.
+  it("keeps the later of two readings started one after the other, though the first is held up", async () => {
+    const m = await machine();
+    await m.put("home/.tachikoma/skills/one/SKILL.md", "description: before");
+    const r = await m.open();
+    const original = vi.mocked(readPlace).getMockImplementation()!;
+    onTestFinished(() => void vi.mocked(readPlace).mockImplementation(original));
+    let free!: () => void;
+    const freed = new Promise<void>((resolve) => (free = resolve));
+    // The first reading of the user's skills waits with what it found.
+    const found = new Promise<void>((resolve) => {
+      let held = false;
+      vi.mocked(readPlace).mockImplementation(async (...a) => {
+        const place = await original(...a);
+        if (held || a[1] !== "userSettings") return place;
+        held = true;
+        resolve();
+        await freed;
+        return place;
+      });
+    });
+    const first = r.read();
+    await found;
+    await m.put("home/.tachikoma/skills/one/SKILL.md", "description: after");
+    const second = r.read();
+    // Time enough for the second to end, were it not kept waiting: another registry's opening, begun after it, reads the
+    // same places and more.
+    expect((await m.open()).lookup("one")?.description).toBe("after");
+    free();
+    await Promise.all([first, second]);
+    expect(r.lookup("one")?.description).toBe("after");
+  });
+
+  it("reads again after a reading that failed, one already waiting too", async () => {
+    const m = await machine();
+    const r = await m.open();
+    await m.put("home/.tachikoma/skills/one/SKILL.md", "description: d");
+    vi.mocked(readPlace).mockRejectedValueOnce(new Error("disk"));
+    const ends = await Promise.allSettled([r.read(), r.read()]);
+    expect(ends).toEqual([{ status: "rejected", reason: new Error("disk") }, { status: "fulfilled", value: undefined }]);
+    expect(r.lookup("one")?.description).toBe("d");
   });
 
   it("loads the 19 built-in skills, the superpowers copy's 15 and Tachikoma's four, with no warning", async () => {

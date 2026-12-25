@@ -100,6 +100,8 @@ export class Registry {
   // The built-in and personal skills' names and folder names, lowercased: a project skill named one is listed as
   // `project:name` (read).
   private reserved = new Set<string>();
+  // The last reading started, done or failed.
+  private last: Promise<void> = Promise.resolve();
 
   private constructor(
     private readonly places: Places,
@@ -112,8 +114,15 @@ export class Registry {
     return r;
   }
 
-  // Reads the three places again, so a skill saved since is seen everywhere at once.
-  async read(): Promise<void> {
+  // Reads the three places again, so a skill saved since is seen everywhere at once. One reading after another, so an
+  // older one never replaces what a newer one found (release 13a plan-stage2c, piece 15a-2).
+  read(): Promise<void> {
+    const reading = this.last.then(() => this.readPlaces());
+    this.last = reading.catch(() => {});
+    return reading;
+  }
+
+  private async readPlaces(): Promise<void> {
     const lines: string[] = [];
     const builtIn: Skill[] = [];
     const ours = new Set<string>();

@@ -2779,11 +2779,11 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
   it("loop round skill: with the sandbox off, a skill without commands runs: its typed line, its text filled in, then the note", async () => {
     const worker = new FakeProvider("w", [reply("done")]);
     const w = await skilled({ worker });
-    const t = w.start(deploy("Deploy $0 to $1."), "app staging", { after: [{ type: "text", text: noteBefore("look at b.txt"), from: "note" }] });
+    const t = w.start(deploy("Deploy $0 to $1 from ${CLAUDE_SKILL_DIR}."), "app staging", { after: [{ type: "text", text: noteBefore("look at b.txt"), from: "note" }] });
     expect(await t.done).toEqual({ state: "done", text: "merged: done" });
     expect(worker.seen).toEqual([[{ role: "user", parts: [
       { type: "text", text: "/deploy app staging" },
-      { type: "text", text: "Base directory for this skill: /skills/deploy\n\nDeploy app to staging.\n", from: "skill" },
+      { type: "text", text: "Deploy app to staging from /skills/deploy.\n", from: "skill" },
       { type: "text", text: noteBefore("look at b.txt"), from: "note" },
     ] }]]);
     expect([t.round, w.said, w.asked, w.onHost]).toEqual([{}, [], [], []]);
@@ -2959,12 +2959,12 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     }
   });
 
-  // A hook of the event that keeps what it was sent and answers `answer`.
-  function hookOf(answer: object, event: Hook["event"] = "UserPromptExpansion") {
+  // A hook of the event, on the tools `names` or all, that keeps what it was sent and answers `answer`.
+  function hookOf(answer: object, event: Hook["event"] = "UserPromptExpansion", names?: string[]) {
     const own = tempDir("tachi-writers-round-skill-");
     const [script, sent] = [path.join(own, "hook.cjs"), path.join(own, "sent.jsonl")];
     writeFileSync(script, `const fs = require("node:fs"); const s = fs.readFileSync(0, "utf8"); fs.appendFileSync(${JSON.stringify(sent)}, s.trim() + "\\n"); process.stdout.write(${JSON.stringify(JSON.stringify(answer))});`);
-    const hooks: Hook[] = [{ event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
+    const hooks: Hook[] = [{ event, matcher: names ? { names } : { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
     return { hooks, got: () => (existsSync(sent) ? readFileSync(sent, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>) : []) };
   }
 
@@ -3050,7 +3050,6 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     return { ...w, atMerge, child, added: () => has(w.project) };
   }
   const ADD = callTool("c1", "write_file", { path: "new.txt", content: "hi" });
-  const FOLDER = "Base directory for this skill: /skills/deploy\n\n";
   const INTO_ROUND = "added it\n\nMerged 1 file from t2: new.txt (added).";
 
   it("loop round fork: with one task place, its writing subagent's change reaches the round's copy, and the project only by the round's merge", async () => {
@@ -3063,7 +3062,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect(w.child()).not.toHaveProperty("round");
     // The filled text is its whole task; the round then answers with its answer in the skill's place, before the note.
     expect(worker.seen.map((m) => m[0]!.parts)).toEqual([
-      ...[0, 1].map(() => [{ type: "text", text: `${FOLDER}Add new.txt.\n` }]),
+      ...[0, 1].map(() => [{ type: "text", text: "Add new.txt.\n" }]),
       [{ type: "text", text: "/deploy new.txt" }, { type: "text", text: INTO_ROUND, from: "skill" }, { type: "text", text: noteBefore("look at b.txt"), from: "note" }],
     ]);
     expect([w.tasks.free, w.asked, w.said, w.onHost, w.tasks.wakes(), w.tasks.take()]).toEqual([1, [], [], [], false, []]);
@@ -3448,5 +3447,52 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
       expect(r.got.map((g) => [g.tools.includes("skill_file"), g.named.includes("skill_file"), g.tools.includes("read_file")])).toEqual([[has, has, !has], [has, has, !has]]);
       expect([r.got[1]!.told, vi.mocked(skillFile).mock.calls.length, w.said]).toEqual([[told], has ? 1 : 0, []]);
     }
+  });
+
+  // Piece 15a-2, guards: the hooks' ordinary rules for the tool, under its own name, as they were from its first day.
+  // A round of the project's skill `deploy`, beside a skill `other`, whose model reads reference.md once: what the call
+  // gave, and the files the reader was asked for.
+  async function hooked(hooks: Hook[], more: Pick<Parameters<typeof skilled>[0], "mode" | "ask"> = {}) {
+    vi.mocked(skillFile).mockClear();
+    const r = recorder(READ, reply("done"));
+    const w = await skilled({ worker: r.worker, hooks, ...more });
+    for (const name of ["deploy", "other"]) skillIn(skillsOf(w.project), name, `${name}'s reference`);
+    expect(await w.start((await w.open()).lookup("deploy")!).done).toMatchObject({ state: "done" });
+    return { asked: w.asked, told: r.got[1]!.told, read: vi.mocked(skillFile).mock.calls.map((c) => c[1]) };
+  }
+  const before = (answer: object) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", ...answer } });
+
+  it("loop round skill file: a PreToolUse hook on skill_file blocks the read, and one on Skill or Read is not run for it", async () => {
+    const no = before({ permissionDecision: "deny", permissionDecisionReason: "not here" });
+    const [own, others] = [hookOf(no, "PreToolUse", ["skill_file"]), hookOf(no, "PreToolUse", ["Skill", "Read"])];
+    expect(await hooked(others.hooks)).toEqual({ asked: [], told: ["deploy's reference"], read: ["reference.md"] });
+    expect(await hooked([...own.hooks, ...others.hooks])).toEqual({ asked: [], told: ["not here"], read: [] });
+    expect(own.got()).toMatchObject([{ agent_id: "t1", tool_name: "skill_file", tool_input: { file: "reference.md" } }]);
+    expect(others.got()).toEqual([]);
+  });
+
+  it("loop round skill file: a hook's question about the read is put in the round's name, a no reading nothing; in never mode it is refused", async () => {
+    const hook = hookOf(before({ permissionDecision: "ask", permissionDecisionReason: "check it" }), "PreToolUse", ["skill_file"]);
+    const question = 'skill_file {"file":"reference.md"}';
+    for (const [mode, yes] of [["ask", false], ["ask", true], ["project", false], ["auto", false]] as const) {
+      const owners: (string | undefined)[] = [];
+      const w = await hooked(hook.hooks, { mode, ask: async (_s, _d, owner) => (owners.push(owner?.name), yes) });
+      expect(w).toEqual({ asked: [question], told: [yes ? "deploy's reference" : `The user declined: ${question}`], read: yes ? ["reference.md"] : [] });
+      expect(owners).toEqual(["t1 (loop round 1)"]);
+    }
+    const never = "Not allowed in never mode: a PreToolUse hook asked for this call to be approved (check it).";
+    expect(await hooked(hook.hooks, { mode: "never" })).toEqual({ asked: [], told: [never], read: [] });
+  });
+
+  it("loop round skill file: a hook's rewrite of file to another skill's is refused by the reader", async () => {
+    const hook = hookOf(before({ updatedInput: { file: "../other/SKILL.md" } }), "PreToolUse", ["skill_file"]);
+    const told = ["../other/SKILL.md is not inside the folder of the skill deploy."];
+    expect(await hooked(hook.hooks)).toEqual({ asked: [], told, read: ["../other/SKILL.md"] });
+  });
+
+  it("loop round skill file: a PostToolUse hook is given the finished read's answer", async () => {
+    const hook = hookOf({}, "PostToolUse", ["skill_file"]);
+    expect(await hooked(hook.hooks)).toEqual({ asked: [], told: ["deploy's reference"], read: ["reference.md"] });
+    expect(hook.got()).toMatchObject([{ agent_id: "t1", tool_name: "skill_file", tool_input: { file: "reference.md" }, tool_response: "deploy's reference" }]);
   });
 });

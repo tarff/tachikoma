@@ -16,7 +16,8 @@ import { type Chosen, type Choosing, turnModel } from "./models.js";
 // the call it returns is made, it only waits for a subagent, the tool call's when the model started the skill and the
 // turn's when the user typed it (release 12a plan, step 16; A14). No `executor`: no command may run, as in a loop's round
 // with the sandbox off, and a skill that has any is refused (release 13a plan-stage2c, D16). `subagent`: the skill runs in
-// a subagent of its caller's, that round, so its model's lines and question are in a subagent's words.
+// a subagent of its caller's, that round, so its model's lines and question are in a subagent's words, and its text begins
+// without the line naming its folder, which a round cannot open (piece 15a-2).
 export type Invoking = Omit<Expanding, "skill" | "executor"> & {
   skill: Skill;
   executor?: Executor;
@@ -80,10 +81,11 @@ const effortOf = (chosen: Chosen, otherwise: string) => (chosen.model ? (chosen.
 // Claude Code begins a skill's text, so the model can run the skill's scripts by their full paths (step 19b, the
 // user's choice after step 19). Before an inline skill's text, the model's call and a typed one alike, and a fork's
 // task; none before a file read with `file` (tools/skill.ts), which does not come here. In the sandbox the host's
-// folder is not there (sandbox/mounts.ts), so no line: `where` is "box" exactly when the sandbox is on (cli.tsx).
+// folder is not there (sandbox/mounts.ts), so no line: `where` is "box" exactly when the sandbox is on (cli.tsx). None in
+// a loop's round either (`subagent`), nor for the subagent its skill starts.
 async function expanded(i: Invoking): Promise<Expanded> {
   const r = await expand({ ...i, executor: i.executor! }); // none only for a skill without commands (invoke)
-  if ("refused" in r || i.where === "box") return r;
+  if ("refused" in r || i.where === "box" || i.subagent) return r;
   return { ...r, text: `Base directory for this skill: ${visible(i.skill.folder)}\n\n${r.text}` };
 }
 
