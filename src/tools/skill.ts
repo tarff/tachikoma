@@ -107,7 +107,8 @@ export const roundSkills = (launch: () => RoundLaunch): RoundSkill => (skill, ar
       timeout: DEFAULT_TIMEOUT,
       models: { lead: place.model, make, ...(unpriced && { unpriced }), picked: place.picked },
       subagent: true,
-      ...(ask && { ask: (question: string) => ask(question, place.owner) }),
+      // The window shows no owner's name with a question of this kind, so the question names the round itself.
+      ...(ask && { ask: (question: string) => ask(`${place.owner.id}: ${question}`, place.owner) }),
       ...(budget && { budget }),
     };
   });

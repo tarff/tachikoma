@@ -10,6 +10,7 @@ import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
 import type { ClaudeBox } from "../sandbox/claudeBox.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
+import { toolsTaken } from "../skills/disallowed.js";
 import type { Skill } from "../skills/load.js";
 import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
@@ -30,7 +31,7 @@ import { Bus, type ErrorEvent, type Events } from "./bus.js";
 import { LedgerBlocked } from "./loopLedger.js";
 import type { Own, Owner, PermissionGate } from "./permissions.js";
 import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
-import { type Ended, Session, truncate, truncateLeaving } from "./session.js";
+import { type Ended, Session, takes, truncate, truncateLeaving } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Part, type Provider, type Usage } from "./types.js";
 import { copyFor, dropCopy, finish, keptPlaces, type Kit, mergeCopy, type MergeInto, type WriterBox, type WriterCopy } from "./writer.js";
@@ -1108,8 +1109,13 @@ export class Tasks {
     const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : [])] : [];
     const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate(), ...looped] : [...kit.tools, ...shell]) : this.opts.tools;
     const memory = this.opts.tools.some((tool) => tool.spec.name === "memory_search");
+    // What a round's skill takes away from the round is not among the tools its prompt names, as it is not offered (D16); a
+    // fork skill takes it from its own subagent instead.
+    const s = round?.skill?.skill;
+    const away = s && s.context !== "fork" ? toolsTaken(s.name, s.disallowedTools).names : [];
+    const named = tools.map((tool) => tool.spec.name).filter((name) => !takes(away, name));
     const system = work && kit
-      ? [writerSubagentPrompt(at!, tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
+      ? [writerSubagentPrompt(at!, named, takenAway), kit.instructions].filter(Boolean).join("\n\n")
       : at && kit ? [subagentPrompt(at, memory), kit.instructions].filter(Boolean).join("\n\n")
       : this.opts.system;
     // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx),

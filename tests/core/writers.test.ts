@@ -2775,8 +2775,18 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect([t.round, w.ran, w.said]).toEqual([{ limit: "cost" }, [], []]);
   });
 
+  // A charge that was not reported stops nothing that runs, so only the check just before the command can refuse it.
+  it("loop round skill: a charge of unknown size while its command is asked about starts no command, told as the limit", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", budget, ask: async () => (budget.settle("unknown"), true) });
+    const t = w.start(deploy("!`echo one`"));
+    expect((await t.done).text.split("\n")[0]).toBe(subagentStopped("t1", "unknown"));
+    expect([t.round, w.ran, w.said, worker.seen]).toEqual([{ limit: "unknown" }, [], [], []]);
+  });
+
   // The skill's own model, of another provider than the round's, so it is asked about.
-  const QUESTION = "This skill runs on `openai:gpt-5.5`, which will be sent the skill's filled-in text and its commands' output, not the conversation. Go ahead";
+  const QUESTION = "t1: This skill runs on `openai:gpt-5.5`, which will be sent the skill's filled-in text and its commands' output, not the conversation. Go ahead";
   const OPUS = "anthropic:claude-opus-5-5";
   const GPT = "openai:gpt-5.5";
   const NO_PRICE = `${GPT} has no price, so the cost limit needs a time or request limit as well.`;
@@ -2790,6 +2800,14 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     other.answer("done");
     expect(await t.done).toMatchObject({ state: "done" });
     expect([questions, worker.asked.length, w.said, t.round]).toEqual([[QUESTION, "t1 (loop round 1)", "t1"], 0, [], {}]);
+  });
+
+  it("loop round skill: a hook's question about the switch to its model begins with the round's id too", async () => {
+    const hook = hookOf({ hookSpecificOutput: { hookEventName: "PreModelSwitch", permissionDecision: "ask", permissionDecisionReason: "is it dear?" } }, "PreModelSwitch");
+    const questions: string[] = [];
+    const w = await skilled({ worker: new FakeProvider("w", [reply("done")]), hooks: hook.hooks, launch: { make: () => new Held(GPT), ask: async (q) => (questions.push(q), questions.length === 1) } });
+    expect(await w.start(deploy("Deploy it.", `model: ${GPT}\n`)).done).toMatchObject({ state: "done" });
+    expect(questions).toEqual([QUESTION, `t1: A hook asks: is it dear? Switch to ${GPT}`]);
   });
 
   it("loop round skill: at a no to its model the round goes on with its own, the skill's line passed on once", async () => {
@@ -2808,6 +2826,31 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect(await w.start(skill).done).toMatchObject({ state: "done" });
     expect(offered.map((o) => [o.includes("read_file"), o.includes("report_stuck"), o.includes("write_file")])).toEqual([[true, true, false], [true, true, false]]);
     expect(w.said).toEqual(['t1: /deploy takes the whole write_file tool away for "Write(docs/*)": Tachikoma cannot take away part of a tool.']);
+  });
+
+  it("loop round skill: the round's instructions name the tools it really has, without those its skill takes away", async () => {
+    const names = "read_file, find_files, search_files, write_file, edit_file, delegate and report_stuck";
+    for (const [front, named] of [
+      ["", names],
+      ["disallowed-tools: [Write, Edit]\n", "read_file, find_files, search_files, delegate and report_stuck"],
+      ['disallowed-tools: ["write*"]\n', names.replace("write_file, ", "")],
+    ] as const) {
+      const systems: string[] = [];
+      const worker: Provider = { id: "fake:w", complete: async (r) => (systems.push(r.system), reply("done")) };
+      const w = await skilled({ worker });
+      expect(await w.start(deploy("Deploy it.", front)).done).toMatchObject({ state: "done" });
+      expect(systems.map((s) => s.split("\n").find((l) => l.startsWith("Your tools include ")))).toEqual([`Your tools include ${named}. Call them directly.`]);
+    }
+  });
+
+  it("loop round skill: its session's grey notes come with the round's id, and a round without a skill passes none on", async () => {
+    for (const skill of [true, false]) {
+      const worker: Provider = { id: "fake:w", complete: async (r) => (r.leftOut?.(1, "the limit"), reply("done")) };
+      const w = await skilled({ worker });
+      const t = skill ? w.start(deploy("Deploy it.")) : w.tasks.start("/deploy", { description: "loop round 1", background: true, writes: true, round: {} });
+      expect(await t.done).toMatchObject({ state: "done" });
+      expect(w.said).toEqual(skill ? ["t1: 1 picture was left out of this request to fit the limit."] : []);
+    }
   });
 
   // A hook of the event that keeps what it was sent and answers `answer`.
