@@ -37,6 +37,7 @@ export interface Skill {
   body: string;
   source: Source;
   folder: string;
+  folderId: string; // the folder's identity on disk (walk.ts), by which files.ts knows it again
 }
 
 export interface Loaded {
@@ -71,8 +72,9 @@ export const skipped = (folder: string, why: string) => `Skipped the skill in ${
 const READERS = ["Explore", "Plan"];
 export const writes = (skill: Pick<Skill, "agent">) => skill.agent === undefined || skill.agent === "general-purpose";
 
-// The skill in `folder` whose SKILL.md holds `text`.
-export function skillFrom(text: string, folder: string, source: Source): Loaded {
+// The skill in `folder` whose SKILL.md holds `text`. `folderId`: the folder's identity as the walk found it; left out,
+// it is no folder's, so none of the skill's files is read (files.ts).
+export function skillFrom(text: string, folder: string, source: Source, folderId = ""): Loaded {
   const f = readFrontmatter(text);
   const dir = path.basename(folder);
   const name = f.fields.name ?? dir;
@@ -127,6 +129,7 @@ export function skillFrom(text: string, folder: string, source: Source): Loaded 
     body: f.body,
     source,
     folder,
+    folderId,
   };
   return { skill, lines };
 }
@@ -158,7 +161,7 @@ export async function readPlace(dir: string, source: Source): Promise<{ skills: 
       else if (w.entry === "link") out.lines.push(skipped(folder, `its SKILL.md is a link, and ${NO_LINKS}`));
       else if (w.entry !== "file" || w.rest.length > 0) out.lines.push(skipped(folder, "its SKILL.md is not a file"));
       else {
-        const loaded = skillFrom(await readFile(w.at, "utf8"), folder, source);
+        const loaded = skillFrom(await readFile(w.at, "utf8"), folder, source, w.passed.at(-1)!.id);
         if (loaded.skill) out.skills.push(loaded.skill);
         out.lines.push(...loaded.lines);
       }
