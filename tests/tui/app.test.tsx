@@ -23792,6 +23792,96 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     });
   });
 
+  // Piece 13 (D15): a change of model is judged by the limits as it is made. The words are written out here, as the user
+  // approved them (W56, W57). A paid lead and worker, a dollar limit unless `limits` say otherwise.
+  describe("a change to a model on this computer", () => {
+    const BARE = '/loop --until "npm test" fix it';
+    const NOT_LEAD = "ollama:x was not made the lead: it runs on this computer and costs nothing, and the running loop's only limit is the cost limit. Set another limit first, or /loop stop.";
+    const said = (app: ReturnType<typeof render>, text: string) => plain(app).replace(/\s+/g, " ").split(text).length - 1;
+    async function looping(o: Parameters<typeof mount>[1] = {}, line = BARE, limits: { time?: number; cost?: number } = { cost: UNITS_PER_DOLLAR }) {
+      const budget = new Budget({ limits });
+      const { started, executor } = checks();
+      const lead = new Held("openrouter:lead/model");
+      const m = await mount([], { lead, worker: new Held("openrouter:some/model"), makeLead: (spec) => new Held(spec), ...o, budget, executor });
+      await type(m.app, line);
+      await until(m.app, "Working");
+      return { ...m, lead, budget, started };
+    }
+
+    it("loop: /lead typed during its turn is refused before the check, the lead staying, and the loop goes on", async () => {
+      const { app, session, lead, started } = await looping();
+      await press(app, "/lead ollama:x", "\r");
+      await tick();
+      expect(said(app, "was not made the lead")).toBe(0); // it waits for the turn's end
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      expect([said(app, NOT_LEAD), said(app, "lead is now"), session.lead]).toEqual([1, 0, lead]);
+      started[0]!.end(1);
+      await waitFor(() => lead.asked.length === 2);
+      lead.answer("again");
+      await waitFor(() => started.length === 2);
+      started[1]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it("loop: /lead typed during a check that then passes makes it the lead, as the loop is over", async () => {
+      const { app, session, lead, started } = await looping();
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      await press(app, "/lead ollama:x", "\r");
+      started[0]!.end(0);
+      await until(app, "lead is now ollama:x");
+      expect(plain(app).indexOf(PASSED)).toBeLessThan(plain(app).indexOf("lead is now"));
+      expect([said(app, "was not made the lead"), session.lead.id]).toEqual([0, "ollama:x"]);
+    });
+
+    it("loop: a pick from the model list, opened before the check, is refused, and the check then runs", async () => {
+      const models: ModelGroup[] = [{ provider: "openrouter", models: ["lead/model"] }, { provider: "ollama", models: ["x"] }];
+      const { app, session, lead, started } = await looping({ models });
+      await press(app, "/model", "\r");
+      lead.answer("tried");
+      await until(app, "● openrouter:lead/model");
+      await tick(); // the picker starts reading keys just after it first appears
+      expect(started).toHaveLength(0);
+      await press(app, "\u001b[B", "\r");
+      await waitFor(() => started.length === 1);
+      expect([said(app, NOT_LEAD), said(app, "lead is now"), session.lead]).toEqual([1, 0, lead]);
+      started[0]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it.each([
+      ["a rounds limit of its own", LINE, { cost: UNITS_PER_DOLLAR }],
+      ["a time limit as well", BARE, { cost: UNITS_PER_DOLLAR, time: 3_600_000 }],
+    ])("loop: with %s /lead makes it the lead, and the next round is sent to it", async (_name, line, limits) => {
+      const local = new Held("ollama:x");
+      const { app, session, lead, started } = await looping({ makeLead: () => local }, line, limits);
+      await press(app, "/lead ollama:x", "\r");
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      expect([said(app, "lead is now ollama:x"), said(app, "was not made the lead"), session.lead]).toEqual([1, 0, local]);
+      started[0]!.end(1);
+      await waitFor(() => local.asked.length === 1);
+      expect(lead.asked).toHaveLength(1);
+    });
+
+    it("loop: the settings file's fallback and worker are refused at once, and its lead is taken after the loop, unrefused", async () => {
+      const home = tempDir("tachi-home-");
+      mkdirSync(settingsDir(home), { recursive: true });
+      const { app, session, tasks, lead, started } = await looping({ home, live: { loaded: { settings: {}, warnings: [] }, given: {} } });
+      writeFileSync(path.join(settingsDir(home), "settings.json"), JSON.stringify({ lead: "ollama:l", fallback: "ollama:f", worker: "ollama:w" }));
+      await waitFor(() => said(app, "and the running loop's only limit is the cost limit; it stays openrouter:some/model.") === 1);
+      expect([session.fallback, tasks.worker.id]).toEqual([undefined, "openrouter:some/model"]);
+      lead.answer("tried");
+      await waitFor(() => started.length === 1);
+      expect([session.lead, said(app, '"lead"')]).toEqual([lead, 0]);
+      started[0]!.end(0);
+      await until(app, "lead is now ollama:l (from settings.json)");
+      expect(plain(app).indexOf(PASSED)).toBeLessThan(plain(app).indexOf("lead is now"));
+      expect([said(app, '"lead"'), session.lead.id]).toEqual([0, "ollama:l"]);
+    });
+  });
+
   // Piece 7 (its D7, D18 and N10; answers.md item 382): what is typed that the window reads at once while a loop runs, and
   // the window left in the middle of one.
   describe("shown, stopped and left at once", () => {
@@ -24428,7 +24518,7 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     madeLoops.clock = undefined;
     // How many subagents have been started: at once at a round's start, where its model is asked only once its copy is made.
     const start = vi.spyOn(m.tasks, "start");
-    return { ...m, held, worker, clock, budget, loops: madeLoops.last, started: () => start.mock.calls.length };
+    return { ...m, held, worker, clock, budget, paid, loops: madeLoops.last, started: () => start.mock.calls.length };
   }
   // The same with a loop typed, its first round's model asked.
   async function looping(o: Parameters<typeof windowed>[0] = {}, line = LINE) {
@@ -24450,7 +24540,7 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
   const WRITE = () => callTool("w1", "write_file", { path: "new.txt", content: "hi\n" });
 
   // A round whose merge is being written, and goes on once `free` is called.
-  async function merging(o: Parameters<typeof windowed>[0] = {}) {
+  async function merging(o: Parameters<typeof windowed>[0] = {}, line = LINE) {
     const fn = vi.mocked(writeMerge);
     const real = fn.getMockImplementation()!;
     onTestFinished(() => void fn.mockImplementation(real));
@@ -24459,7 +24549,7 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await new Promise<void>((r) => (free = r));
       return real(...a);
     });
-    const m = await looping(o);
+    const m = await looping(o, line);
     m.worker.answer({ ...WRITE(), cost: 0.01 });
     await soon(() => m.worker.asked.length === 2);
     m.worker.answer({ ...reply("wrote it"), cost: 0.01 });
@@ -25185,6 +25275,169 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await settled();
       expect([m.worker.asked.length, m.started()]).toEqual([asked, 1]);
       if (at !== "wait") await notMerged(m);
+    });
+  });
+
+  // Piece 13 (D15), as in the until-done loop's group: the words are written out as the user approved them (W56, W57). A
+  // timer loop does not hold the window, so each change is made, or refused, at once.
+  describe("a change to a model on this computer", () => {
+    const BARE = "/loop --every 30m look for issues"; // with the dollar limit alone
+    const WHY = "runs on this computer and costs nothing, and the running loop's only limit is the cost limit";
+    const NOT_LEAD = `ollama:x was not made the lead: it ${WHY}. Set another limit first, or /loop stop.`;
+    const LEAD = "openrouter:lead/model";
+    const flat = (app: ReturnType<typeof render>) => plain(app).replace(/\s+/g, " ");
+    const count = (app: ReturnType<typeof render>, text: string) => flat(app).split(text).length - 1;
+    const dollars = (more: { time?: number; requests?: number } = {}) => ({
+      budget: new Budget({ limits: { cost: UNITS_PER_DOLLAR, ...more } }),
+      makeLead: (spec: string): Provider => new Held(spec),
+    });
+    // A home whose settings file the window watches, and what writes it.
+    function watched() {
+      const home = tempDir("tachi-home-");
+      mkdirSync(settingsDir(home), { recursive: true });
+      const write = (s: Settings) => writeFileSync(path.join(settingsDir(home), "settings.json"), JSON.stringify(s));
+      return { opts: { home, live: { loaded: { settings: {}, warnings: [] }, given: {} } }, write };
+    }
+    // The next round comes, asked of the same model as the first.
+    const goesOn = async (m: Awaited<ReturnType<typeof waiting>>) => {
+      m.clock.move(HALF_HOUR);
+      await soon(() => m.worker.asked.length === 2);
+      expect(m.loops.running?.round).toBe(2);
+    };
+
+    it("loop: /lead is refused in a round and in a wait, in red and before any hook, the lead staying and the loop going on", async () => {
+      const runs = switchRuns();
+      await inColour(1, async () => {
+        const m = await looping({ ...dollars(), hooks: [switchHook()] }, BARE);
+        await type(m.app, "/lead ollama:x");
+        await waitFor(() => count(m.app, NOT_LEAD) === 1);
+        expect(m.app.lastFrame()).toContain("\u001b[31mollama:x was not made the lead: it runs on this computer");
+        m.worker.answer({ ...reply("looked around"), cost: 0.01 });
+        await until(m.app, "Waiting: round 2 starts at");
+        await type(m.app, "/lead ollama:x");
+        await waitFor(() => count(m.app, NOT_LEAD) === 2);
+        expect([m.session.lead.id, count(m.app, "lead is now"), runs]).toEqual([LEAD, 0, []]);
+        await goesOn(m);
+      });
+    });
+
+    it("loop: a pick from the model list is refused in a wait", async () => {
+      const models: ModelGroup[] = [{ provider: "openrouter", models: ["lead/model"] }, { provider: "llamacpp", models: ["x"] }];
+      const m = await waiting({ ...dollars(), models }, BARE);
+      await type(m.app, "/model");
+      await until(m.app, `● ${LEAD}`);
+      await tick(); // the picker starts reading keys just after it first appears
+      await press(m.app, "\u001b[B", "\r");
+      await waitFor(() => count(m.app, NOT_LEAD.replace("ollama:x", "llamacpp:x")) === 1);
+      expect([m.session.lead.id, count(m.app, "lead is now")]).toEqual([LEAD, 0]);
+      await goesOn(m);
+    });
+
+    it("loop: a session picked in /resume whose saved lead is one opens in a wait, the window's lead staying", async () => {
+      const lead = Object.assign(new FakeProvider("a", [reply("noted")]), { id: "ollama:x" });
+      const first = await mount([], { lead, save: true });
+      await type(first.app, "another talk");
+      await until(first.app, "noted");
+      first.app.unmount();
+      const m = await waiting({ ...dollars(), save: true, sessions: first.sessions }, BARE);
+      await type(m.app, "/resume");
+      await until(m.app, "another talk");
+      await press(m.app, "\r");
+      await until(m.app, "Resumed: another talk.");
+      await waitFor(() => count(m.app, NOT_LEAD) === 1);
+      expect([m.session.id, m.session.lead.id, count(m.app, "lead is now")]).toEqual([first.session.id, LEAD, 0]);
+      await goesOn(m);
+    });
+
+    it("loop: the settings file's lead, fallback and worker are refused in a wait, in red, each staying as it was", async () => {
+      const { opts, write } = watched();
+      await inColour(1, async () => {
+        const m = await waiting({ ...dollars(), ...opts }, BARE);
+        write({ lead: "ollama:l", fallback: "ollama:f", worker: "ollama:w" });
+        for (const [entry, id, was] of [["lead", "ollama:l", LEAD], ["fallback", "ollama:f", "off"], ["worker", "ollama:w", "openrouter:some/model"]]) {
+          await waitFor(() => count(m.app, `settings.json: "${entry}": ${id} ${WHY}; it stays ${was}.`) === 1);
+          expect(m.app.lastFrame()).toContain(`\u001b[31msettings.json: "${entry}": ${id} runs on this computer`);
+        }
+        expect([m.session.lead.id, m.session.fallback, m.tasks.worker.id, count(m.app, "is now")]).toEqual([LEAD, undefined, "openrouter:some/model", 0]);
+        await goesOn(m);
+      });
+    });
+
+    it("loop: the settings file's worker is refused where the subagents run on the lead's model, which stays", async () => {
+      const { opts, write } = watched();
+      const m = await windowed({ ...dollars(), ...opts });
+      m.tasks.setWorker(() => m.session.lead); // as cli.tsx gives it with no worker
+      await type(m.app, BARE);
+      await soon(() => m.held.asked.length === 1);
+      write({ worker: "ollama:w\nx" });
+      await waitFor(() => count(m.app, `settings.json: "worker": ollama:w⏎x ${WHY}; it stays the lead's model.`) === 1);
+      expect(m.tasks.worker).toBe(m.session.lead);
+    });
+
+    it.each([
+      ["a time limit", dollars({ time: 3_600_000 }), BARE],
+      ["a request limit", dollars({ requests: 9 }), BARE],
+      ["a rounds limit", dollars(), LINE],
+      ["no loop", dollars(), undefined],
+    ])("loop: with %s, /lead and the settings file's fallback and worker are taken", async (_name, o, line) => {
+      const { opts, write } = watched();
+      const m = await (line ? waiting({ ...o, ...opts }, line) : windowed({ ...o, ...opts }));
+      await type(m.app, "/lead ollama:x");
+      await until(m.app, "lead is now ollama:x");
+      write({ fallback: "ollama:f", worker: "ollama:w" });
+      await until(m.app, "fallback is now ollama:f (from settings.json)");
+      await until(m.app, "worker is now ollama:w (from settings.json)");
+      expect([m.session.lead.id, m.session.fallback?.id, m.tasks.worker.id, count(m.app, "only limit")]).toEqual(["ollama:x", "ollama:f", "ollama:w", 0]);
+    });
+
+    it("loop: after /loop stop /lead makes it the lead, also while the stopped round's merge is still being written", async () => {
+      const m = await merging({ ...dollars(), mode: "project" }, BARE);
+      await type(m.app, "/lead ollama:x");
+      await waitFor(() => count(m.app, NOT_LEAD) === 1);
+      await type(m.app, "/loop stop");
+      expect(m.loops.running).toBeDefined();
+      await type(m.app, "/lead ollama:x");
+      await until(m.app, "lead is now ollama:x");
+      m.free();
+      await until(m.app, ENDED);
+      expect([m.session.lead.id, count(m.app, NOT_LEAD)]).toEqual(["ollama:x", 1]);
+    });
+
+    it("loop: another paid model is taken with the dollar limit alone, and one with no price is refused as before", async () => {
+      const m = await waiting(dollars(), BARE);
+      await type(m.app, "/lead chatgpt:y");
+      await waitFor(() => count(m.app, "chatgpt:y was not made the lead: it has no price, so the cost limit needs a time or request limit as well") === 1);
+      await type(m.app, "/lead openrouter:other/model");
+      await until(m.app, "lead is now openrouter:other/model");
+      expect(count(m.app, "only limit")).toBe(0);
+    });
+
+    it("loop: once one is the lead beside a time limit, that limit can no longer go, and the cost limit can", async () => {
+      const o = dollars({ time: 3_600_000 });
+      const m = await waiting(o, BARE);
+      await type(m.app, "/lead ollama:x");
+      await until(m.app, "lead is now ollama:x");
+      await type(m.app, "/budget time off");
+      await waitFor(() => count(m.app, "The time limit was not removed: the running loop would be left with the cost limit alone, which never runs out on ollama:x, a model on this computer. Set another limit first, or /loop stop.") === 1);
+      await type(m.app, "/budget cost off");
+      await until(m.app, "Cost limit removed.");
+      expect([o.budget.snapshot().time.max, o.budget.snapshot().cost.max]).toEqual([3_600_000, undefined]);
+    });
+
+    // No refusal covers a skill's own model: the round's first request, known to cost nothing, ends the loop (W22).
+    it("loop: a round's skill with such a model of its own ends the loop at its first request", async () => {
+      const { home } = skillHome("fixer", "Fix it.", "model: ollama:s\n");
+      const local = new Held("ollama:s");
+      let paid!: Awaited<ReturnType<typeof windowed>>["paid"];
+      const m = await windowed({ ...dollars(), makeLead: () => paid(local), skills: { home } });
+      paid = m.paid;
+      await type(m.app, "/loop --every 30m /fixer");
+      await soon(() => flat(m.app).includes("This skill runs on `ollama:s`"));
+      await press(m.app, "y");
+      await soon(() => local.asked.length === 1);
+      local.answer("fixed");
+      await until(m.app, "The loop ended: a request cost $0.00");
+      expect([m.loops.running, m.worker.asked.length, m.started()]).toEqual([undefined, 0, 1]);
     });
   });
 });
