@@ -159,7 +159,7 @@ import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "./tools/index.js";
 import { nextWaitTool, reportStuckTool } from "./tools/loop.js";
 import { memoryTools } from "./tools/memory.js";
 import { searchCodeTool } from "./tools/searchCode.js";
-import { roundSkills, skillTool } from "./tools/skill.js";
+import { roundSkills, skillFileTool, skillTool } from "./tools/skill.js";
 import { todoTool } from "./tools/todo.js";
 import { MEMORY_WORDS, NAMES } from "./tui/app/constants.js";
 import { Clipboard, runTool, systemTool } from "./tui/clipboard.js";
@@ -1417,6 +1417,8 @@ const tasks: Tasks = new Tasks({
     ...(interactive && { ask: (question: string, owner: Owner) => ask(question, undefined, owner, true) }),
     budget,
   })),
+  // And reads that skill's other files (piece 15a-1), by the registry opened below, read at each call.
+  skillFile: skillFileTool(() => registry.kept),
 });
 // The launch's stopper (release 12a plan, step 18): at a hard stop the budget stops every subagent and background
 // command through Tasks, each recorded with the limit (W31, W32). The promise of that stop is kept here, undefined until

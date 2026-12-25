@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, vi } from "vitest";
 import { z } from "zod";
@@ -30,13 +30,15 @@ import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { checkMerge, type MergePlan, type Planned, type Written, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keep, keptCopies, recoverWriters, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
+import { skillFile } from "../../src/skills/files.js";
 import { type Skill, skillFrom } from "../../src/skills/load.js";
+import { Registry } from "../../src/skills/registry.js";
 import { shellTools } from "../../src/tools/commands.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { nextWaitTool, reportStuckTool } from "../../src/tools/loop.js";
-import { roundSkills } from "../../src/tools/skill.js";
+import { roundSkills, skillFileTool } from "../../src/tools/skill.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, standInRun, tempContext, tempDir } from "../helpers.js";
 
@@ -50,6 +52,12 @@ vi.mock("../../src/auth/lock.js", async (importOriginal) => {
 vi.mock("../../src/sandbox/merge.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/sandbox/merge.js")>();
   return { ...real, checkMerge: vi.fn(real.checkMerge), writeMerge: vi.fn(real.writeMerge) };
+});
+
+// Release 13a piece 15a-1's spy: the reader of a skill's own files, run as it is, so a test can say that none was read.
+vi.mock("../../src/skills/files.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/skills/files.js")>();
+  return { ...real, skillFile: vi.fn(real.skillFile) };
 });
 
 // Release 12b plan, step 21: the merge's check under the lock (checkMerge's second call: the first is the check before
@@ -125,6 +133,7 @@ async function world(o: {
   box?: (project: string) => BoxKit;
   executor?: Executor; // the lead's
   roundSkill?: TasksOptions["roundSkill"];
+  skillFile?: TasksOptions["skillFile"];
   max?: number; // --max-tasks
 }) {
   const top = privateTemp("tachi-writers-");
@@ -173,6 +182,7 @@ async function world(o: {
       ctx: { root: project, executor: o.executor ?? new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
       ...(o.kit === false ? {} : { kit }),
       ...(o.roundSkill ? { roundSkill: o.roundSkill } : {}),
+      ...(o.skillFile ? { skillFile: o.skillFile } : {}),
       ...(o.budget ? { budget: o.budget } : {}),
       ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, null) } : {}),
       ...(o.transcript ? { transcript: o.transcript } : {}),
@@ -2721,7 +2731,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
   // `onHost` what the lead's own runner was given. `add <file>` writes that file in the round's copy, `serve` runs until it
   // is stopped, anything else ends at once with `out of <command>`; `boxes`, the writers' whose boxes were started.
   // `launch`: more of what the launch gives a skill.
-  async function skilled(o: Omit<Parameters<typeof world>[0], "box" | "executor" | "roundSkill"> & { sandbox?: "off" | "box"; launch?: Partial<ReturnType<Parameters<typeof roundSkills>[0]>> }) {
+  async function skilled(o: Omit<Parameters<typeof world>[0], "box" | "executor" | "roundSkill" | "skillFile"> & { sandbox?: "off" | "box"; launch?: Partial<ReturnType<Parameters<typeof roundSkills>[0]>> }) {
     const ran: { command: string; cwd: string }[] = [];
     const onHost: string[] = [];
     const stops: string[] = [];
@@ -2752,13 +2762,18 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const executor: Executor = { exec: never, start: (command) => (onHost.push(command), standInRun(Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }))) };
     const { sandbox = "off", launch: more, ...rest } = o;
     const roundSkill = roundSkills(() => ({ sessionId: "s1", make: () => never() as never, ...(o.budget ? { budget: o.budget } : {}), ...more }));
-    const w = await world({ ...rest, executor, roundSkill, ...(sandbox === "box" ? { box } : {}) });
+    // The launch's registry, opened by a test that reads a skill's files, once its skills are there: over the project, a
+    // home of the test's and its built-in skills' folder. The launch opens it after it made the tasks too (cli.tsx).
+    let registry: Registry;
+    const open = async (home = tempDir("tachi-writers-home-"), builtIn: string[] = []) => (registry = await Registry.open({ home, root: w.project, commands: [], builtIn }));
+    const skillFile = skillFileTool(() => registry.kept);
+    const w = await world({ ...rest, executor, roundSkill, skillFile, ...(sandbox === "box" ? { box } : {}) });
     const said: string[] = [];
     w.bus.on("note", (line) => void said.push(line));
     w.bus.on("hook-note", (line) => void said.push(line));
     const start = (skill: Skill, args = "", round: Omit<LoopRound, "skill"> = {}) =>
       w.tasks.start(`/deploy${args && ` ${args}`}`, { description: "loop round 1", background: true, writes: true, round: { ...round, skill: { skill, args } } });
-    return { ...w, ran, onHost, stops, boxes, said, start };
+    return { ...w, ran, onHost, stops, boxes, said, start, open };
   }
 
   it("loop round skill: with the sandbox off, a skill without commands runs: its typed line, its text filled in, then the note", async () => {
@@ -2920,10 +2935,10 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
   });
 
   it("loop round skill: the round's instructions name the tools it really has, without those its skill takes away", async () => {
-    const names = "read_file, find_files, search_files, write_file, edit_file, delegate and report_stuck";
+    const names = "read_file, find_files, search_files, write_file, edit_file, delegate, report_stuck and skill_file";
     for (const [front, named] of [
       ["", names],
-      ["disallowed-tools: [Write, Edit]\n", "read_file, find_files, search_files, delegate and report_stuck"],
+      ["disallowed-tools: [Write, Edit]\n", "read_file, find_files, search_files, delegate, report_stuck and skill_file"],
       ['disallowed-tools: ["write*"]\n', names.replace("write_file, ", "")],
     ] as const) {
       const systems: string[] = [];
@@ -3089,7 +3104,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect(await w.start(fork("Deploy it.", 'disallowed-tools: [Edit, "Write(docs/*)"]\n')).done).toMatchObject({ state: "done" });
     expect(seen).toEqual([
       { tools: ["read_file", "find_files", "search_files"], named: "Your tools include read_file, find_files and search_files. Call them directly." },
-      { tools: [...NAMES, "delegate", "report_stuck"], named: `Your tools include ${NAMES.join(", ")}, delegate and report_stuck. Call them directly.` },
+      { tools: [...NAMES, "delegate", "report_stuck", "skill_file"], named: `Your tools include ${NAMES.join(", ")}, delegate, report_stuck and skill_file. Call them directly.` },
     ]);
     expect(w.said).toEqual(['t1: /deploy takes the whole write_file tool away for "Write(docs/*)": Tachikoma cannot take away part of a tool.']);
   });
@@ -3285,5 +3300,153 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     worker.answer("done");
     await t.done;
     expect([w.boxes, w.onHost, w.asked, w.said]).toEqual([["t1", "t2"], [], [], []]);
+  });
+
+  // Piece 15a-1: a round reads the other files of the skill it was given with skill_file (tools/skill.ts, skillFileTool),
+  // here skills a real registry loaded from folders on the disk, read by the real reader.
+  // A skill in the skills folder `place`, its folder's name its name, with a reference.md holding `ref`.
+  function skillIn(place: string, name: string, ref: string, front = "") {
+    const folder = path.join(place, name);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Deploys\n${front}---\nSee reference.md.\n`);
+    writeFileSync(path.join(folder, "reference.md"), ref);
+    return folder;
+  }
+  const skillsOf = (base: string) => path.join(base, ".tachikoma", "skills");
+  const READ = callTool("r1", "skill_file", { file: "reference.md" });
+  // The answers each of a subagent's calls was given.
+  const given = (messages: Message[]) => messages.flatMap((m) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : [])));
+  // A model that gives `answers` in turn, and what each of its requests offered and named as tools, and was told of the calls.
+  function recorder(...answers: Turn[]) {
+    const got: { tools: string[]; named: string; told: string[] }[] = [];
+    const worker: Provider = {
+      id: "fake:w",
+      complete: async (r) => {
+        got.push({ tools: r.tools.map((s) => s.name), named: r.system.split("\n").find((l) => l.startsWith("Your tools include ")) ?? "", told: given(r.messages) });
+        return answers.shift()!;
+      },
+    };
+    return { worker, got };
+  }
+  // A model whose every subagent calls skill_file once, then ends; `before` is waited for before its call.
+  const reader = (before?: () => Promise<void>): Provider => ({
+    id: "fake:w",
+    complete: async (r) => {
+      if (given(r.messages).length) return reply("done");
+      await before?.();
+      return READ;
+    },
+  });
+
+  it.each(["off", "box"] as const)("loop round skill file: with the sandbox %s, a round reads its skill's reference.md, no question asked, nothing of the skill in its copy", async (sandbox) => {
+    const r = recorder(READ, reply("done"));
+    const all = (dir: string) => (readdirSync(dir, { recursive: true }) as string[]).map((f) => f.split(path.sep).join("/")).sort();
+    let copied: string[] = [];
+    const w = await skilled({ worker: r.worker, sandbox, merge: async (copy, answer) => ((copied = all(copy.work)), { text: answer, keep: false }) });
+    skillIn(skillsOf(w.project), "deploy", "the skill's reference");
+    const before = all(w.project);
+    const t = w.start((await w.open()).lookup("deploy")!);
+    expect(await t.done).toEqual({ state: "done", text: "done" });
+    expect(r.got.map((g) => [g.tools.at(-1), g.tools.filter((n) => n === "skill_file").length, g.named.endsWith(", report_stuck and skill_file. Call them directly.")])).toEqual([["skill_file", 1, true], ["skill_file", 1, true]]);
+    expect(r.got[1]!.told).toEqual(["the skill's reference"]);
+    expect([copied, all(w.project)]).toEqual([["a.txt", "sub", "sub/b.txt"], before]);
+    expect([w.asked, w.judged, w.said, w.ran, w.onHost]).toEqual([[], [], [], [], []]);
+  });
+
+  it("loop round skill file: no other subagent has it: a round without a skill, a writer, a reader, one its round starts; a call by name reads nothing", async () => {
+    vi.mocked(skillFile).mockClear();
+    const how = { description: "d", background: true };
+    for (const more of [{ writes: true as const, round: {} }, { writes: true as const }, {}]) {
+      const r = recorder(READ, reply("done"));
+      const w = await skilled({ worker: r.worker });
+      skillIn(skillsOf(w.project), "deploy", "the skill's reference");
+      await w.open();
+      expect(await w.tasks.start("/deploy", { ...how, ...more }).done).toMatchObject({ state: "done" });
+      expect(r.got.map((g) => g.tools.includes("skill_file") || g.named.includes("skill_file"))).toEqual([false, false]);
+      expect(r.got[1]!.told).toEqual(["Unknown tool: skill_file"]);
+    }
+    for (const write of [true, false]) {
+      const r = recorder(callTool("d1", "delegate", { description: "part", task: "do a part", write }), READ, reply("the part"), reply("done"));
+      const w = await skilled({ worker: r.worker });
+      skillIn(skillsOf(w.project), "deploy", "the skill's reference");
+      expect(await w.start((await w.open()).lookup("deploy")!).done).toMatchObject({ state: "done" });
+      expect(r.got.map((g) => g.tools.includes("skill_file"))).toEqual([true, false, false, true]);
+      expect(r.got[2]!.told).toEqual(["Unknown tool: skill_file"]);
+    }
+    expect(skillFile).not.toHaveBeenCalled();
+  });
+
+  it("loop round skill file: two rounds at once, each with its own skill, read each its own reference.md", async () => {
+    let here = 0;
+    let both!: () => void;
+    const together = new Promise<void>((resolve) => (both = resolve));
+    const w = await skilled({ worker: reader(async () => (++here === 2 && both(), together)) });
+    for (const name of ["one", "two"]) skillIn(skillsOf(w.project), name, `${name}'s reference`);
+    const registry = await w.open();
+    const rounds = ["one", "two"].map((name) => w.start(registry.lookup(name)!));
+    for (const t of rounds) expect(await t.done).toMatchObject({ state: "done" });
+    expect(rounds.map((t) => given(t.messages))).toEqual([["one's reference"], ["two's reference"]]);
+  });
+
+  it("loop round skill file: a built-in, a user's and a project's skill are read each from its own place, one listed as project: too", async () => {
+    const [home, builtIn] = [tempDir("tachi-writers-home-"), tempDir("tachi-writers-builtin-")];
+    const inCopy: boolean[] = [];
+    const w = await skilled({ worker: reader(), merge: async (copy, answer) => (inCopy.push(existsSync(path.join(copy.work, ".tachikoma"))), { text: answer, keep: false }) });
+    skillIn(builtIn, "shipped", "the built-in's");
+    skillIn(skillsOf(home), "mine", "the user's");
+    skillIn(skillsOf(home), "both", "the user's of both");
+    skillIn(skillsOf(w.project), "ours", "the project's");
+    skillIn(skillsOf(w.project), "both", "the project's of both");
+    const registry = await w.open(home, [builtIn]);
+    const skills = ["shipped", "mine", "both", "ours", "project:both"].map((name) => registry.lookup(name)!);
+    expect(skills.map((s) => s.source)).toEqual(["builtin", "userSettings", "userSettings", "projectSettings", "projectSettings"]);
+    const rounds = skills.map((skill) => w.start(skill));
+    for (const t of rounds) expect(await t.done).toMatchObject({ state: "done" });
+    expect(rounds.map((t) => given(t.messages))).toEqual([["the built-in's"], ["the user's"], ["the user's of both"], ["the project's"], ["the project's of both"]]);
+    expect(inCopy).toEqual([false, false, false, false, false]);
+  });
+
+  it("loop round skill file: the skill stays the round's own, though the skills are read again with another now under its name", async () => {
+    const worker = new Held();
+    const w = await skilled({ worker });
+    const first = skillIn(skillsOf(w.project), "deploy", "the first's");
+    const registry = await w.open();
+    const t = w.start(registry.lookup("deploy")!);
+    await asked(worker, 1);
+    const second = skillIn(skillsOf(w.project), "later", "the second's");
+    writeFileSync(path.join(first, "SKILL.md"), "---\nname: renamed\ndescription: Deploys\n---\nSee reference.md.\n");
+    writeFileSync(path.join(second, "SKILL.md"), "---\nname: deploy\ndescription: Deploys\n---\nSee reference.md.\n");
+    await registry.read();
+    expect(path.basename(registry.lookup("deploy")!.folder)).toBe("later");
+    worker.answer(READ);
+    await asked(worker, 2);
+    expect(results(worker.asked[1]!.messages)).toEqual(["the first's"]);
+    worker.answer("done");
+    await t.done;
+  });
+
+  it("loop round skill file: a skill only the user may type, or one the model has only for some files, has its files read", async () => {
+    for (const front of ["disable-model-invocation: true\n", "paths: src/**\n"]) {
+      const w = await skilled({ worker: reader() });
+      skillIn(skillsOf(w.project), "deploy", "the skill's reference", front);
+      const t = w.start((await w.open()).lookup("deploy")!);
+      expect(await t.done).toMatchObject({ state: "done" });
+      expect(given(t.messages)).toEqual(["the skill's reference"]);
+    }
+  });
+
+  it("loop round skill file: a skill that takes it away has it neither offered nor named, a call refused with nothing read; one that takes Read keeps it", async () => {
+    for (const [front, has, told] of [
+      ["disallowed-tools: [skill_file]\n", false, "Tool skill_file is not available for the rest of this turn."],
+      ["disallowed-tools: [Read]\n", true, "the skill's reference"],
+    ] as const) {
+      vi.mocked(skillFile).mockClear();
+      const r = recorder(READ, reply("done"));
+      const w = await skilled({ worker: r.worker });
+      skillIn(skillsOf(w.project), "deploy", "the skill's reference", front);
+      expect(await w.start((await w.open()).lookup("deploy")!).done).toMatchObject({ state: "done" });
+      expect(r.got.map((g) => [g.tools.includes("skill_file"), g.named.includes("skill_file"), g.tools.includes("read_file")])).toEqual([[has, has, !has], [has, has, !has]]);
+      expect([r.got[1]!.told, vi.mocked(skillFile).mock.calls.length, w.said]).toEqual([[told], has ? 1 : 0, []]);
+    }
   });
 });
