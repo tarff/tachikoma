@@ -1493,7 +1493,8 @@ const skill = skillTool({
     budget, // asked just before each of a skill's commands starts (release 12a plan, step 18)
   }),
   takeAway: (names) => session.takeAway(names),
-  note: (line) => bus.emit("note", line),
+  // With -p a line on loading the skills is said as the launch says those of its own load (below).
+  note: (line, atLoad) => void (atLoad && !interactive ? console.error(gray(line)) : bus.emit("note", line)),
 });
 // The using-superpowers text the lead is given at a launch, /clear and after a shortening (release 10 plan, step 20),
 // none with the `superpowers` setting false, read at the launch (Q13 (a)); the Git Bash line only outside the box.
@@ -2131,9 +2132,6 @@ if (parsed.print !== undefined) {
         find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed,
         lookup: (n) => registry.lookup(n), kept: registry.kept, read: () => registry.read(),
         projectTaken: (n) => registry.projectTaken(n),
-        get lines() {
-          return registry.lines; // the last read's, which each read replaces
-        },
       },
       // Memory's closing as the window is left (8d plan, step 27; Q16): the lesson requests cancelled, the saver's
       // last chance, then the hub left.

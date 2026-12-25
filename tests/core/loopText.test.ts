@@ -649,7 +649,7 @@ describe("loopText: the window (W46 to W59)", () => {
   });
 
   it("writes the commands list's entry and the menu's", () => {
-    expect(T.LOOP_COMMAND).toBe("/loop [--until <command> | --every <time>] [--max-rounds <n>] <prompt>");
+    expect(T.LOOP_COMMAND).toBe("/loop [--until <command>|--every <time> [--max-rounds <n>] <prompt>|stop]");
     expect(T.LOOP_MENU).toEqual({ label: "/loop", note: "Repeat a prompt until a command passes, or on a timer; /loop stop ends it" });
   });
 });

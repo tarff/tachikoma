@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1258,7 +1259,10 @@ process.stdin.resume().on("end", () => {
   // completions on the loopback address, as above, answering "done" and keeping each request's last message; the skills
   // are the pretend home's, each folder's SKILL.md the text given ("" leaves the folder without one); `hooks` are made
   // with the test's own folder, where a skill's command would write.
-  async function typedRun(o: { prompt: string; skills?: Record<string, string>; hooks?: (top: string) => object }) {
+  async function typedRun(o: {
+    prompt: string; skills?: Record<string, string>; hooks?: (top: string) => object;
+    calls?: (n: number, home: string) => object | undefined; // the tool call request `n` is answered with, else "done"
+  }) {
     const top = tempDir("tachi-cli-typed-");
     const proj = path.join(top, "proj");
     mkdirSync(proj);
@@ -1275,7 +1279,9 @@ process.stdin.resume().on("end", () => {
       req.on("data", (d: string) => (body += d));
       req.on("end", () => {
         sent.push((JSON.parse(body) as { messages: (typeof sent)[number][] }).messages.at(-1)!);
-        const choice = { index: 0, finish_reason: "stop", message: { role: "assistant", content: "done" } };
+        const call = o.calls?.(sent.length, home.HOME);
+        const message = call ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: "done" };
+        const choice = { index: 0, finish_reason: call ? "tool_calls" : "stop", message };
         const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 };
         const answer = { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [choice], usage };
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer));
@@ -1371,6 +1377,27 @@ process.stdin.resume().on("end", () => {
           "ollama:none.",
       );
     });
+
+  // Release 13a piece 2c-16 (W-2): the skills read again in a -p run, as the model was refused a skill's file.
+  it("with -p, says a skill skipped as the skills are read again once, as those at load", { timeout: 60_000 }, async () => {
+    const skills = { broken: "", alpha: skillText("alpha", "", "See ref.md.\n") };
+    const read = { type: "function", function: { name: "skill", arguments: JSON.stringify({ skill: "alpha", file: "ref.md" }) } };
+    const calls = (n: number, home: string) => {
+      const alpha = path.join(home, ".tachikoma", "skills", "alpha");
+      if (n === 1) {
+        renameSync(alpha, path.join(home, "aside"));
+        mkdirSync(alpha); // another folder in its place, with no SKILL.md
+      }
+      return n < 3 ? { id: `c${n}`, ...read } : undefined;
+    };
+    const r = await typedRun({ prompt: "look", skills, calls });
+    expect([r.code, r.stdout, r.sent.length]).toEqual([0, "done\n", 3]);
+    expect(r.sent.slice(1).map((m) => m.content)).toEqual(Array(2).fill(
+      "Error: ref.md was not read: the folder of the skill alpha is not the one the skill was loaded from."));
+    const at = (name: string) => path.join(realpathSync.native(r.home), ".tachikoma", "skills", name);
+    expect(r.stderr.split("\n").filter((l) => l.includes("Skipped the skill"))).toEqual(
+      ["broken", "alpha"].map((name) => `Skipped the skill in ${at(name)}: it has no SKILL.md.`));
+  });
 });
 
 // Release 8a plan, Task 6: saved sessions at launch. The model is a stand-in for OpenAI's chat completions served by the
