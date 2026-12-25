@@ -302,9 +302,10 @@ controls:
 - running it would need a flag that turns off the CLI's own safety (`--yolo`,
   `--dangerously-bypass-approvals-and-sandbox`) outside the container.
 - the run has a cost-only budget and the CLI cannot report or cap its spending (see Budgets).
-- the run has a rounds-only budget. No CLI can be capped at a number of requests: `claude` 2.1.307,
-  `codex` 0.163.0 and `kimi` list no turn limit in `--help`. A CLI worker runs its own agent loop, so
-  it could go past the limit inside one delegation. CLI workers need a time limit as well.
+- the run has a requests-only budget. No CLI can be capped at a number of requests: `claude`
+  2.1.307, `codex` 0.163.0 and `kimi` list no turn limit in `--help`. A CLI worker runs its own
+  agent loop, so it could go past the limit inside one delegation. CLI workers need a time limit as
+  well.
 
 **Approval.** In `ask` mode a CLI worker running in the background cannot show prompts. So the
 delegation itself needs one approval, which shows the worker, the task, the folder and exactly what
@@ -318,61 +319,80 @@ not fit, the switch is refused, with the numbers.
 
 ### Loops
 
-Loops run in headless mode and come in two kinds:
-- **On a timer:** run a prompt every N minutes.
-- **Until done:** repeat until a check command passes, such as "the tests pass". The check is a
-  real command, so the model cannot simply declare itself finished.
+Loops run in headless mode (`-p`) and in the window (`/loop`), and come in two kinds:
+- **On a timer** (`--every`): run a prompt every so often, each round with a fresh conversation and,
+  in copy mode, a copy of its own. Given a shortest and a longest wait, the model picks the time
+  between them. In the window each round is a background subagent that writes.
+- **Until done** (`--until`): repeat, in one conversation, until a check command passes, such as
+  "the tests pass". The check is a real command, so the model cannot simply declare itself finished.
 
-Every loop needs a limit set by the user. There is no default limit, because no data yet supports
-one.
+Every loop needs a limit set by the user: time, requests, dollars or rounds (see Budgets). There is
+no default limit, because no data yet supports one. A model that cannot get further says so with a
+tool: an until-done loop then stops unless one more check passes, and a timer loop goes on to its
+next round.
 
-**Workflows** come at the end of release 13, built on the loops and on delegation. A workflow is
+With `-p`, a loop works in copy mode, and there in `never` mode, unless told otherwise. It is
+recorded on disk as it runs, so one that did not finish can be carried on with
+`tachi loop resume <name>`, its limits raised if need be. A loop in the window cannot. The rest,
+with the exit codes, what is saved and the locks, is in the
+[release 13a design](2026-12-22-tachikoma-release-13a-design.md).
+
+**Workflows** come in release 13b, built on the loops and on delegation. A workflow is
 a saved route of steps, each a delegated task, joined by real checks: a check that fails sends
 the work back to the step that needs fixing. Like a loop, each workflow needs a limit set by the
 user (see Decisions, "Workflows").
 
 ### Budgets
 
-One budget controller covers each run: an interactive session or a loop.
+One budget controller covers each run: an interactive session, with any loop in it, or a `-p` run.
+Each round of a `-p` timer loop is a run of its own, given what is left of the loop's limits.
 
 **What the budget counts.** Every participant draws on the same budget: the lead, every worker at
 any depth, every retry, and every check command.
 
-**The three limits:**
+**The limits:**
 - **Time.** Wall-clock time from the start of the run. Always enforceable.
-- **Rounds.** Model requests across the whole run, counted before each one is sent. Enforceable for
-  the lead and API workers, because Tachikoma makes every one of those requests itself. It is **not**
-  enforceable inside a CLI worker. A CLI worker can join a rounds-limited run only if the run also
-  has a time limit, which is enforced by killing the worker. Any turns it reports when it finishes
-  are added to the count.
+- **Requests.** Model requests across the whole run, counted before each one is sent. Enforceable
+  for the lead and API workers, because Tachikoma makes every one of those requests itself. It is
+  **not** enforceable inside a CLI worker. A CLI worker can join a request-limited run only if the
+  run also has a time limit, which is enforced by killing the worker. Any turns it reports when it
+  finishes are added to the count.
+- **Rounds** (`--max-rounds`), for loops only. How many times the prompt is run; a round cut short
+  does not count. It does not bound what a round spends, so it never takes the place of the time or
+  request limit that a rule below asks for.
 - **Cost.** USD. It can only be enforced when every participant reports its cost:
   - priced API models
   - `claude -p`, which also gets `--max-budget-usd` set to what is left
 
   A model with no known price, or a `codex` or `kimi` worker, cannot be measured. A run that might
-  use one must also have a time or rounds limit, or it is refused at start.
-  ChatGPT plan use has no dollar price, and none is guessed, so it too needs a time or rounds
+  use one must also have a time or request limit, or it is refused at start.
+  ChatGPT plan use has no dollar price, and none is guessed, so it too needs a time or request
   limit. These checks are made again at every lead switch, fallback and delegation, not only at
   the start. A CLI worker always needs a time limit, even when there is a cost limit.
 
+  In a loop, a cost limit on its own would never run out on a model that costs nothing. So with that
+  as its only limit, a loop is refused, or ends before its next round, when a model set to take part
+  runs on this computer, and it ends at the first request of its own that turns out to cost $0. A
+  time, request or rounds limit beside it lifts both rules.
+
 **Taking from the budget.**
-- **One at a time.** Each request takes its round from the budget before it is sent, and two
-  participants can never take the same last round. The SDKs' own retries are off, or each retry
-  takes its own round.
+- **One at a time.** Each request takes its place in the budget before it is sent, and two
+  participants can never take the same last place. The SDKs' own retries are off, or each retry
+  takes its own place.
 - **Fallbacks inside one request.** Anthropic's fallback happens inside one request, where
   Tachikoma cannot stop it. It counts as that one request, with all the usage reported.
 - **CLI spending.** The spending cap a CLI worker is given is set aside from what is left until the
   worker reports what it really spent. So two CLIs running at once cannot both be given the same
   remaining money.
-- **The last round.** After the last permitted request, the tool calls from its reply may still
+- **The last request.** After the last permitted request, the tool calls from its reply may still
   run, but no further request starts. Running out of time or money, or Ctrl-C, stops new tool calls
   too.
-- **CLI turns.** A CLI's own turns are counted separately and can go past the rounds limit. When CLI
-  workers are on, the status line says the rounds limit covers only Tachikoma's own requests.
+- **CLI turns.** A CLI's own turns are counted separately and can go past the request limit. When
+  CLI workers are on, the status line says the request limit covers only Tachikoma's own requests.
 
 **When a limit is hit:**
 1. **Before any work starts** (a model request, a tool run, a worker or a check command), the
-   controller is asked first. Once time or money runs out, nothing new starts. Once the rounds run
+   controller is asked first. Once time or money runs out, nothing new starts. Once the requests run
    out, no new request or worker starts, but requests already let through, including ones running
    side by side, may finish, and so may their tool calls and checks, within the other limits.
 2. **When time or money runs out, or the user presses Ctrl-C, work already running is cancelled**:
@@ -808,8 +828,8 @@ Data folder:
 - **Network (3):** network off and allowed-site lists against direct connections, redirects,
   names that change where they point, local addresses, host services, host CLIs and remote MCP
   servers; and a project file trying to grant itself trust.
-- **Budgets (7):** many participants taking the last round at once, tool calls after the last
-  round, retries, several CLIs given spending caps at once, stopping every process a command
+- **Budgets (7):** many participants taking the last request at once, tool calls after the last
+  request, retries, several CLIs given spending caps at once, stopping every process a command
   started, and keeping changes not yet reviewed.
 - **Memory service (4):** several sessions starting it at once, an out-of-date address, an old
   MemPalace process still running, a session connecting during shutdown, and saves still queued
@@ -966,7 +986,11 @@ Each release works on its own and can be shown.
      worker's own MCP servers
    - 12c: Claude Code, Codex and Kimi as workers, after their measurements ("Still to measure"
      items 8, 9 and 10)
-13. Loops: on a timer, and until done; then workflows, saved routes of steps joined by checks
+13. Loops, then workflows. In two parts, each with its own design (user, 2026-12-22):
+   - 13a: loops, on a timer and until done, with `-p` and in the window (built); then, as a second
+     pull request, a tidy-up of memory that the user approves change by change (planned)
+     ([release 13a design](2026-12-22-tachikoma-release-13a-design.md))
+   - 13b: workflows, saved routes of steps joined by checks (planned)
 14. `tachi setup` / `tachi doctor`, with a first-run import from other tools, and the fresh-install
     CI
 15. More providers and bring-your-own keys
