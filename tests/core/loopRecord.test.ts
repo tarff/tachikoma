@@ -687,6 +687,14 @@ describe("a loop's record: its state after each row", () => {
     expect(folded(timer(), RUNNING, begun(1, "r1"), begun(1, "r2"), totals("r2", "finished")).uncounted).toEqual(["r1"]);
   });
 
+  it("counts each of many rounds once, in order, whatever came between a totals row and its repeat, and names each with none", () => {
+    const row = (id: string, requests: number) => totals(id, "finished", { used: { ...NOTHING, requests } });
+    const got = folded(timer({ rounds: 9 }), RUNNING, begun(1, "r1"), begun(1, "r2"), row("r2", 2), begun(2, "r3"), row("r3", 4), row("r2", 50), begun(3, "r4"),
+      begun(3, "r5"), row("r5", 8), row("r3", 50), row("r2", 50));
+    expect(got.totals.map((t) => [t.id, t.used.requests])).toEqual([["r2", 2], ["r3", 4], ["r5", 8]]);
+    expect([got.uncounted, got.roundsUsed, got.used.requests]).toEqual([["r1", "r4"], 3, 14]);
+  });
+
   it("finishes a timer loop whose limit is used up after a round that ended by itself, not after one cut short", () => {
     for (const [limits, used] of [
       [{ requests: 2 }, { ...NOTHING, requests: 2 }],
