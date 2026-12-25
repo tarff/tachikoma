@@ -240,7 +240,7 @@ export interface Fns {
   endRun: OutputArea["endRun"]; make: OutputArea["make"]; lookUpWindow: OutputArea["lookUpWindow"];
   submit: QueueArea["submit"]; next: QueueArea["next"]; recordToOpen: QueueArea["recordToOpen"]; leave: QueueArea["leave"];
   perform: QueueArea["perform"]; tasksCommand: QueueArea["tasksCommand"]; recordOf: QueueArea["recordOf"];
-  recordPrinted: QueueArea["recordPrinted"]; sendParts: QueueArea["sendParts"];
+  recordPrinted: QueueArea["recordPrinted"]; sendParts: QueueArea["sendParts"]; goesNext: QueueArea["goesNext"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
@@ -455,6 +455,11 @@ export function App(props: AppProps) {
     ui.bindLoop?.({
       sendParts: (parts) => latest.current.sendParts(parts),
       perform: (d, answers) => latest.current.perform(d, answers),
+      hold: (work) => ui.foreground.hold(work, () => latest.current.next()),
+      next: () => latest.current.goesNext(),
+      listen: (wake) => ui.foreground.listen(wake),
+      changing: () => ui.foreground.changing,
+      atWork: (on) => void (ui.foreground.atWork = on),
     });
     // A message ending in its one tool call with a row of its own leaves that call's tool line the last said, for its
     // question's answer to go under (release 7 plan, choice 66). With more such calls than one, none does: an earlier call
@@ -717,6 +722,7 @@ export function App(props: AppProps) {
     ui.mouse?.on("mouse", onReport);
     return () => {
       ui.ended.current = true;
+      ui.foreground.wake(); // a loop asleep in the foreground hears that the window is gone
       // Ink ending (a crash, or a signal) lets the keyboard go, so raw mode goes off and the process can end (input.ts,
       // hold), whatever held it: the view printed out, the rest of a paste dropped after it, or a switch, whose own ending
       // a signal never lets come. Letting go again later, as a switch or comeBack does, is harmless. Bracketed paste
@@ -828,7 +834,7 @@ export function App(props: AppProps) {
     say: fns.say, note: fns.note, noteAlone: fns.noteAlone, endRun: fns.endRun, closeDetail: fns.closeDetail, comeBack: fns.comeBack,
     next: fns.next, lookUpWindow: fns.lookUpWindow, onMouse: fns.onMouse, putFold: fns.putFold, onSettings: fns.onSettings,
     onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords, refreshDetail: fns.refreshDetail,
-    sendParts: fns.sendParts, perform: fns.perform,
+    sendParts: fns.sendParts, perform: fns.perform, goesNext: fns.goesNext,
   };
   const latest = useRef(handlers);
   latest.current = handlers;

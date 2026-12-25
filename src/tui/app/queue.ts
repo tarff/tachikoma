@@ -49,6 +49,7 @@ import { asBlock, callLines, type Line, stepLines } from "../describe.js";
 import { conversationLines } from "../fold.js";
 import { markdownLines } from "../markdown.js";
 import { offers } from "../menus.js";
+import type { Now } from "../phase.js";
 import { type Draft, joined, trimmed } from "../pictures.js";
 import { type Action, stateText } from "../McpList.js";
 import type { ReviewEnd } from "../Review.js";
@@ -60,6 +61,8 @@ import {
   characters, COMMANDS, EXPORT_WORDS, FROM, gray, isCommand, listed, MEMORY_WORDS, names, NOT_GONE, reviewUnopened,
   SESSION_WORDS, SHORTEN_WORDS,
 } from "./constants.js";
+import { turnSent } from "./foreground.js";
+import type { GoesNext } from "./loop.js";
 import type { UI } from "./state.js";
 
 // How long the window waits after the lead's turn ends before Notification's idle_prompt: the design's figure, Claude
@@ -98,11 +101,21 @@ export type Sent =
   | { is: "ended"; ended: Ended | void; stopped: boolean }
   | { is: "threw"; error: unknown };
 
-// What the window hands a loop (App.tsx, bindLoop). Both run in the loop's context the caller is in, or in none, and start
-// nothing after them: the caller says what goes next, and sends one at a time, as nothing here checks that none runs.
+// What the window hands a loop (App.tsx, bindLoop). The first two run in the loop's context the caller is in, or in none,
+// and start nothing after them: the caller says what goes next, and sends one at a time, as nothing here checks that none
+// runs. The rest is the foreground's owner (foreground.ts).
 export interface LoopWindow {
   sendParts: (parts: Part[]) => Promise<Sent>; // a turn from parts already made (sendParts, below)
   perform: (d: Draft, answers?: boolean) => Promise<Sent>; // what is typed, as the queue sends it (perform, below)
+  // Holds the foreground while `work` goes on: what is typed waits for the holder, and the window starts nothing by itself.
+  // Given back however the work ends, or when it refuses to start (undefined), and then the ordinary queue goes on.
+  hold: <T>(work: () => Promise<T> | undefined) => Promise<T | undefined>;
+  next: () => GoesNext; // what goes next, for the holder: a look (goesNext, below)
+  // Has `wake` called whenever what goes next, a task or the conversation's changing may have changed, held or not, until
+  // the function it gives is called.
+  listen: (wake: () => void) => () => void;
+  changing: () => boolean; // whether the conversation is being changed, as by /clear, so that no round may start
+  atWork: (on: boolean) => void; // the holder's own check or wait, which the keys take for work, as a turn's
 }
 
 export const queue = (ui: UI, fns: Fns) => {
@@ -145,7 +158,12 @@ export const queue = (ui: UI, fns: Fns) => {
   // Whatever it starts is started outside any loop's context: a task's change, a budget's or an offer calls it on the
   // stack of whoever caused it, which may be a loop's own work, and what the window starts by itself is never the loop's
   // (release 13a plan, part 2c, its D17).
-  const next = () => outsideLoop(dispatch);
+  // While a loop holds the foreground nothing is started here: it is woken, and asks what goes next itself (goesNext).
+  const next = () =>
+    outsideLoop(() => {
+      ui.foreground.wake();
+      if (!ui.foreground.held) dispatch();
+    });
   const dispatch = () => {
     const h = ui.happening();
     if (h.phase.kind === "ended" || h.phase.kind === "review" || h.working || h.waiting) return;
@@ -167,18 +185,51 @@ export const queue = (ui: UI, fns: Fns) => {
         return;
       }
     }
+    const waits = front(h);
+    if (typeof waits === "object") void fns.submit(waits.take(), !waits.users);
+  };
+  // What goes first of what waits, for the ordinary queue and for a loop alike: the background answers, or the queue's
+  // front, `users`, taken out of it by `take` as it is then; "held" while a command first in it must wait.
+  const front = (h: Now): { users: boolean; take: () => Draft } | "held" | undefined => {
     // Not while a new turn would be refused (release 12a plan, step 20): the answers wait, nothing said, and the queue
     // goes on, so a /budget queued can lift the limit; the pass after it delivers them in one turn.
-    if (ui.tasks.wakes() && ui.budget?.controller.turnRefusal() === undefined) return void fns.submit({ text: "", spans: [] }, true);
+    if (ui.tasks.wakes() && ui.budget?.controller.turnRefusal() === undefined) return { users: false, take: () => ({ text: "", spans: [] }) };
     const q = ui.queue.current;
-    const command = q.findIndex((d) => isCommand(d.text, (first) => typable(first) !== undefined));
-    if (!h.queued) return;
+    const commandAt = () => ui.queue.current.findIndex((d) => isCommand(d.text, (first) => typable(first) !== undefined));
+    const command = commandAt();
+    if (!h.queued) return undefined;
     // /resume's list too, which would open under the printed view (release 8a plan, Task 7), /mcp's (release 8c plan,
     // Task 10), and /rewind's under any of its names (release 9 plan, step 17's review, the user's choice).
-    if (h.phase.kind === "printed" && command === 0 && (fns.recordToOpen(q[0]!.text) || /^\/(screen|resume|mcp|rewind|undo|checkpoint)$/i.test(q[0]!.text))) return;
-    if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return;
-    ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
-    void fns.submit(joined(q.splice(0, command === 0 ? 1 : command === -1 ? q.length : command), "\n\n"));
+    if (h.phase.kind === "printed" && command === 0 && (fns.recordToOpen(q[0]!.text) || /^\/(screen|resume|mcp|rewind|undo|checkpoint)$/i.test(q[0]!.text))) return "held";
+    if (ui.owner.busy && command === 0 && /^\/(screen|settings|keybindings)$/i.test(q[0]!.text)) return "held";
+    const take = () => {
+      ui.view.current = FOLLOWING; // sending a prompt goes to the bottom (release 5 design, "Scrolling")
+      const at = commandAt();
+      return joined(ui.queue.current.splice(0, at === 0 ? 1 : at === -1 ? ui.queue.current.length : at), "\n\n");
+    };
+    return { users: true, take };
+  };
+  // What goes next, asked by the loop that holds the foreground (release 13a plan, part 2c, its D18): a look, which changes
+  // nothing and wakes nobody. The loop's own work does not hold it, but anything else at work does, as a model pick's
+  // shortening. An offer of a skill, and a lead or a screen the settings file set, wait for dispatch, after the loop, and
+  // hold nothing: nobody would end that wait. `send` runs outside the loop's context, whoever calls it, and its `stop` is
+  // the stop of whatever then runs, a command's own among them.
+  const goesNext = (): GoesNext => {
+    if (ui.foreground.closing) return "closing";
+    const h = ui.happening();
+    if (h.phase.kind === "review" || h.waiting || ui.working.current) return "held";
+    const waits = front(h);
+    if (typeof waits !== "object") return waits ?? "nothing";
+    const send = async (stop: AbortSignal) => {
+      const cut = () => ui.abort.current?.abort();
+      stop.addEventListener("abort", cut);
+      try {
+        return turnSent(await outsideLoop(() => fns.perform(waits.take(), !waits.users)));
+      } finally {
+        stop.removeEventListener("abort", cut);
+      }
+    };
+    return { users: waits.users, send };
   };
   // The offers of a skill the session said (release 10 plan, step 22b), once the window is free: the first whose
   // conversation is still the session's is asked, those before it dropped (Q29 (a)). True when one is asked.
@@ -367,9 +418,11 @@ export const queue = (ui: UI, fns: Fns) => {
         // The instruction files are read again meanwhile (/clear), and SessionEnd's hooks run (both; release 8b plan, Task
         // 10): what is typed waits in the queue, as during a turn.
         ui.working.current = true;
+        ui.foreground.changes.add(command);
         try {
           return await (command === "/branch" ? fns.branch(rest) : fns.startFresh());
         } finally {
+          ui.foreground.changes.delete(command);
           ui.working.current = false;
         }
       }
@@ -1147,6 +1200,7 @@ export const queue = (ui: UI, fns: Fns) => {
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
+    ui.foreground.wake(); // a loop asleep in the foreground hears of it
     clearTimeout(ui.idleWait.current); // the window is closing: no idle_prompt (idle, above)
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
     const stopping = ui.budget?.stopping();
@@ -1335,6 +1389,7 @@ export const queue = (ui: UI, fns: Fns) => {
     const rows = listSessions(ui.saved.dir, { print: false }).filter((r) => r.id !== ui.session.id);
     if (!rows.length) return fns.say(gray(SESSION_WORDS.noOther));
     ui.listOpen.current = true;
+    ui.foreground.changes.add("/resume"); // until the pick's work is over (pickSession), or the list closes
     ui.setSessions({ rows, now: Date.now() });
     return true;
   };
@@ -1386,12 +1441,14 @@ export const queue = (ui: UI, fns: Fns) => {
     } catch (err) {
       fns.say({ text: errorText(err), color: "error", block: true });
     } finally {
+      ui.foreground.changes.delete("/resume");
       if (hold) ui.working.current = false;
     }
     fns.next();
   };
   const closeSessions = () => {
     ui.listOpen.current = false;
+    ui.foreground.changes.delete("/resume");
     ui.setSessions(null);
     fns.next();
   };
@@ -1470,7 +1527,7 @@ export const queue = (ui: UI, fns: Fns) => {
   return {
     submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume,
     pickSession, closeSessions, branch, rename, exportTo, mcpAction, closeMcp, between, switchHooked, switchAllowed,
-    recordPrinted, sendParts,
+    recordPrinted, sendParts, goesNext,
   };
 };
 

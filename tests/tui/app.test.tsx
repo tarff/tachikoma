@@ -22716,3 +22716,257 @@ describe("the window's hand-over to a loop", { timeout: 30_000 }, () => {
     });
   });
 });
+
+// Release 13a plan, part 2c, piece 3b (its D18): the one owner of the window's foreground, through the window's hand-over,
+// with a stand-in for a loop. What it answers in each state is in tests/tui/foreground.test.ts.
+describe("the owner of the window's foreground", { timeout: 30_000 }, () => {
+  const QUEUED = "↑ to edit queued messages";
+  const parts: Part[] = [{ type: "text", text: "go on", from: "note" }];
+  // The newest message of each request a model was sent, as text.
+  const askedOf = (lead: Held) => lead.asked.map((a) => texts(a.messages.at(-1)!).join("|"));
+  // A loop's wait before its check, held till `end`: what goes next is sent, one at a time, and it sleeps till woken when
+  // nothing can go. `looks`: every answer it had. `looked` is called between a look and what follows it.
+  function holder(w: LoopWindow, looked = () => {}) {
+    const looks: string[] = [];
+    let over = false;
+    let woken = false;
+    let up = () => {};
+    const wake = () => {
+      woken = true;
+      up();
+    };
+    const holding = w.hold(async () => {
+      const off = w.listen(wake);
+      try {
+        while (!over) {
+          woken = false;
+          const next = w.next();
+          looks.push(typeof next === "object" ? "entry" : next);
+          looked();
+          if (next === "closing") return;
+          if (typeof next === "object") await next.send(new AbortController().signal);
+          else if (!woken) await new Promise<void>((r) => (up = r));
+        }
+      } finally {
+        off();
+      }
+    });
+    const end = () => {
+      over = true;
+      wake();
+      return holding;
+    };
+    return { looks, holding, end };
+  }
+  const models = [{ provider: "fake", models: ["a", "c"] }];
+
+  it("loop owner: a message, and a key bound to a command, wait while nothing works, and go once it is given back", async () => {
+    const lead = new Held("fake:a");
+    const bindings = new Bindings(tableOf({ ...DEFAULTS, Chat: { ...DEFAULTS.Chat, "ctrl+y": "command:tasks" } }));
+    const { app, window } = await mount([], { lead, bindings });
+    let over!: () => void;
+    const holding = window().hold(() => new Promise<void>((r) => (over = r)));
+    await press(app, "mine", "\r", "\u0019"); // Ctrl+Y
+    expect(app.lastFrame()).toMatch(/^mine\n\/tasks\n/m);
+    expect(app.lastFrame()).toContain(QUEUED);
+    expect(app.lastFrame()).not.toContain("No subagents or commands yet.");
+    expect(lead.asked).toHaveLength(0);
+    over();
+    await holding;
+    await waitFor(() => lead.asked.length === 1);
+    lead.answer("yours");
+    await until(app, "No subagents or commands yet.");
+    expect([askedOf(lead), app.lastFrame()!.includes(QUEUED)]).toEqual([["mine"], false]);
+  });
+
+  it("loop owner: the holder is woken by a typed message while a long command runs on", async () => {
+    const lead = new Held("fake:a");
+    const { app, window, tasks } = await mount([], { lead });
+    tasks.adopt(standInRun(new Promise(() => {})), { command: "npm run dev" });
+    const h = holder(window());
+    expect(h.looks).toEqual(["nothing"]);
+    await type(app, "mine");
+    await waitFor(() => lead.asked.length === 1);
+    lead.answer("yours");
+    await waitFor(() => h.looks.at(-1) === "nothing");
+    expect([askedOf(lead), h.looks[1], tasks.all[0]!.state]).toEqual([["mine"], "entry", "running"]);
+    await h.end();
+  });
+
+  it("loop owner: the holder is held by an open model list and woken as it closes", async () => {
+    const { app, window } = await mount([], { models });
+    const h = holder(window());
+    await type(app, "/model");
+    await until(app, "fake:c");
+    await waitFor(() => h.looks.at(-1) === "held");
+    await press(app, "\u001b");
+    expect(h.looks.at(-1)).toBe("nothing");
+    await h.end();
+  });
+
+  it("loop owner: the holder is held by an open question and woken as it is answered", async () => {
+    const lead = new Held("fake:a");
+    const { app, window, ask } = await mount([], { lead });
+    const answer = ask("write x");
+    await until(app, "Allow write x? [y/n]");
+    const h = holder(window());
+    expect(h.looks).toEqual(["held"]);
+    await press(app, "y");
+    expect([await answer, h.looks.at(-1)]).toEqual([true, "nothing"]);
+    await h.end();
+  });
+
+  it("loop owner: a message that comes between the holder's look and its sleep is not missed", async () => {
+    const lead = new Held("fake:a");
+    const { app, window } = await mount([], { lead });
+    await press(app, "mine");
+    let first = true;
+    const h = holder(window(), () => {
+      if (first) app.stdin.write("\r"); // read at once, as Ink reads a key
+      first = false;
+    });
+    await waitFor(() => lead.asked.length === 1);
+    expect(h.looks).toEqual(["nothing", "entry"]);
+    lead.answer("yours");
+    await waitFor(() => h.looks.at(-1) === "nothing");
+    await h.end();
+  });
+
+  it("loop owner: at most one turn is sent at a time, and every message typed goes once, in order", async () => {
+    const held = new Held("fake:a");
+    let running = 0;
+    let most = 0;
+    const lead: Provider = {
+      id: held.id,
+      complete: async (req) => {
+        most = Math.max(most, ++running);
+        return held.complete(req).finally(() => running--);
+      },
+    };
+    const { app, window } = await mount([], { lead });
+    let check!: () => void;
+    let end!: () => void;
+    const holding = window().hold(async () => {
+      await window().sendParts(parts);
+      await new Promise<void>((r) => (check = r));
+      const next = window().next();
+      if (typeof next === "object") await next.send(new AbortController().signal);
+      await new Promise<void>((r) => (end = r));
+    });
+    await until(app, "Esc to stop");
+    await type(app, "one"); // during the holder's own turn
+    held.answer("r1");
+    await gone(app, "Esc to stop");
+    await type(app, "two"); // between its turns
+    expect(held.asked).toHaveLength(1);
+    check();
+    await waitFor(() => held.asked.length === 2);
+    await type(app, "three"); // during one of the user's own
+    held.answer("r2");
+    await gone(app, "Esc to stop");
+    await type(app, "four"); // during what follows, as a check
+    expect(held.asked).toHaveLength(2);
+    end();
+    await holding;
+    await waitFor(() => held.asked.length === 3);
+    held.answer("r3");
+    await until(app, "r3");
+    await gone(app, "Esc to stop");
+    expect([askedOf(held), most]).toEqual([["go on", "one\n\ntwo", "three\n\nfour"], 1]);
+    expect(app.lastFrame()).not.toContain(QUEUED);
+  });
+
+  it("loop owner: with nobody holding it a message goes at once, and whoever listens is told as before", async () => {
+    const lead = new Held("fake:a");
+    const { app, window } = await mount([], { lead });
+    const wake = vi.fn();
+    const off = window().listen(wake);
+    await type(app, "one");
+    await waitFor(() => lead.asked.length === 1);
+    await type(app, "two");
+    expect(app.lastFrame()).toContain(QUEUED);
+    lead.answer("r1");
+    await waitFor(() => lead.asked.length === 2);
+    lead.answer("r2");
+    await gone(app, "Esc to stop");
+    expect([askedOf(lead), window().next(), window().changing()]).toEqual([["one", "two"], "nothing", false]);
+    expect(wake).toHaveBeenCalled();
+    off();
+  });
+
+  it("loop owner: the keys take the holder's own work for work, so Ctrl-D twice does not close the window", async () => {
+    const { app, window } = await mount([]);
+    let over!: () => void;
+    const holding = window().hold(() => {
+      window().atWork(true);
+      return new Promise<void>((r) => (over = r));
+    });
+    await press(app, "\u0004", "\u0004");
+    expect([app.lastFrame()!.includes("again to exit"), window().next()]).toEqual([false, "nothing"]);
+    over();
+    await holding;
+    await press(app, "\u0004");
+    expect(app.lastFrame()).toContain("Press Ctrl-D again to exit");
+  });
+
+  it.each<[string, (app: ReturnType<typeof render>) => unknown]>([
+    ["Ctrl-C twice", (app) => press(app, "\u0003", "\u0003")],
+    ["/exit taken from the queue", (app) => type(app, "/exit")],
+    ["the screen's own end", (app) => app.unmount()],
+  ])("loop owner: a sleeping holder is told the window is closing by %s", async (_name, close) => {
+    const { app, window } = await mount([]);
+    const h = holder(window());
+    await close(app);
+    await h.holding;
+    expect(h.looks.at(-1)).toBe("closing");
+  });
+
+  it("loop owner: a sleeping holder is told so as the window starts to leave, its SessionEnd hooks still running", async () => {
+    let go!: () => void;
+    const runs = configRuns(() => new Promise<Ran>((r) => (go = () => r(ran()))), ["SessionEnd"]);
+    const { app, window } = await mount([], { hooks: [configHook({ event: "SessionEnd" })] });
+    const h = holder(window());
+    await press(app, "\u0003", "\u0003"); // Ctrl-C twice
+    await waitFor(() => runs.length === 1);
+    expect(h.looks.at(-1)).toBe("closing");
+    await h.holding;
+    go();
+  });
+
+  it("loop owner: the conversation is being changed from /resume's list to the end of the pick's work, or its closing", async () => {
+    let go!: () => void;
+    const runs = configRuns(() => new Promise<Ran>((r) => (go = () => r(ran()))), ["SessionEnd"]);
+    const earlier = await mount([reply("noted")], { save: true });
+    await type(earlier.app, "first");
+    await until(earlier.app, "noted");
+    earlier.app.unmount();
+    const { app, window } = await mount([], { save: true, sessions: earlier.sessions, hooks: [configHook({ event: "SessionEnd" })] });
+    const told: boolean[] = [];
+    window().listen(() => told.push(window().changing()));
+    await type(app, "/resume");
+    await until(app, "first");
+    expect(window().changing()).toBe(true);
+    await press(app, "\u001b");
+    expect([window().changing(), told.at(-1)]).toEqual([false, false]);
+    await type(app, "/resume");
+    await press(app, "\r");
+    await waitFor(() => runs.length === 1);
+    expect(window().changing()).toBe(true); // the list has closed, and SessionEnd's hook runs
+    go();
+    await until(app, "Resumed");
+    expect([window().changing(), told.at(-1)]).toEqual([false, false]);
+  });
+
+  it("loop owner: the conversation is being changed while /rewind's list is open", async () => {
+    const { app, window } = await mount([reply("noted")], { save: true });
+    await type(app, "first");
+    await until(app, "noted");
+    const told: boolean[] = [];
+    window().listen(() => told.push(window().changing()));
+    await type(app, "/rewind");
+    await until(app, REWIND_WORDS.heading);
+    expect(window().changing()).toBe(true);
+    await press(app, "\u001b");
+    expect([window().changing(), told.at(-1)]).toEqual([false, false]);
+  });
+});

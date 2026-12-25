@@ -31,6 +31,7 @@ import type { Call } from "../ToolLine.js";
 import { FOLLOWING, type Pos, Rows, type View } from "../view.js";
 import { type Vim, start as vimStart } from "../vim.js";
 import type { Held, OpenForm, Printed, Question } from "./constants.js";
+import { Foreground } from "./foreground.js";
 
 // How long a question, a server's form or its page request waits on screen with no key before Notification fires: the
 // design's figure, Claude Code's, not measured for Tachikoma (release 8e plan, step 17).
@@ -370,13 +371,17 @@ export function useAppState({
   // be far above (the user's choice, 2026-11-15: "Show the hint after -r/-c").
   const typed = useRef(restored === true);
   const history = useRef<History | null>(null);
+  // The one owner of the window's foreground, kept across drawings (foreground.ts; release 13a plan, part 2c, its D18).
+  const [foreground] = useState(() => new Foreground({ ended, leaving, rewinding }));
   const running = tasks.running > 0;
   // What is happening now (phase.ts), from the refs only, the model list and the question as last drawn among them
   // (`frame`), so the mouse listener and the bus's handlers, set up once, read the screen as it is. Keys see the same as
   // this drawing's values: Ink's root is non-concurrent (above), so React draws and commits in one go, and useInput's and
   // usePaste's handler is the committed drawing's (useEffectEvent). Only the keys and the wheel ask for the menu, where
   // it was found before: finding an `@` menu can list a folder (menuFor). A paste asks pasteTo() of the same inputs.
-  const phaseRefs = { ended, leaving, showing, printed, drawn: frame, listOpen, questions, detail, search, working, queue, rewinding };
+  // The foreground's holder at its own work, a check or a wait, is working too (foreground.ts).
+  const orHolder = { get current() { return working.current || foreground.atWork; } };
+  const phaseRefs = { ended, leaving, showing, printed, drawn: frame, listOpen, questions, detail, search, working: orHolder, queue, rewinding };
   const happening = (findMenu?: () => boolean) => nowOf(phaseInputs(phaseRefs, findMenu));
   // Filled in by this drawing once it has worked them out, after making the functions that read them (App.tsx): the
   // conversation's height, and `latest`, through which newPicture's settle calls the latest drawing's functions.
@@ -398,7 +403,7 @@ export function useAppState({
     editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, budgetWait, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
     formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,
-    editorRun, budget, bindLoop,
+    editorRun, budget, bindLoop, foreground,
   } as const;
 }
 
