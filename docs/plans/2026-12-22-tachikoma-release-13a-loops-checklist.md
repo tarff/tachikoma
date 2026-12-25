@@ -162,8 +162,8 @@ Start-Tachi @haiku --sandbox off --mode ask --max-cost 0.50
 2. [ ] In the wait the row is ticked, and the last minute counts down each second without the screen flickering or jumping.
 3. [ ] `/loop --until "sleep 5" --max-rounds 0 hi`, in red: `--max-rounds must be a whole number from 1 (got "0")`. The
    loop's own lines are grey. Say so if either is hard to read in your colours.
-4. [ ] `/exit` in the wait. The window closes at once. `The loop ended: the window is closing.` is **not** seen here, as it goes
-   with the full screen: a known limit.
+4. [ ] `/exit` in the wait. The window closes at once, and `The loop ended: the window is closing.` is then the last line in
+   PowerShell.
 
 **That is what the merge waits for.** If every step of parts 1 and 2 was right, say so. If one was not, its part, its number and what you
 saw are enough.
@@ -295,7 +295,8 @@ Start-Tachi @haiku --sandbox copy --mode ask --max-cost 0.50 --classic
    come this time. `Allow t1 (loop round 1) to run for /list-files: dir? [y/n]`: press `y`. `/tasks t1` says what the files are.
 3. [ ] `/loop --every 3m --max-rounds 1 /word`, then `/tasks t2`: plum, though the skill's folder is not in the container.
 4. [ ] **Leaving during a check in the container.** `/loop --until "sleep 300" --max-rounds 1 say hello`, and `/exit` at `Running the
-   check`. The window does not wait for the 300 seconds. In a sandbox copy it says `Stopping the box...` and not that the loop ended.
+   check`. The window does not wait for the 300 seconds. In a sandbox copy it says `Stopping the box...` first, and `The loop ended: the
+   window is closing.` only once the review of step 5 is over, under its line.
 5. [ ] The review opens, with `done.txt` in its list. Press `l`: `The copy is kept; tachi review` with its name and `opens it again.`
    `Test-Path done.txt` says `False`.
 6. [ ] `docker ps -a --filter label=tachikoma.session` lists nothing of this window.

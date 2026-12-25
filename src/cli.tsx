@@ -85,7 +85,7 @@ import {
 } from "./clilib.js";
 import { Budget, type Reason, UNITS_PER_DOLLAR, unpricedUnderCostAlone } from "./core/budget.js";
 import { budgetLines, HELP_FLAGS, limitLine, noPriceAtLaunch, stopFault } from "./core/budgetText.js";
-import { Bus, failsRun } from "./core/bus.js";
+import { Bus, failsRun, failsTurn } from "./core/bus.js";
 import { dataDir, projectFile } from "./core/datadir.js";
 import { attachErrorLog } from "./core/errorlog.js";
 import { type Reached, readInstructions } from "./core/instructions.js";
@@ -1729,7 +1729,7 @@ const checks: LoopParts["executor"] = {
 if (parsed.print !== undefined) {
   let failed = false;
   bus.on("error", (e) => {
-    if (failsRun(e)) failed = true;
+    if (loop ? failsTurn(e) : failsRun(e)) failed = true;
   });
   // The first limit that stopped or refused the run's work (release 12a plan, step 19): its line (W5 to W8) said once
   // on stderr, with --json too (A8), the totals (W9) at the run's end, and exit code 3 (A7).
@@ -2001,7 +2001,7 @@ if (parsed.print !== undefined) {
   // protection worked out on the host when it opens, never the gate's view of the box; without it, no review.
   const reviewed: string[] = [];
   // SessionEnd's lines as the user left in full screen or copy mode, escaped, printed to stderr after the review's
-  // (queue.ts, leave; approved by the user, 2026-11-09).
+  // (queue.ts, leave; approved by the user, 2026-11-09), and before them a loop's (App.tsx, windowLoops).
   const left: string[] = [];
   const copied = box?.copy;
   const copy = box && copied && {

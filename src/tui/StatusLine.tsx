@@ -2,8 +2,8 @@ import { Text } from "ink";
 import { useContext } from "react";
 import stringWidth from "string-width";
 import type { BudgetSnapshot } from "../core/budget.js";
-import { costPart, requestsPart, timePart, timeText } from "../core/budgetText.js";
-import { loopPart, nextPart } from "../core/loopText.js";
+import { costPart, requestsPart, timePart } from "../core/budgetText.js";
+import { loopPart, nextPart, untilNext } from "../core/loopText.js";
 import { type Mode, visible } from "../core/permissions.js";
 import { SEARCH_WORDS } from "../search/words.js";
 import { ownRequests, planAllowance } from "../workers/claudeText.js";
@@ -62,13 +62,6 @@ export const k = (n: number) => {
 const used = (i: StatusInfo) => Math.round((100 * i.context) / i.contextWindow!);
 // An allowance's share as a whole percent, rounded to the nearest as the context's is (answers.md item 47).
 const percent = (share: number) => Math.round(100 * share);
-
-// The time to a loop's next round, rounded up: to a whole minute while a minute or more is left, else to a whole second
-// (release 13a, plan 2c, D14); `0s` once it is due, as timeText writes no zero.
-const untilNext = (ms: number) => {
-  const unit = ms >= 60_000 ? 60_000 : 1000;
-  return timeText(Math.max(0, Math.ceil(ms / unit) * unit)) || "0s";
-};
 
 // claude-hud's bar (`coloredBar` and `getContextColor` in its src/render/colors.ts, 0.0.4): ten cells,
 // filled in proportion to the share used, green, then yellow from 70% used and red from 85%.

@@ -37,8 +37,9 @@ afterAll(async () => {
 // (tests/standin/memory.mjs) refuses a launch with memory.
 export const LEAD = ["--lead", "openai:lead", "--no-memory"];
 
-// One reply of the stand-in model: words, tool calls, the cost OpenRouter reports, or a refusal with this status.
-export interface Reply { text?: string; tools?: { name: string; args: unknown }[]; cost?: number; status?: number }
+// One reply of the stand-in model: words, tool calls, the cost OpenRouter reports, `cut` off at the model's output limit, or
+// a refusal with this status.
+export interface Reply { text?: string; tools?: { name: string; args: unknown }[]; cost?: number; cut?: true; status?: number }
 export interface Request { tools?: { function: { name: string } }[]; messages: { role: string; content?: unknown }[] }
 export interface Run { child: ChildProcess; stdout(): string; stderr(): string; closed: Promise<number | null> }
 // A round, started with a channel, the test in the place of its loop's process: `exited` at its "exit", what it sent over the
@@ -67,12 +68,12 @@ export async function harness(reply: (n: number, request: Request) => Reply | Pr
       const n = sent.push(request);
       const json = (code: number, o: unknown) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(o));
       try {
-        const { text, tools, cost, status } = await reply(n, request);
+        const { text, tools, cost, cut, status } = await reply(n, request);
         if (status !== undefined) return json(status, { error: { message: "the stand-in refused", type: "invalid_request_error" } });
         const calls = tools?.map((t, i) => ({ id: `call-${n}-${i}`, type: "function", function: { name: t.name, arguments: JSON.stringify(t.args) } }));
         const message = { role: "assistant", content: text ?? null, ...(calls && { tool_calls: calls }) };
         const usage = { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, ...(cost !== undefined && { cost }) };
-        json(200, { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [{ index: 0, finish_reason: calls ? "tool_calls" : "stop", message }], usage });
+        json(200, { id: "r", object: "chat.completion", created: 0, model: "lead", choices: [{ index: 0, finish_reason: cut ? "length" : calls ? "tool_calls" : "stop", message }], usage });
       } catch (err) {
         json(400, { error: { message: `the test's reply failed: ${String(err)}`, type: "invalid_request_error" } });
       }

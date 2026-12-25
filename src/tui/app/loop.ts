@@ -1,13 +1,12 @@
 import { type Budget, type BudgetOptions, BudgetRefusal, type LimitKind } from "../../core/budget.js";
-import { timeText } from "../../core/budgetText.js";
-import { type Bus, type ErrorEvent, failsRun } from "../../core/bus.js";
+import { type Bus, type ErrorEvent, failsTurn } from "../../core/bus.js";
 import { inLoop, type LoopContext, loopNow, outsideLoop } from "../../core/loopContext.js";
 import { Ledger } from "../../core/loopLedger.js";
 import type { LoopHow } from "../../core/loopRecord.js";
 import { hasLimit, type LimitsSet, localUnderCostAlone } from "../../core/loopRules.js";
 import {
-  ALREADY_RUNNING, costAlone, type Every, everyState, FREE_REQUEST, loopFinished, NO_COMMANDS, noRequest, noteBefore, untilState,
-  waitingForLimit, waitingLine, WINDOW_ENDED, WINDOW_NEEDS_LIMIT, windowRound,
+  ALREADY_RUNNING, costAlone, type Every, everyState, FREE_REQUEST, loopFinished, NO_COMMANDS, noRequest, noteBefore, untilNext,
+  untilState, waitingForLimit, waitingLine, WINDOW_ENDED, WINDOW_NEEDS_LIMIT, windowRound,
 } from "../../core/loopText.js";
 import { visible } from "../../core/permissions.js";
 import type { Ended } from "../../core/session.js";
@@ -433,13 +432,3 @@ export function windowLoops(o: LoopParts) {
     leavesNoLimit,
   };
 }
-
-// The time to the next round as the status line writes it (StatusLine.tsx, untilNext; D14).
-const untilNext = (ms: number) => {
-  const unit = ms >= 60_000 ? 60_000 : 1000;
-  return timeText(Math.max(0, Math.ceil(ms / unit) * unit)) || "0s";
-};
-
-// Whether an error reported during the loop's own turn is a failed request of that turn's: of a kind that fails a -p run
-// (bus.ts), and not one that another task passed on, which names the task (tasks.ts).
-const failsTurn = (e: ErrorEvent) => failsRun(e) && !/^t\d+: /.test(e.attempted);

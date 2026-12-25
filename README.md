@@ -3781,9 +3781,12 @@ more than one word needs straight quotes.
   commands. With the sandbox off that is your own computer, so give it only a command you would run
   yourself. In the sandbox it is a Linux container, with no network unless you turn it on: a check
   that cannot work there fails every round.
-- **Background commands** the model started in a round are waited for before the check.
+- **Background commands** the model started in a round are waited for before the check (in the
+  window, not when the model has said it is stuck).
 - **When the model is stuck** it can say so. The check then runs once more, and if it still fails
   the loop ends.
+- **When a request to the model fails,** or it refuses or its reply is cut off, the loop ends
+  without running the check. A subagent's failed request does not end it.
 
 ### On a timer
 

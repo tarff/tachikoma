@@ -126,7 +126,7 @@ export interface AppProps {
   makeProvider: (spec: string) => Provider;
   bindAsk: (ask: Ask) => void;
   // Takes what the window hands a loop (queue.ts, LoopWindow; release 13a plan, part 2c, piece 3a), once, as the window
-  // opens; without it, as in the program until a loop can start here, nothing takes it.
+  // opens: the tests' alone, as the window's own loop is given it without this (below, windowLoops).
   bindLoop?: (w: LoopWindow) => void;
   // `/login …` and `/logout …`: the words after the command, where to show what it says, a signal
   // Ctrl-C aborts, and how a command is typed here ("/").
@@ -180,7 +180,7 @@ export interface AppProps {
   // names (release 8a plan, Task 7).
   saved: WindowSessions;
   // Takes the lines SessionEnd's hooks said as the user left where the window could not show them, in full screen or copy
-  // mode, escaped, to print once Ink has ended (queue.ts, leave; release 8b plan, Task 10).
+  // mode, escaped, to print once Ink has ended (queue.ts, leave; release 8b plan, Task 10). A loop's too.
   leftLines?: (lines: string[]) => void;
   // Long-term memory's closing as the window is left, once SessionEnd is done (queue.ts, leave; 8d plan, step 27);
   // without it, as in most tests and with memory switched off, leaving only exits.
@@ -490,6 +490,9 @@ export function App(props: AppProps) {
         latest.current.endRun();
         latest.current.say(own && ui.lastSaid.current === own ? line : { ...line, block: true });
         own = ui.lastSaid.current;
+        // Full screen goes with the window, and copy mode's leaving is drawn in place of the conversation, so a line said
+        // while leaving either is handed back too, as SessionEnd's are (queue.ts, endSession).
+        if (ui.leaving.current && (ui.fullNow.current || ui.copy)) ui.leftLines?.([line.text]);
       },
     });
     // A message ending in its one tool call with a row of its own leaves that call's tool line the last said, for its

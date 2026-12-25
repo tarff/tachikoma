@@ -485,6 +485,7 @@ export function readLoop(folder: string): LoopState | "missing" {
   const { spent, add, used: settle } = spending();
   const begun = new Set<string>();
   const totals: TotalsRow[] = [];
+  const counted = new Set<string>(); // the ids in `totals`, as a long loop has thousands
   let limits = start.limits;
   let ran = false;
   let open = false; // a round was begun and its check has not ended
@@ -526,7 +527,8 @@ export function readLoop(folder: string): LoopState | "missing" {
         return until;
       case "totals":
         if (!begun.has(row.id)) return false;
-        if (totals.some((t) => t.id === row.id)) return true;
+        if (counted.has(row.id)) return true;
+        counted.add(row.id);
         totals.push(row);
         spent.requests += row.used.requests;
         spent.units += row.used.units;
@@ -558,7 +560,7 @@ export function readLoop(folder: string): LoopState | "missing" {
     cost: left(limits.cost, used.units),
   };
   const rounds = left(limits.rounds, roundsUsed);
-  const uncounted = [...begun].filter((id) => !totals.some((t) => t.id === id));
+  const uncounted = [...begun].filter((id) => !counted.has(id));
   const finished = until
     ? passed
     : uncounted.length === 0 && (rounds === 0 || (Object.values(budgets).includes(0) && itself(totals.at(-1))));

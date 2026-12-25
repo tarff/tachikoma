@@ -3,9 +3,9 @@ import { cents, dollars, FLAG_NAMES, parseRequests, parseTime, timeText, timeUse
 import type { Part } from "./types.js";
 
 // The words of the loops (release 13a plan, step 1): every line of the plan's section 4 that is not a README sentence,
-// W1 to W59, W68 to W73, W78, W79 and W81, copied as written; and the parsers of --max-rounds and --every. The lines
-// stage 1 shows (section 4 lists them) were approved by the user on 2026-12-22 (answers.md item 17); the others wait
-// for the approval of the stage that first shows them. W74 is in src/core/writerText.ts. As with the spending
+// W1 to W59, W68 to W73, W78, W79 and W81, copied as written; and the parsers of --max-rounds and --every. The user
+// approved the lines stage 1 shows (section 4 lists them) on 2026-12-22 (answers.md item 17), and the others with the
+// stage that first shows them. W74 is in src/core/writerText.ts. As with the spending
 // limits' words (src/core/budgetText.ts), nothing here is escaped: the caller passes a line it shows through visible().
 
 // What can run out for a loop: the budget's three limits, and the rounds.
@@ -359,6 +359,12 @@ export const localSettingStays = (entry: "lead" | "worker" | "fallback", model: 
 // W58: the status line's part; `next` as W52's.
 export const loopPart = (n: number, max?: number) => `loop ${ofMax(n, max)}`;
 export const nextPart = (next: string) => `loop: next in ${next}`;
+// The time to a loop's next round, as W52 and W58 take it, rounded up: to a whole minute while a minute or more is left,
+// else to a whole second (release 13a, plan 2c, D14); `0s` once it is due, as timeText writes no zero.
+export const untilNext = (ms: number) => {
+  const unit = ms >= 60_000 ? 60_000 : 1000;
+  return timeText(Math.max(0, Math.ceil(ms / unit) * unit)) || "0s";
+};
 
 // W59: the commands list; the / menu.
 export const LOOP_COMMAND = "/loop [--until <command>|--every <time> [--max-rounds <n>] <prompt>|stop]";

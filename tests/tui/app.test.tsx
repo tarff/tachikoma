@@ -24169,6 +24169,34 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
         await expectExited(app);
       });
 
+      // Full screen takes what it drew away with it, and copy mode's leaving draws a line of its own, then the review, in place
+      // of the conversation. The copy's box is never gone here, so no review opens.
+      it.each([
+        ["classic, in copy mode", false, true],
+        ["full screen", true, false],
+        ["full screen, in copy mode", true, true],
+        ["plain classic", false, false],
+      ])("loop: /exit during its check in %s says its last line where it is seen, once", async (_name, full, copied) => {
+        const left: string[][] = [];
+        const order: string[] = [];
+        const copy: AppProps["copy"] = {
+          copy: { session: "s1", folder: path.join(tmpdir(), "tachi-no-copy"), manifest: {} as never },
+          stop: async () => (order.push("box"), false),
+          protection: async () => ({ hooks: [], files: [] }),
+          ended: () => order.push("ended"),
+        };
+        const { app, started, closed } = await looping("check", { full, leftLines: (l) => (order.push("line"), left.push(l)), ...(copied ? { copy } : {}) });
+        await press(app, "/exit", "\r");
+        await settled();
+        expect([started[0]!.stopped, order]).toEqual([true, []]);
+        started[0]!.run.stop();
+        await waitFor(() => closed.mock.calls.length === 1);
+        expect(left).toEqual(full || copied ? [[CLOSING]] : []);
+        expect(order).toEqual([...(full || copied ? ["line"] : []), ...(copied ? ["box", "ended"] : [])]);
+        expect(said(app, CLOSING)).toBe(copied ? 0 : 1); // as the window drew it
+        await expectExited(app);
+      });
+
       it("loop: /exit during its turn stops that, says so, and starts nothing more", async () => {
         const { app, started, held, closed } = await looping("turn");
         await press(app, "mine", "\r", "/exit", "\r");

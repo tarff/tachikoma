@@ -65,11 +65,13 @@ says so and advises `--max-time`. The time and money running out stop the check 
 | What happened | Exit code |
 |---|---|
 | The check passed | 0 |
-| A request failed, or a hook stopped the run | 1 |
+| A request of the lead's own failed, or a hook stopped the run | 1 |
 | The check could not be completed, or the loop could not be saved | 1 |
 | A limit ran out, rounds included | 3 |
 | The model reported it was stuck, and one more check failed | 4 (new) |
 | Ctrl-C | 130 |
+
+A subagent's failed request does not end the loop, here or in the window: the lead is told of it and goes on.
 
 However it ends, changed files stay in the copy for `tachi review`; a loop that did not finish keeps its
 copy even with nothing changed (section 4). A line after each round gives its number and the check's
