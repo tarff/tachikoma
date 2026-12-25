@@ -1,13 +1,18 @@
 import { z } from "zod";
-import { Declined } from "../core/permissions.js";
+import type { Budget } from "../core/budget.js";
+import { Declined, type Owner, type PermissionGate } from "../core/permissions.js";
 import type { TypedSkill } from "../core/session.js";
-import type { ToolSpec } from "../core/types.js";
+import type { Provider, ToolSpec } from "../core/types.js";
+import type { Executor } from "../exec/executor.js";
+import type { Hooks } from "../hooks/hooks.js";
 import { skillFile } from "../skills/files.js";
 import { type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
 import type { Skill } from "../skills/load.js";
 import { switchOn } from "../skills/paths.js";
+import type { Choosing } from "../skills/models.js";
 import type { Registry } from "../skills/registry.js";
+import { DEFAULT_TIMEOUT } from "./commands.js";
 import { defineTool, type Tool } from "./tool.js";
 
 // The `skill` tool (release 10 plan, step 12): the model runs a skill with it, by the skill's name and its arguments,
@@ -21,6 +26,8 @@ const DESCRIPTION =
   "folder; that returns the file and does not run the skill.\n\n" +
   "Skills:\n";
 
+type SkillContext = Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
+
 // `uses`: each skill's uses in this session, by listed name, which the call counts and the list drops descriptions by
 // (Q7 (a)); `active`: the `paths` skills switched on (step 14). `context`: what the shared path needs from the launch,
 // read at each call, the session's own gate among it, and the window's way to ask, for a fork skill's model the model
@@ -30,7 +37,7 @@ export interface SkillToolOptions {
   registry: Pick<Registry, "model" | "lookup" | "kept">;
   uses: Map<string, number>;
   active: Set<string>;
-  context: () => Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
+  context: () => SkillContext;
   takeAway: (names: readonly string[]) => void;
   note: (line: string) => void;
 }
@@ -48,6 +55,63 @@ export interface SkillTool extends Tool {
   switchOn(rel: string): void;
   typed(skill: Skill, args: string, ask?: (question: string) => Promise<boolean>): TypedSkill;
 }
+
+// A skill the user typed (SkillTool's `typed`), its run through the shared path in `context`, read as it runs.
+const typedSkill = (skill: Skill, args: string, context: () => SkillContext): TypedSkill => ({
+  fields: {
+    expansion_type: "slash_command",
+    command_name: skill.name,
+    command_args: args,
+    command_source: skill.source,
+  },
+  run: (signal, waiting) =>
+    invoke({ ...context(), skill, args, invokedBy: "user", ...(signal && { signal }), ...(waiting && { waiting }) }),
+});
+
+// Where a loop's round runs its prompt's skill (release 13a plan-stage2c, D16; core/tasks.ts): the round's own folder as
+// its commands see it, gate and hooks, its box's command runner, none with the sandbox off, when no command may run, the
+// model it started with, the owner its questions name, and what it is told the skill's own model with (models.ts).
+export interface RoundPlace {
+  root: string;
+  gate: PermissionGate;
+  hooks?: Hooks;
+  executor?: Executor;
+  model: Provider;
+  owner: Owner;
+  picked: (model: Provider) => void;
+}
+export type RoundSkill = (skill: Skill, args: string, place: RoundPlace) => TypedSkill;
+
+// What a round's skill needs of the launch: how a model is made and the dollar-limit check, as a typed skill's (models.ts),
+// and the way to ask the user in the name of the round.
+export interface RoundLaunch extends Pick<Choosing, "make" | "unpriced"> {
+  sessionId: string;
+  ask?: (question: string, owner: Owner) => Promise<boolean>;
+  budget?: Budget;
+}
+
+// The maker of a round's typed skill (D16): the same path as a typed skill's, in the round's place and never the lead's.
+// `launch` is read as the skill runs.
+export const roundSkills = (launch: () => RoundLaunch): RoundSkill => (skill, args, place) =>
+  typedSkill(skill, args, () => {
+    const { sessionId, make, unpriced, ask, budget } = launch();
+    return {
+      sessionId,
+      projectDir: place.root,
+      cwd: place.root,
+      effort: place.model.effort ?? "",
+      gate: place.gate,
+      ...(place.hooks && { hooks: place.hooks }),
+      ...(place.executor && { executor: place.executor }),
+      where: place.executor ? "box" : "host",
+      timeout: DEFAULT_TIMEOUT,
+      models: { lead: place.model, make, ...(unpriced && { unpriced }), picked: place.picked },
+      subagent: true,
+      // The window shows no owner's name with a question of this kind, so the question names the round itself.
+      ...(ask && { ask: (question: string) => ask(`${place.owner.id}: ${question}`, place.owner) }),
+      ...(budget && { budget }),
+    };
+  });
 
 export function skillTool(o: SkillToolOptions): SkillTool {
   const tool = defineTool(
@@ -90,21 +154,16 @@ export function skillTool(o: SkillToolOptions): SkillTool {
     return { spec: { ...tool.spec, description: DESCRIPTION + l.text }, ...(l.over !== undefined && { over: l.over }) };
   };
   const switched = (rel: string) => switchOn(o.registry, o.active, rel);
-  const typed = (skill: Skill, args: string, ask?: (question: string) => Promise<boolean>): TypedSkill => ({
-    fields: {
-      expansion_type: "slash_command",
-      command_name: skill.name,
-      command_args: args,
-      command_source: skill.source,
-    },
-    run: async (signal, waiting) => {
-      const asking = ask && { ask };
-      const r = await invoke({
-        ...o.context(), skill, args, invokedBy: "user", ...asking, ...(signal && { signal }), ...(waiting && { waiting }),
-      });
-      if (!("refused" in r)) o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
-      return r;
-    },
-  });
+  const typed = (skill: Skill, args: string, ask?: (question: string) => Promise<boolean>): TypedSkill => {
+    const { fields, run } = typedSkill(skill, args, () => ({ ...o.context(), ...(ask && { ask }) }));
+    return {
+      fields,
+      run: async (signal, waiting) => {
+        const r = await run(signal, waiting);
+        if (!("refused" in r)) o.uses.set(skill.name, (o.uses.get(skill.name) ?? 0) + 1);
+        return r;
+      },
+    };
+  };
   return { ...tool, spec: listed(null, () => null).spec, listed, switchOn: switched, typed };
 }

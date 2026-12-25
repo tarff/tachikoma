@@ -280,6 +280,9 @@ function firstOf(
   });
 }
 
+// Whether a skill has commands, as the filling below reads them (release 13a plan-stage2c, piece 5b-i).
+export const hasCommands = (skill: Pick<Skill, "body">) => pieces(skill.body).some((p) => "command" in p);
+
 // Fills the skill's text and runs its commands.
 // A stop throws Cancelled, as the shell tool's does; a gate's own failure,
 // and an executor's (a broken box), are thrown as they come.

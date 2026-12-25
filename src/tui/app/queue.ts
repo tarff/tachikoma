@@ -11,8 +11,9 @@ import {
 import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
+import { outsideLoop } from "../../core/loopContext.js";
 import { type Protection, visible } from "../../core/permissions.js";
-import { cannot, type Expanding, truncate } from "../../core/session.js";
+import { cannot, type Ended, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
 import { CANCELLED } from "../../core/shorten.js";
 import type { CommandTask, Task } from "../../core/tasks.js";
@@ -87,13 +88,31 @@ const keyTaskBroken = (ui: UI, b: KeyBreak) => {
   return b.rule === "time" ? timeStays(b.id, worker) : requestsNeedTime(b.id, worker);
 };
 
+// How a turn, or a command, sent through the window went, for a loop (release 13a plan, part 2c, piece 3a): exactly one of
+// these. `list`: it opened a list, and the queue must hold until that closes. `ended`: it was sent and has ended, `ended`
+// how, as the session says it, if a hook, a limit or the like ended it, and `stopped` whether its own stop was used, as Esc
+// uses it, which a limit's never is; for a command, that it is done. `threw`: something threw, so it did not complete, its
+// error said already.
+export type Sent =
+  | { is: "list" }
+  | { is: "ended"; ended: Ended | void; stopped: boolean }
+  | { is: "threw"; error: unknown };
+
+// What the window hands a loop (App.tsx, bindLoop). Both run in the loop's context the caller is in, or in none, and start
+// nothing after them: the caller says what goes next, and sends one at a time, as nothing here checks that none runs.
+export interface LoopWindow {
+  sendParts: (parts: Part[]) => Promise<Sent>; // a turn from parts already made (sendParts, below)
+  perform: (d: Draft, answers?: boolean) => Promise<Sent>; // what is typed, as the queue sends it (perform, below)
+}
+
 export const queue = (ui: UI, fns: Fns) => {
   // Called without await, so nothing may escape: an unhandled rejection ends the program. The queue
   // goes on after a turn, however it ended, and after `/model` once the list is closed. `answers`: a
-  // turn with nothing typed, to read the background answers waiting.
-  const submit = async (raw: Draft, answers = false) => {
-    if (!(await fns.perform(raw, answers))) fns.next();
-  };
+  // turn with nothing typed, to read the background answers waiting. Outside any loop's context, as next is (below).
+  const submit = (raw: Draft, answers = false) =>
+    outsideLoop(async () => {
+      if ((await fns.perform(raw, answers)).is !== "list") fns.next();
+    });
   // Notification's idle_prompt (release 8e plan, step 18; Q18), from the end of a turn handed to the lead (perform),
   // however it ended: 60 s on, unless a key (state.ts, keyed), a new turn (perform) or the window's closing (leave,
   // App.tsx) ended the wait first, and unless a background subagent is running or waiting then; a background command
@@ -123,7 +142,11 @@ export const queue = (ui: UI, fns: Fns) => {
   // A lead or screen the settings file set waits here as `/lead` and `/screen` would in the queue, the screen also
   // while the terminal is handed over (release 6 design, "When a live change applies"). A lead its PreModelSwitch hooks
   // decide first is taken, and sends nothing until they have: this runs again then (release 8e plan, step 13).
-  const next = () => {
+  // Whatever it starts is started outside any loop's context: a task's change, a budget's or an offer calls it on the
+  // stack of whoever caused it, which may be a loop's own work, and what the window starts by itself is never the loop's
+  // (release 13a plan, part 2c, its D17).
+  const next = () => outsideLoop(dispatch);
+  const dispatch = () => {
     const h = ui.happening();
     if (h.phase.kind === "ended" || h.phase.kind === "review" || h.working || h.waiting) return;
     if (offerNow()) return; // an offer of a skill first, as it waited for the turn that raised it, or the next, to end
@@ -196,8 +219,60 @@ export const queue = (ui: UI, fns: Fns) => {
     return ui.fullNow.current && first.toLowerCase() === "/tasks" && words.length === 1 ? ui.tasks.get(words[0]!) : undefined;
   };
 
-  // True when it opened the model list.
-  const perform = async (raw: Draft, answers = false): Promise<boolean | void> => {
+  // Something threw while it was sent: its error said, once, here.
+  const threw = (error: unknown): Sent => {
+    fns.say({ text: errorText(error), color: "error" });
+    return { is: "threw", error };
+  };
+  // What a turn, a sign-in and the model lists' read share: a stop of its own, given to `work`, and the working line until
+  // it ends, however it does. `turn`: of the lead's, whose totals the line counts from. `users`: the user's own turn.
+  const atWork = async (label: string, turn: boolean, users: boolean, work: (signal: AbortSignal) => Promise<Sent>): Promise<Sent> => {
+    const { signal } = (ui.abort.current = new AbortController());
+    if (turn) ui.command.current = false;
+    ui.doing.current = { label, at: Date.now(), from: turn ? { output: ui.stats.output, cost: ui.stats.cost, unpriced: ui.stats.unpriced } : null };
+    if (turn) {
+      ui.calls.current = [];
+      ui.summary.current = null; // Ctrl+O shows this turn's calls (App.tsx, onShortened)
+      clearTimeout(ui.idleWait.current); // a new turn ends the idle wait (idle, above)
+    }
+    ui.setNow(ui.doing.current.at);
+    ui.setBusy(true);
+    ui.working.current = true;
+    // Finished subagents and commands leave the panel at the user's next turn; after `working`, since the change
+    // it reports would otherwise start the queue.
+    if (users) ui.tasks.clearFinished();
+    try {
+      return await work(signal);
+    } finally {
+      fns.endRun(); // the turn's end, Esc's among them, says the open run of quiet calls (release 8c plan, choice 65)
+      ui.setBusy(false);
+      ui.working.current = false;
+      // The model may have switched branches. Through the Workspace, so it lands just after the turn ends (release 7
+      // plan, Task 14).
+      void ui.workspace.branch().then(ui.setBranch, (err) => fns.say({ text: errorText(err), color: "error" }));
+    }
+  };
+  // A turn from parts already made, as an until-done loop's note is (W41; release 13a plan, part 2c, piece 3a): never read
+  // as a command, nothing fetched from an MCP server, no picture marked, and nothing put back into the prompt box when it
+  // is refused. The caller says what goes next; the queue is left as it is.
+  const sendParts = async (parts: Part[]): Promise<Sent> => {
+    try {
+      return await atWork("Working", true, false, async (signal) => {
+        const ended = await ui.session.send(parts, signal).finally(idle);
+        return { is: "ended", ended, stopped: signal.aborted };
+      });
+    } catch (err) {
+      return threw(err);
+    }
+  };
+
+  // What is typed, or a turn of the background answers waiting (`answers`), and how it went (Sent).
+  const perform = async (raw: Draft, answers = false): Promise<Sent> => {
+    const did = await performed(raw, answers);
+    return typeof did === "object" ? did : did ? { is: "list" } : { is: "ended", ended: undefined, stopped: false };
+  };
+  // Its work: a command gives true when it opened a list.
+  const performed = async (raw: Draft, answers: boolean): Promise<Sent | boolean | void> => {
     const message = trimmed(raw);
     const { text } = message;
     if (!text && !answers) return;
@@ -310,9 +385,7 @@ export const queue = (ui: UI, fns: Fns) => {
       }
       if (words.length && ["/exit", "/errors", "/model", "/screen", "/settings", "/keybindings", "/clear", "/resume", "/hooks", "/mcp", "/rewind", "/undo", "/checkpoint"].includes(command))
         return fns.say({ text: `${command} takes nothing after it.`, color: "error" });
-      ui.abort.current = new AbortController();
       const turn = !account && !listing;
-      if (turn) ui.command.current = false;
       const label =
         account === "login"
           ? "Waiting for the browser"
@@ -323,23 +396,11 @@ export const queue = (ui: UI, fns: Fns) => {
               : turn
                 ? "Working"
                 : "Reading the model lists";
-      ui.doing.current = { label, at: Date.now(), from: turn ? { output: ui.stats.output, cost: ui.stats.cost, unpriced: ui.stats.unpriced } : null };
-      if (turn) {
-        ui.calls.current = [];
-        ui.summary.current = null; // Ctrl+O shows this turn's calls (App.tsx, onShortened)
-        clearTimeout(ui.idleWait.current); // a new turn ends the idle wait (idle, above)
-      }
-      ui.setNow(ui.doing.current.at);
-      ui.setBusy(true);
-      ui.working.current = true;
-      // Finished subagents and commands leave the panel at the user's next turn; after `working`, since the change
-      // it reports would otherwise start the queue.
-      if (turn && !answers) ui.tasks.clearFinished();
-      try {
+      return await atWork(label, turn, turn && !answers, async (signal) => {
+        let ended: Ended | void = undefined;
         // Signing in waits on the browser; Ctrl-C stops it, as it stops a turn.
-        if (account) await ui.login(account, words, (line) => fns.say({ text: line, color: "accent" }), ui.abort.current.signal, "/");
+        if (account) await ui.login(account, words, (line) => fns.say({ text: line, color: "accent" }), signal, "/");
         else if (listing) {
-          const { signal } = ui.abort.current; // this command's own, read before the wait
           const groups = await ui.listModels(signal, (line) => fns.say({ text: line, color: "accent" }));
           if (!signal.aborted) {
             ui.listOpen.current = true;
@@ -349,10 +410,9 @@ export const queue = (ui: UI, fns: Fns) => {
             // queue meanwhile.
             if (ui.printed.current) ui.waitingList.current = groups;
             else ui.setPicker(groups);
-            return true;
+            return { is: "list" };
           }
         } else {
-          const { signal } = ui.abort.current;
           // When the prompt starts being sent, as it leaves the queue for one that waited there, from which its first
           // request waits up to 5 s for PostModelSwitch's text (release 8e plan, step 14; Q23).
           const sent = Date.now();
@@ -378,7 +438,7 @@ export const queue = (ui: UI, fns: Fns) => {
             ui.asking.current?.(question, undefined, undefined, true) ?? Promise.resolve(false);
           const typed = skill && ui.skills!.typed(skill, text.slice(first.length).trim(), ask);
           // The turn's end, whatever came back, starts the idle wait (idle, above).
-          const ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
+          ended = await ui.session.send(read.parts, signal, ui.mcp ? got : undefined, sent, typed).finally(idle);
           if (ended && "unsupplied" in ended) {
             if (refused) fns.say({ text: refused.line, color: "error", block: true }); // the words-back line goes under it
             fns.giveBack(read.draft, before, refused?.said ?? false);
@@ -395,16 +455,10 @@ export const queue = (ui: UI, fns: Fns) => {
           // A prompt a UserPromptSubmit hook blocked or stopped was not sent (approved by the user, 2026-11-09).
           else if (ended && ("blocked" in ended || "unsent" in ended)) fns.giveBack(read.draft, before);
         }
-      } finally {
-        fns.endRun(); // the turn's end, Esc's among them, says the open run of quiet calls (release 8c plan, choice 65)
-        ui.setBusy(false);
-        ui.working.current = false;
-        // The model may have switched branches. Through the Workspace, so it lands just after the turn ends (release 7
-        // plan, Task 14).
-        void ui.workspace.branch().then(ui.setBranch, (err) => fns.say({ text: errorText(err), color: "error" }));
-      }
+        return { is: "ended", ended, stopped: signal.aborted };
+      });
     } catch (err) {
-      fns.say({ text: errorText(err), color: "error" });
+      return threw(err);
     } finally {
       ui.command.current = false; // a command that said nothing leaves no mark for what comes after
     }
@@ -1416,7 +1470,7 @@ export const queue = (ui: UI, fns: Fns) => {
   return {
     submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume,
     pickSession, closeSessions, branch, rename, exportTo, mcpAction, closeMcp, between, switchHooked, switchAllowed,
-    recordPrinted,
+    recordPrinted, sendParts,
   };
 };
 

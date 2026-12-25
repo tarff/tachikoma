@@ -272,6 +272,16 @@ describe("skill tool, the skill's folder line", () => {
     ]);
   });
 
+  it("counts a use of a skill the user types when it runs, and none when it does not", async () => {
+    const alpha = skillOf("alpha");
+    const s = setup([alpha], [true, true, false]);
+    const typed = s.tool.typed(alpha, "now");
+    for (const uses of [1, 2, 2]) {
+      await typed.run();
+      expect([...s.uses]).toEqual([["alpha", uses]]);
+    }
+  });
+
   it("begins a fork skill's subagent task, its whole task, with the line", async () => {
     const ctx = await tempContext();
     const worker = new FakeProvider("w", [reply("found it")]);

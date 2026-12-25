@@ -353,6 +353,25 @@ describe("turnModel", () => {
     expect([r?.model?.id, r?.notes, both.asked]).toEqual([GPT, [], [QUESTION(GPT)]]);
   });
 
+  // Release 13a plan-stage2c, piece 5b-i (its D16): the limits can change while the user or a hook is asked, so the check is
+  // made once more just before the model is used; `picked` is told of a model as it is chosen, and of no other.
+  it("no price: keeps the lead with W25 when the request limit is taken away at the question or while a hook runs, making " +
+    "sure once more just before the model is used", async () => {
+    const line = `/deploy stays on the lead: ${GPT} has no price, so the cost limit needs a time or request limit as well.`;
+    for (const when of ["ask", "hook", "never"] as const) {
+      const budget = new Budget({ limits: { cost: 2 * UNITS_PER_DOLLAR, requests: 10 } });
+      const s = setup({ model: GPT, answers: [true], budget });
+      const picked: string[] = [];
+      const [ask, fire] = [s.i.ask!, s.i.hooks!.fire];
+      s.i.ask = async (q) => (when === "ask" && budget.set("requests", undefined), ask(q));
+      s.i.hooks = { fire: async (...a) => (when === "hook" && budget.set("requests", undefined), fire(...a)) };
+      const r = await turnModel({ ...s.i, picked: (m) => void picked.push(m.id) });
+      expect([r?.model?.id, r?.notes, picked, s.asked.length, s.fired.length]).toEqual(
+        when === "never" ? [GPT, [], [GPT], 1, 1] : [undefined, [line], [], 1, 1],
+      );
+    }
+  });
+
   // Release 12c plan, step 8 (A15; carried from step 2's review): a Claude Code worker counts as priced, so a skill whose
   // model is one of the workers' names, under a dollar limit alone, stays on the lead with W114 in the "not set up" line
   // (cli.tsx's make gives W114 with nothing before the name), not with W25.

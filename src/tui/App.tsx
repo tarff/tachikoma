@@ -37,7 +37,7 @@ import { mouse } from "./app/mouse.js";
 import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
 import { promptKeys } from "./app/promptKeys.js";
-import { queue } from "./app/queue.js";
+import { type LoopWindow, queue } from "./app/queue.js";
 import { review } from "./app/review.js";
 import { rewind } from "./app/rewind.js";
 import { useAppState } from "./app/state.js";
@@ -124,6 +124,9 @@ export interface AppProps {
   segments: Segment[];
   makeProvider: (spec: string) => Provider;
   bindAsk: (ask: Ask) => void;
+  // Takes what the window hands a loop (queue.ts, LoopWindow; release 13a plan, part 2c, piece 3a), once, as the window
+  // opens; without it, as in the program until a loop can start here, nothing takes it.
+  bindLoop?: (w: LoopWindow) => void;
   // `/login …` and `/logout …`: the words after the command, where to show what it says, a signal
   // Ctrl-C aborts, and how a command is typed here ("/").
   login: (verb: "login" | "logout", words: string[], say: (line: string) => void, signal: AbortSignal, prefix: string) => Promise<void>;
@@ -237,7 +240,7 @@ export interface Fns {
   endRun: OutputArea["endRun"]; make: OutputArea["make"]; lookUpWindow: OutputArea["lookUpWindow"];
   submit: QueueArea["submit"]; next: QueueArea["next"]; recordToOpen: QueueArea["recordToOpen"]; leave: QueueArea["leave"];
   perform: QueueArea["perform"]; tasksCommand: QueueArea["tasksCommand"]; recordOf: QueueArea["recordOf"];
-  recordPrinted: QueueArea["recordPrinted"];
+  recordPrinted: QueueArea["recordPrinted"]; sendParts: QueueArea["sendParts"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
@@ -449,6 +452,10 @@ export function App(props: AppProps) {
       });
     };
     ui.bindAsk(ask);
+    ui.bindLoop?.({
+      sendParts: (parts) => latest.current.sendParts(parts),
+      perform: (d, answers) => latest.current.perform(d, answers),
+    });
     // A message ending in its one tool call with a row of its own leaves that call's tool line the last said, for its
     // question's answer to go under (release 7 plan, choice 66). With more such calls than one, none does: an earlier call
     // that asks nothing prints nothing before the last one's question, and its result comes first, so each answer names its
@@ -821,6 +828,7 @@ export function App(props: AppProps) {
     say: fns.say, note: fns.note, noteAlone: fns.noteAlone, endRun: fns.endRun, closeDetail: fns.closeDetail, comeBack: fns.comeBack,
     next: fns.next, lookUpWindow: fns.lookUpWindow, onMouse: fns.onMouse, putFold: fns.putFold, onSettings: fns.onSettings,
     onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords, refreshDetail: fns.refreshDetail,
+    sendParts: fns.sendParts, perform: fns.perform,
   };
   const latest = useRef(handlers);
   latest.current = handlers;
