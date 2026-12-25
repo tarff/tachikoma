@@ -57,6 +57,7 @@ export function useAppState({
   segments,
   makeProvider,
   bindAsk,
+  bindLoop,
   login,
   listModels,
   screen,
@@ -397,7 +398,7 @@ export function useAppState({
     editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, budgetWait, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
     formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,
-    editorRun, budget,
+    editorRun, budget, bindLoop,
   } as const;
 }
 
