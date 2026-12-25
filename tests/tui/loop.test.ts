@@ -1943,12 +1943,13 @@ describe("the window's timer loop: the wait between its rounds", () => {
   it("finds a time limit that ran out while the computer slept within a minute, and starts no round past it", async () => {
     for (const slept of [20, 60]) { // the next round would start at 30
       const w = timed({ limits: { time: 22 * MIN }, counts: "wall" });
+      const still = left(w);
       const ended = w.type(EVERY);
       await round(w, 5);
       w.jump(slept * MIN);
       await w.pass(MIN);
       await ended;
-      expect([w.lines, w.rounds.length]).toEqual([[RUNS, only(1), runsOut(2, 22), "limit: time", N3], 1]);
+      expect([w.lines, w.rounds.length, still()]).toEqual([[RUNS, only(1), runsOut(2, 22), "limit: time", N3], 1, NOBODY]);
     }
   });
 
