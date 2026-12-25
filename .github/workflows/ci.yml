@@ -127,8 +127,10 @@ jobs:
           & "$sfw.exe" npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path node_modules\typescript)) { throw "sfw npm ci installed nothing" }
-      # One file at a time, as in the test-writers job.
-      - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/loopRuns.test.ts tests/loopHarness.test.ts tests/loopWindow.test.ts
+      # One file at a time, as in the test-writers job; verbose prints each test and its time as it ends, so a run cut
+      # off at the limit still shows how far it came, and github-actions, which marks failures, then has to be named
+      # too.
+      - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism --reporter=verbose --reporter=github-actions tests/loopRuns.test.ts tests/loopHarness.test.ts tests/loopWindow.test.ts
 
   # The two largest test files, on a machine of their own (run 49657152686: app.test.tsx 1,198 s and cli.test.ts 999 s
   # of the test job's 1,576 s test step, which then hit the job's limit). The set-up steps are the test job's, but
