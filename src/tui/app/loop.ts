@@ -320,8 +320,11 @@ export function windowLoops(o: LoopParts) {
           if (line !== undefined) o.say(gray(line));
         };
         if (n > 1) await schedule.wait(chosen?.wait ?? null, null, end.signal, waiting);
-        if (named && !end.signal.aborted) await Promise.race([o.readSkills(), new Promise<void>((r) => (cutRead = r))]);
-        while (!end.signal.aborted && o.changing()) await new Promise<void>((r) => (up = r));
+        // The skills are read once nothing is being changed, and again after a change that began meanwhile (D18).
+        do {
+          while (!end.signal.aborted && o.changing()) await new Promise<void>((r) => (up = r));
+          if (named && !end.signal.aborted) await Promise.race([o.readSkills(), new Promise<void>((r) => (cutRead = r))]);
+        } while (!end.signal.aborted && o.changing());
       } finally {
         look = () => {};
         loop.next = undefined;

@@ -25016,28 +25016,51 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       expect([m.started(), m.loops.running]).toEqual([1, undefined]);
     });
 
-    // Piece 15: the change begins once the round is due, while its skill is read.
-    it("loop: a round whose skill is being read as /clear begins starts once that is over, under the new session", async () => {
-      const { home } = skillHome("fixer", "Fix it.");
+    // Piece 15: the skill is read once nothing is being changed any more.
+    it.each(["changed", "deleted"])("loop: a skill %s while /resume's list is open at a round's start is taken as it is once the list is closed", async (how) => {
+      const { home, dir, write } = skillHome("fixer", "Fix it.");
+      const m = await waiting({ save: true, sessions: await other(), skills: { home } }, "/loop --every 30m --max-rounds 2 /fixer");
+      await type(m.app, "/resume");
+      await until(m.app, "another talk");
+      await heldBack(m);
+      if (how === "changed") write("Mend it.");
+      else rmSync(path.join(dir, "SKILL.md"));
+      await press(m.app, "\u001b");
+      if (how === "changed") {
+        await onceUnder(m);
+        expect(texts(m.worker.asked[1]!.messages.at(-1)!)).toEqual(["/fixer", "Mend it.\n"]);
+        return;
+      }
+      await untilOnScreen(m.app, "A loop's prompt cannot be a command (/fixer).");
+      await untilOnScreen(m.app, "Round 2 sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.");
+      expect([m.started(), m.loops.running]).toEqual([1, undefined]);
+    });
+
+    // The change begins once the round is due, while its skill is read.
+    it("loop: a round whose skill is being read as /clear begins starts once that is over and the skill read again, under the new session", async () => {
+      const { home, write } = skillHome("fixer", "Fix it.");
       const { hooks, runs, go } = holding();
       const m = await waiting({ save: true, hooks, skills: { home } }, "/loop --every 30m --max-rounds 2 /fixer");
       const { id } = m.session;
       const real = Registry.prototype.read;
-      let free!: () => void;
+      const reads: (() => void)[] = [];
       const read = vi.spyOn(Registry.prototype, "read").mockImplementation(async function (this: Registry, ...a) {
-        await new Promise<void>((r) => (free = r));
+        await new Promise<void>((r) => reads.push(r));
         return real.apply(this, a);
       });
       onTestFinished(() => void read.mockRestore());
       m.clock.move(HALF_HOUR);
-      await waitFor(() => free !== undefined);
+      await waitFor(() => reads.length === 1);
       await type(m.app, "/clear");
       await waitFor(() => runs.length === 1);
-      free();
+      reads[0]!();
       await heldBack(m);
+      write("Mend it.");
       go();
+      await waitFor(() => reads.length === 2);
+      reads[1]!();
       await onceUnder(m, id);
-      expect(texts(m.worker.asked[1]!.messages.at(-1)!)).toEqual(["/fixer", "Fix it.\n"]);
+      expect([reads.length, texts(m.worker.asked[1]!.messages.at(-1)!)]).toEqual([2, ["/fixer", "Mend it.\n"]]);
     });
 
     // `/resume` and `/loop` in one read of the terminal, as for an until-done loop.

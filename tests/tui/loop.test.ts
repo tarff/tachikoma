@@ -2263,22 +2263,74 @@ describe("the window's timer loop: a skill as its prompt", () => {
     expect([nextWait?.spec.name, after?.length, skill]).toEqual(["next_wait", 1, { skill: w.skills.disk.get("/my-skill"), args: "a" }]);
   });
 
-  it("starts none while the skills are read, nor while the conversation is changed as they are, then one", async () => {
+  it("starts none while the skills are read, and reads them again after each change of the conversation that began meanwhile, then starts one", async () => {
     const { w, go } = slow();
+    const change = async (on: boolean) => {
+      w.front.changing = on;
+      w.wake();
+      await settle();
+    };
     const ended = w.type(TYPED);
     await settle();
     expect([w.said, w.rounds]).toEqual([[RUNS3], []]);
-    w.front.changing = true;
-    w.wake();
+    for (const reads of [1, 2]) { // the second change begins during the second read
+      await change(true);
+      await go();
+      expect([w.rounds.length, w.skills.reads]).toEqual([0, reads]);
+      await change(false);
+      expect([w.rounds.length, w.skills.reads]).toEqual([0, reads + 1]);
+    }
+    const changed = skillOf("changed");
+    w.skills.disk.set("/my-skill", changed);
     await go();
-    expect(w.rounds).toHaveLength(0);
-    w.front.changing = false;
-    w.wake();
-    await settle();
-    expect([w.rounds.length, w.skills.reads]).toEqual([1, 1]);
+    expect([w.skills.reads, handed(w)]).toEqual([3, [["/my-skill a  b", { skill: changed, args: "a  b" }]]]);
     w.stop("stopped");
     w.rounds[0]!.end("stopped");
     await ended;
+  });
+
+  it("reads them once the conversation's change is over that held the round, so the skill is as it is then, or gone", async () => {
+    for (const changed of [skillOf("changed"), undefined]) {
+      const w = window({ hand: true, rounds: [undefined!, WAITS] });
+      const ended = w.type(TYPED);
+      await settle();
+      w.front.changing = true;
+      await w.pass(40 * MIN);
+      if (changed) w.skills.disk.set("/my-skill", changed);
+      else w.skills.disk.delete("/my-skill");
+      w.front.changing = false;
+      w.wake();
+      await settle();
+      expect(w.skills.reads).toBe(2);
+      if (changed) {
+        expect(handed(w).slice(1)).toEqual([["/my-skill a  b", { skill: changed, args: "a  b" }]]);
+        w.stop("stopped");
+        w.rounds[1]!.end("stopped");
+      }
+      await ended;
+      if (!changed) expect([w.said, w.rounds.length]).toEqual([[RUNS3, fine(1), GONE(), NONE(2)], 1]);
+    }
+  });
+
+  it("ends at once at a stop or a limit in the change of the conversation, and in the read after it", async () => {
+    const ways: [(w: ReturnType<typeof window>) => void, string[]][] = [
+      [(w) => w.stop("stopped"), [STOP]],
+      [(w) => w.stop("closing"), ["The loop ended: the window is closing."]],
+      [(w) => w.request(100), ["limit: cost", N3]],
+    ];
+    for (const [end, last] of ways)
+      for (const again of [false, true]) {
+        const { w, go } = slow({ limits: { cost: 100 } });
+        const ended = w.type("/loop --every 30m /my-skill");
+        await settle();
+        w.front.changing = true;
+        await go();
+        if (again) (w.front.changing = false), w.wake();
+        await settle();
+        end(w);
+        await ended;
+        expect([w.said, w.rounds, w.skills.reads, w.wakes.size]).toEqual([[RUNS, ...last], [], again ? 2 : 1, 0]);
+      }
   });
 
   it("ends at once at a stop or a limit while the skills are read, that being what it says though the skill is gone too", async () => {
