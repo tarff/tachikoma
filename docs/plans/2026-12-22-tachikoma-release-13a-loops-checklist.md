@@ -4,8 +4,9 @@ Every step here is for you, in your own Windows PowerShell 5.1 window, on this P
 model, a stand-in terminal and, but for one test, a stand-in Docker. So a real model in a real terminal is what only you
 can check.
 
-**The merge waits for part 1 only.** The rest can be done in any order, or left out. The parts used most come first, the
-rare ones last. Tick the box of each step that did what is written.
+**The merge waits for parts 1 and 2 only.** Part 2 is one request, in full screen, as you normally use it. The rest can be
+done in any order, or left out. The parts used most come first, the rare ones last. Tick the box of each step that did what
+is written.
 
 You type what stands `like this`, or in a block. What should then appear is quoted word for word; numbers, times, ids, paths
 and the model's own words differ. A long line is broken over two in your window.
@@ -72,6 +73,7 @@ Say hello.
 name: fork
 description: Writes a file in a subagent of its own
 context: fork
+disable-model-invocation: true
 ---
 Create the file forked.txt with the word fork in it. Do nothing else.
 '@ | Set-Content -Encoding ascii .tachikoma\skills\fork\SKILL.md
@@ -106,6 +108,7 @@ Good to know:
 - **Cost:** each part says how many model requests it took with the stand-in model. A real model often makes a few more. What
   they cost was not measured. `--max-cost 0.50` is the figure of the earlier checklists; it only keeps a trial from running
   on, and is not tuned.
+- If your settings have a `status` list of their own without `loop`, the bottom line shows nothing about the loop. That is not a fault.
 - `t1`, `t2` and so on count from the start of a window, so start each part of the window in a new one.
 
 ## 1. The ten minutes that matter most
@@ -121,14 +124,14 @@ Start-Tachi @haiku --sandbox off --mode ask --max-cost 0.50 --classic
 
    `/loop --until "node check.js" --max-rounds 3 Create colours.txt with only the word red in it. After that, do what the check asks for.`
 
-   `Loop: until "node check.js" passes, round 1 of 3.` Then a question, `Allow write`, the file, `? [y/n]`. Press `y`, here and
-   at each question of this step.
+   `Loop: until "node check.js" passes, round 1 of 3.` Then a question, `Allow write`, the file, `? [y/n]`. Press `y`, and
+   again for each write of `colours.txt` or run of `node check.js`. Press Esc for anything else.
 2. [ ] `Round 1 of 3: the check failed (exit code 1).` The bottom line shows `loop 2 of 3`, and the model goes on by itself. Then
    `Round 2 of 3: the check passed.` and `The loop is done: the check passed.` (If the model wrote green at once, it is over
    after round 1. Then it had read `check.js`.)
 3. [ ] **Stopping.** `/loop --until "sleep 60" --max-rounds 2 say hello`. When `Running the check` shows, `/loop stop`:
    `The loop was stopped.`
-4. [ ] **On a timer.** `/loop --every 2m --max-rounds 3 add a line saying hello to notes.txt`
+4. [ ] **On a timer.** `/loop --every 2m --max-rounds 3 add one more line saying hello to notes.txt, even if it already has one`
 
    `Loop: every 2m, round 1 of 3 running.`, and under it `This loop's rounds can read and edit files but not run commands, as
    the sandbox is off.`
@@ -137,15 +140,14 @@ Start-Tachi @haiku --sandbox off --mode ask --max-cost 0.50 --classic
    your PC's clock. The bottom line counts down: `loop: next in 2m`, and in the last minute second by second.
 6. [ ] In that wait, `what is 2 plus 2?` The model answers, and the countdown goes on.
 7. [ ] **Saying no.** Round 2 starts by itself and asks the same for `t2`. Press Esc. The loop goes on: `Waiting: round 3 starts at`.
-   (Its line still says `finished.`: the round did its work, but nothing was merged.)
+   (Its line still says `finished.`: the round did its work, but nothing was merged.) If no question came, the model changed nothing
+   in that round: that is not a fault. Note it; step 9's last line then does not come either.
 8. [ ] `/loop stop` in the wait: `The loop was stopped.` Then `/budget`: its last line begins with `Cost:` and what this window
    spent.
 9. [ ] **Leaving.** `/loop --every 2m --max-rounds 2 say hello`, and at `Waiting: round 2 starts at`, `/exit`:
    `The loop ended: the window is closing.` The window closes at once, and `Changes of 1 subagent are kept for review; tachi
    review lists them.` is step 7's no.
 10. [ ] `Get-Content notes.txt` shows `hello` once, from round 1 alone.
-
-**That is what the merge waits for.** If all ten were right, say so. If one was not, its number and what you saw are enough.
 
 ## 2. The same in full screen
 
@@ -162,6 +164,9 @@ Start-Tachi @haiku --sandbox off --mode ask --max-cost 0.50
    loop's own lines are grey. Say so if either is hard to read in your colours.
 4. [ ] `/exit` in the wait. The window closes at once. `The loop ended: the window is closing.` is **not** seen here, as it goes
    with the full screen: a known limit.
+
+**That is what the merge waits for.** If every step of parts 1 and 2 was right, say so. If one was not, its part, its number and what you
+saw are enough.
 
 ## 3. Until a command passes: the rest
 
@@ -208,7 +213,7 @@ Start-Tachi @haiku --sandbox off --mode ask --classic
    `Loop: every 3m, round 1 of 3 running.`, and under it the line about commands.
 5. [ ] At once, while the story is being written: `what is 2 plus 2?` You get the answer, and the round goes on.
 6. [ ] When the round ends: `Loop round 1 of 3 (t1): finished. /tasks t1 shows its answer.`, then `Waiting: round 2 starts at` and
-   the time. (If your settings have a `status` list of their own without `loop`, the bottom line shows no countdown.)
+   the time.
 7. [ ] `/tasks t1`: the story.
 8. [ ] `/loop`: `Loop: every 3m, round 1 of 3, next in 2m.` (or `3m`)
 9. [ ] `/loop --every 5m --max-rounds 2 say hi`: `A loop is already running; /loop stop ends it.`
@@ -374,12 +379,13 @@ Start-Tachi @haiku --sandbox off --mode ask --classic --time-counts wall
 3. [ ] **With nothing named, each round works in a copy of its own:**
 
    ```powershell
-   Start-Tachi @haiku --sandbox copy --mode never -p "write the word hello in the file night.txt" --every 1m --max-rounds 2 --max-cost 0.50; $LASTEXITCODE
+   Start-Tachi @haiku -p "write the word hello in the file night.txt" --every 1m --max-rounds 2 --max-cost 0.50; $LASTEXITCODE
    ```
 
    Twice `Copying`, `Starting the sandbox...` and `Changes kept for review: tachi review` with a name; between them `Round 1 of 2:
    finished.` and the waiting line; at the end `The loop finished: 2 of 2 rounds.` and `0`. `Test-Path night.txt` says `False`, and
-   `Start-Tachi review` lists both copies.
+   `Start-Tachi review` lists both copies. (If your settings file has a `sandbox` or `mode` of its own, that one counts, and this step may
+   differ.)
 4. [ ] **Ctrl-C in a long check, and the time used is kept:**
 
    ```powershell
@@ -394,7 +400,8 @@ Start-Tachi @haiku --sandbox off --mode ask --classic --time-counts wall
 7. [ ] `Start-Tachi loop resume <id>`, and Ctrl-C in the check again. Then step 6's line once more: the figure has grown by that run,
    not started again, and the time in which nothing ran is not in it.
 8. [ ] `Start-Tachi loop resume <id>`, and leave it alone: `Carrying on loop`, then `Round 1 of 3: the check passed.` Then
-   `Start-Tachi loop`: `No unfinished loops in this folder.`
+   `Start-Tachi loop`: `No unfinished loops in this folder.` (If you did part 10 or 11 first, their loops `closed` and `held` may still be
+   listed.)
 
 ## 10. Loops that are cut off
 
@@ -541,11 +548,12 @@ These are in the README, under "Loops" and "Loops' limits". A step that runs int
 ## Cleaning up
 
 1. [ ] `Start-Tachi review` lists the copies these trials left. Discard only rows with your `loop-try` folder in them, one by one:
-   `Start-Tachi review <name> --discard`, then `y`. For the loop `closed` of part 10 and, if you did not finish it, `held` of part 11,
-   `Start-Tachi loop` still shows a row; it goes by itself after 30 days without a change.
+   `Start-Tachi review <name> --discard`, then `y`. `<name>` is the row's first word only, such as `<long id>/t2`, without the part in
+   brackets. For the loop `closed` of part 10 and, if you did not finish it, `held` of part 11, `Start-Tachi loop` still shows a row;
+   it goes by itself after 30 days without a change.
 2. [ ] `docker ps -a --filter label=tachikoma.session` lists nothing with every Tachikoma window closed.
 3. [ ] If you did part 7, step 6: your settings file has no `ollama:any-name` in it any more.
-4. [ ] The scratch folder can go. Only trial files are in it:
+4. [ ] The scratch folder can go. Only trial files are in it. Close every other PowerShell window you used for this list first.
 
    ```powershell
    Set-Location $HOME
@@ -563,11 +571,12 @@ shell, on a checkout of this release:
   `--until "test -f key.txt"`, and part 5's step 6 has `ls` in place of `dir`. No automatic job on GitHub runs the window's loop tests on
   either system, and there is no job for macOS at all.
 - [ ] **Linux:** part 6 with `--sandbox live`. On an ordinary Windows or macOS folder that is refused (`Live link is refused: this folder
-  ignores letter case`), so a loop in a live link with real Docker has never run.
+  ignores letter case`), so a loop in a live link with real Docker has never run. With `live` the files change in the folder itself, and
+  step 5's review does not come.
 - [ ] **Linux and macOS:** closing the terminal in part 10, which tells a program in another way there than on Windows.
 - [ ] **Any system:** a skill in a network folder or a synchronised one, looped as in part 5.
 
 ## What to tell me
 
-For part 1: that it was right, or the step that was not and what you saw. For the others: the numbers of the steps that differed, with the
-words on the screen, and what you left out. A step with "note" in it asks for that figure.
+For parts 1 and 2: that they were right, or the step that was not and what you saw. For the others: the numbers of the steps that
+differed, with the words on the screen, and what you left out. A step with "note" in it asks for that figure.
