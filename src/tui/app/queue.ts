@@ -12,7 +12,7 @@ import type { ErrorEvent } from "../../core/bus.js";
 import { summarize } from "../../core/errorlog.js";
 import { exportText } from "../../core/exportText.js";
 import { outsideLoop } from "../../core/loopContext.js";
-import { costLeftAlone, lastLimit, NOT_RUNNING } from "../../core/loopText.js";
+import { costLeftAlone, lastLimit, localNotLead, NOT_RUNNING } from "../../core/loopText.js";
 import { type Protection, visible } from "../../core/permissions.js";
 import { cannot, type Ended, type Expanding, truncate } from "../../core/session.js";
 import { listSessions } from "../../core/sessions.js";
@@ -28,6 +28,7 @@ import { until } from "../../mcp/tools.js";
 import { type MemoryState, NO_UV } from "../../memory/memory.js";
 import { LESSONS } from "../../memory/paths.js";
 import { LONGEST_ENTRY } from "../../memory/saver.js";
+import { local } from "../../providers/pricing.js";
 import { canonicalName, switchFields, type SwitchSource } from "../../providers/switching.js";
 import { appliedSomething, dropIfNothing } from "../../sandbox/copies.js";
 import { copyLock } from "../../sandbox/snapshot.js";
@@ -81,6 +82,9 @@ export const takingPart = (ui: UI) =>
 // first, so a refusal names it. One the change replaces is still counted, which refuses nothing: it passed this check
 // when it began to take part, and no limit can be removed past it since (budgetCommand).
 export const unpricedWith = (ui: UI, id: string) => ui.budget?.controller.unpriced([id, ...takingPart(ui)]);
+// Whether `id` may not take part while a loop runs (release 13a plan, part 2c, its D15): it runs on this computer and costs
+// nothing, and the loop would have no limit left without the cost limit, which so is its only one and would never run out.
+export const freeUnderCostAlone = (ui: UI, id: string) => local(id) && ui.loops.current?.leavesNoLimit("cost", undefined) === "none";
 // W110 (release 12c plan, step 10): the line of a /budget change that would break a running key task's rules, naming
 // the task and its worker as W91 shows it. The budget holds key tasks only; the model, if any, is read from the task's
 // `model` (step 9).
@@ -963,11 +967,13 @@ export const queue = (ui: UI, fns: Fns) => {
   // typed waits in the queue, and Ctrl-C stops it, quietly, the lead staying as it was, as a stopped turn says nothing.
   // PreModelSwitch's hooks decide it before the shortening, in the same state, `source` saying which of the two asked
   // (release 8e plan, step 13); one they stop shortens nothing. Before both, a model a dollar limit standing alone
-  // could not count is refused with W23, red, as the switch refused below (release 12a plan, step 21).
+  // could not count is refused with W23, red, as the switch refused below (release 12a plan, step 21); then a free one that
+  // would leave a running loop with no limit that runs out, with W56 (release 13a plan, part 2c, piece 13).
   const leadTo = async (spec: string, source: "command" | "picker" = "command") => {
     const provider = fns.make(spec);
     const unpriced = unpricedWith(ui, provider.id);
     if (unpriced !== undefined) return fns.say({ text: notLead(unpriced), color: "error" });
+    if (freeUnderCostAlone(ui, provider.id)) return fns.say({ text: localNotLead(visible(provider.id)), color: "error" });
     const hooked = switchHooked(provider);
     // With nothing to shorten, or no window to look up, no check can be needed: the switch is made at once, so a prompt
     // typed straight after /lead waits for it in the queue as one of its own (Task 13's spec review); with hooks to
@@ -1510,7 +1516,8 @@ export const queue = (ui: UI, fns: Fns) => {
   // read or copied is said in red, and the window stays in its session (design, "When something goes wrong"). It leads
   // with its saved lead, switched to as /lead switches, once its conversation is loaded; one that cannot be made leaves
   // the window's leading, with the launch's line (user, 2026-11-06: "The session's saved lead"); so does one a dollar
-  // limit standing alone could not count, with W23 in that line's place (release 12a plan, step 21).
+  // limit standing alone could not count, with W23 in that line's place (release 12a plan, step 21), and a free one during
+  // a loop with that limit alone, with W56 there (release 13a plan, part 2c, piece 13).
   const pickSession = async (id: string) => {
     ui.listOpen.current = false;
     ui.setSessions(null);
@@ -1535,6 +1542,10 @@ export const queue = (ui: UI, fns: Fns) => {
         const unpriced = unpricedWith(ui, lead.id);
         if (unpriced !== undefined) {
           gone = notLead(unpriced);
+          return now;
+        }
+        if (freeUnderCostAlone(ui, lead.id)) {
+          gone = localNotLead(visible(lead.id));
           return now;
         }
         made = lead;
