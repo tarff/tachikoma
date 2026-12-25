@@ -6,7 +6,7 @@ import type { Provider, ToolSpec } from "../core/types.js";
 import type { Executor } from "../exec/executor.js";
 import type { Hooks } from "../hooks/hooks.js";
 import { skillFile } from "../skills/files.js";
-import { type Invoking, invoke } from "../skills/invoke.js";
+import { type Forking, type Invoking, invoke } from "../skills/invoke.js";
 import { listing } from "../skills/listing.js";
 import type { Skill } from "../skills/load.js";
 import { switchOn } from "../skills/paths.js";
@@ -70,7 +70,8 @@ const typedSkill = (skill: Skill, args: string, context: () => SkillContext): Ty
 
 // Where a loop's round runs its prompt's skill (release 13a plan-stage2c, D16; core/tasks.ts): the round's own folder as
 // its commands see it, gate and hooks, its box's command runner, none with the sandbox off, when no command may run, the
-// model it started with, the owner its questions name, and what it is told the skill's own model with (models.ts).
+// model it started with, the owner its questions name, what it is told the skill's own model with (models.ts), none once
+// that takes part no longer by the round's choice, and the subagents' tasks, for a skill that runs as one (`context: fork`).
 export interface RoundPlace {
   root: string;
   gate: PermissionGate;
@@ -78,7 +79,8 @@ export interface RoundPlace {
   executor?: Executor;
   model: Provider;
   owner: Owner;
-  picked: (model: Provider) => void;
+  picked: (model: Provider | undefined) => void;
+  tasks: Forking["tasks"];
 }
 export type RoundSkill = (skill: Skill, args: string, place: RoundPlace) => TypedSkill;
 
@@ -107,6 +109,20 @@ export const roundSkills = (launch: () => RoundLaunch): RoundSkill => (skill, ar
       timeout: DEFAULT_TIMEOUT,
       models: { lead: place.model, make, ...(unpriced && { unpriced }), picked: place.picked },
       subagent: true,
+      // Its subagent is the round's own, working in a copy of the round's and merged into it, and always waited for. Once
+      // started, it names its model as taking part itself.
+      fork: {
+        wait: true,
+        tasks: {
+          start: (task, opts) => {
+            const t = place.tasks.start(task, { ...opts, parent: place.owner.id });
+            place.picked(undefined);
+            return t;
+          },
+          get worker() { return place.tasks.worker; },
+          writes: place.tasks.writes,
+        },
+      },
       // The window shows no owner's name with a question of this kind, so the question names the round itself.
       ...(ask && { ask: (question: string) => ask(`${place.owner.id}: ${question}`, place.owner) }),
       ...(budget && { budget }),

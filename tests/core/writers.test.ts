@@ -19,6 +19,7 @@ import { type BoxKit, decide, type Decided, keptPlaces, type Kit, leadKept, merg
 import { conflictOff, finishingMerge, inKeptCopy, judgeRefused, LEFT_OUT, NOT_MERGED, nothingMerged, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
 import type { Executor } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
+import type { Workspace } from "../../src/exec/workspace.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { pathsFor } from "../../src/hooks/tools.js";
@@ -121,6 +122,7 @@ async function world(o: {
   box?: (project: string) => BoxKit;
   executor?: Executor; // the lead's
   roundSkill?: TasksOptions["roundSkill"];
+  max?: number; // --max-tasks
 }) {
   const top = privateTemp("tachi-writers-");
   const data = path.join(top, "data");
@@ -161,7 +163,7 @@ async function world(o: {
   const made = (worker = o.worker) =>
     new Tasks({
       bus,
-      max: 8,
+      max: o.max ?? 8,
       worker: () => worker,
       system: "sub",
       tools: SUBAGENT_TOOLS,
@@ -174,7 +176,7 @@ async function world(o: {
     });
   const tasks = made();
   const write = (task = "change things", on = tasks) => on.start(task, { description: "edit", background: false, writes: true });
-  return { top, data, project, asked, judged, merges, tasks, made, bus, copyOf, work: (id = "t1") => path.join(copyOf(id), "work"), write };
+  return { top, data, project, gate, asked, judged, merges, tasks, made, bus, copyOf, work: (id = "t1") => path.join(copyOf(id), "work"), write };
 }
 
 // Waits until the held worker has had `n` requests; a writer's first comes after its copy is made.
@@ -2628,13 +2630,37 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
   const failed = (command: string) => `Shell command permission check failed for pattern "${command}"`;
   const text = (messages: Message[] | undefined) => (messages?.[0]?.parts ?? []).flatMap((p) => (p.type === "text" ? [p.text] : [])).join("|");
 
+  // A round's box's workspace, its copy's work/ seen as /work, as tests/sandbox/writerBox.test.ts stands it in.
+  function mapped(work: string): Workspace {
+    const local = new LocalWorkspace(work, [{ path: work, write: true }]);
+    const toHost = (s: string) => (s === "/work" || s.startsWith("/work/") ? path.join(work, ...s.slice("/work".length).split("/")) : s);
+    const toBox = (v: unknown): unknown => {
+      if (typeof v === "string") {
+        const rel = path.relative(work, v);
+        return path.isAbsolute(v) && !rel.startsWith("..") && !path.isAbsolute(rel) ? path.posix.join("/work", ...rel.split(path.sep)) : v;
+      }
+      if (Array.isArray(v)) return v.map(toBox);
+      return v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, toBox(x)])) : v;
+    };
+    return new Proxy(local, {
+      get(target, key) {
+        if (key === "root") return "/work";
+        const value: unknown = Reflect.get(target, key);
+        if (typeof value !== "function") return value;
+        return async (...args: unknown[]) => toBox(await (value as (...a: unknown[]) => Promise<unknown>).apply(target, args.map((a) => (typeof a === "string" ? toHost(a) : a))));
+      },
+    }) as unknown as Workspace;
+  }
+
   // `sandbox`: with "box", each round has a box of its own; `ran` holds what was started in one, with its folder, and
   // `onHost` what the lead's own runner was given. `add <file>` writes that file in the round's copy, `serve` runs until it
-  // is stopped, anything else ends at once with `out of <command>`. `launch`: more of what the launch gives a skill.
+  // is stopped, anything else ends at once with `out of <command>`; `boxes`, the writers' whose boxes were started.
+  // `launch`: more of what the launch gives a skill.
   async function skilled(o: Omit<Parameters<typeof world>[0], "box" | "executor" | "roundSkill"> & { sandbox?: "off" | "box"; launch?: Partial<ReturnType<Parameters<typeof roundSkills>[0]>> }) {
     const ran: { command: string; cwd: string }[] = [];
     const onHost: string[] = [];
     const stops: string[] = [];
+    const boxes: string[] = [];
     const never = () => Promise.reject(new Error("not used"));
     const box = (project: string): BoxKit => {
       const run: DockerRun = async (args, more = {}) => {
@@ -2642,7 +2668,8 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
         if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
         return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], more);
       };
-      const start: BoxKit["start"] = async (copy) => {
+      const start: BoxKit["start"] = async (copy, id) => {
+        boxes.push(id);
         const executor: Executor = {
           exec: never,
           start: (handed, cwd) => {
@@ -2653,8 +2680,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
             return { ...r, stop: () => (stops.push(command), stop()) };
           },
         };
-        const workspace = Object.assign(new LocalWorkspace(copy.work, [{ path: copy.work, write: true }]), { root: "/work" });
-        return { executor, workspace, stop: async () => true };
+        return { executor, workspace: mapped(copy.work), stop: async () => true };
       };
       return { lead: new BoxWorkspace("lead", run, project), shell: "bash", start, fits: () => true, claude: never };
     };
@@ -2667,7 +2693,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     w.bus.on("hook-note", (line) => void said.push(line));
     const start = (skill: Skill, args = "", round: Omit<LoopRound, "skill"> = {}) =>
       w.tasks.start(`/deploy${args && ` ${args}`}`, { description: "loop round 1", background: true, writes: true, round: { ...round, skill: { skill, args } } });
-    return { ...w, ran, onHost, stops, said, start };
+    return { ...w, ran, onHost, stops, boxes, said, start };
   }
 
   it("loop round skill: with the sandbox off, a skill without commands runs: its typed line, its text filled in, then the note", async () => {
@@ -2925,5 +2951,243 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     other.answer("done");
     await t.done;
     expect(w.tasks.takingPart()).toEqual([]);
+  });
+
+  // Piece 5b-ii (D16, point 7): a skill that is itself to run as a subagent (`context: fork`) starts it as the round's own.
+  // The merges are the real ones, the round's into the project and its subagent's into the round's copy.
+  const fork = (body: string, front = "") => deploy(body, `context: fork\n${front}`);
+  async function forked(o: Omit<Parameters<typeof skilled>[0], "merge">) {
+    let w!: Awaited<ReturnType<typeof skilled>>;
+    // At the round's merge: whether new.txt is in its copy, and in the project.
+    const atMerge: boolean[][] = [];
+    const has = (...at: string[]) => existsSync(path.join(...at, "new.txt"));
+    const merge: Kit["merge"] = (copy, answer, m) => {
+      atMerge.push([has(copy.work), has(w.project)]);
+      return mergeCopy(copy, answer, m, { gate: w.gate, folder: w.project, data: w.data, where: WHERE.project, filesChanged: () => {}, say: () => {} });
+    };
+    w = await skilled({ mode: "project", ...o, merge });
+    const child = () => w.tasks.get("t2") as SubagentTask;
+    return { ...w, atMerge, child, added: () => has(w.project) };
+  }
+  const ADD = callTool("c1", "write_file", { path: "new.txt", content: "hi" });
+  const FOLDER = "Base directory for this skill: /skills/deploy\n\n";
+  const INTO_ROUND = "added it\n\nMerged 1 file from t2: new.txt (added).";
+
+  it("loop round fork: with one task place, its writing subagent's change reaches the round's copy, and the project only by the round's merge", async () => {
+    const worker = new FakeProvider("w", [ADD, reply("added it"), reply("done")]);
+    const w = await forked({ worker, max: 1 });
+    const t = w.start(fork("Add $0."), "new.txt", { after: [{ type: "text", text: noteBefore("look at b.txt"), from: "note" }] });
+    expect(await t.done).toEqual({ state: "done", text: "done\n\nMerged 1 file from t1: new.txt (added)." });
+    expect([w.atMerge, w.added(), t.round]).toEqual([[[true, false]], true, {}]);
+    expect(w.child()).toMatchObject({ parent: "t1", writes: true, background: false, description: "skill deploy", state: "done", answer: INTO_ROUND });
+    expect(w.child()).not.toHaveProperty("round");
+    // The filled text is its whole task; the round then answers with its answer in the skill's place, before the note.
+    expect(worker.seen.map((m) => m[0]!.parts)).toEqual([
+      ...[0, 1].map(() => [{ type: "text", text: `${FOLDER}Add new.txt.\n` }]),
+      [{ type: "text", text: "/deploy new.txt" }, { type: "text", text: INTO_ROUND, from: "skill" }, { type: "text", text: noteBefore("look at b.txt"), from: "note" }],
+    ]);
+    expect([w.tasks.free, w.asked, w.said, w.onHost, w.tasks.wakes(), w.tasks.take()]).toEqual([1, [], [], [], false, []]);
+  });
+
+  it("loop round fork: a no to the round's merge leaves the project as it was, though its subagent's went into the round's copy", async () => {
+    const worker = new FakeProvider("w", [ADD, reply("added it"), reply("done")]);
+    const owners: (string | undefined)[] = [];
+    const w = await forked({ worker, mode: "ask", ask: async (_s, _d, owner) => (owners.push(owner?.name), owner?.id === "t2") });
+    const t = w.start(fork("Add new.txt."));
+    expect(await t.done).toEqual({ state: "done", text: `done\n\n${nothingMerged("t1", NOT_MERGED.userNo, true)}` });
+    expect([owners, w.atMerge, w.added(), t.round]).toEqual([["t2 (skill deploy)", "t1 (loop round 1)"], [[true, false]], false, {}]);
+  });
+
+  it("loop round fork: a subagent whose agent only reads has the reading tools alone, in the round's copy", async () => {
+    const worker = new Held();
+    const w = await forked({ worker });
+    const t = w.start(fork("Look.", "agent: Explore\n"));
+    await asked(worker, 1);
+    expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual(SUBAGENT_TOOLS.map((s) => s.spec.name));
+    expect([w.child().writes, w.child().parent]).toEqual([undefined, "t1"]);
+    // Changed after the round's copy was made, so only a read of the project would see it.
+    writeFileSync(path.join(w.project, "a.txt"), "later\n");
+    worker.answer(callTool("c1", "read_file", { path: "a.txt" }));
+    await asked(worker, 2);
+    expect(results(worker.asked[1]!.messages)).toEqual(["     1\told"]);
+    worker.answer("seen");
+    await asked(worker, 3);
+    worker.answer("done");
+    expect((await t.done).state).toBe("done");
+    expect([w.atMerge, w.asked, readFileSync(path.join(w.project, "a.txt"), "utf8")]).toEqual([[[false, false]], [], "later\n"]);
+  });
+
+  it("loop round fork: the tools it takes away are missing for its subagent, and the round has and is told of them still", async () => {
+    const seen: { tools: string[]; named: string | undefined }[] = [];
+    const worker: Provider = { id: "fake:w", complete: async (r) => (seen.push({ tools: r.tools.map((s) => s.name), named: r.system.split("\n").find((l) => l.startsWith("Your tools include ")) }), reply("done")) };
+    const w = await forked({ worker });
+    expect(await w.start(fork("Deploy it.", 'disallowed-tools: [Edit, "Write(docs/*)"]\n')).done).toMatchObject({ state: "done" });
+    expect(seen).toEqual([
+      { tools: ["read_file", "find_files", "search_files"], named: "Your tools include read_file, find_files and search_files. Call them directly." },
+      { tools: [...NAMES, "delegate", "report_stuck"], named: `Your tools include ${NAMES.join(", ")}, delegate and report_stuck. Call them directly.` },
+    ]);
+    expect(w.said).toEqual(['t1: /deploy takes the whole write_file tool away for "Write(docs/*)": Tachikoma cannot take away part of a tool.']);
+  });
+
+  it("loop round fork: its subagent, writing or reading, is not offered report_stuck or next_wait, and the round is", async () => {
+    for (const agent of ["", "agent: Explore\n"]) {
+      const offered: string[][] = [];
+      const worker: Provider = { id: "fake:w", complete: async (r) => (offered.push(r.tools.map((s) => s.name)), reply("done")) };
+      const w = await forked({ worker });
+      const nextWait = nextWaitTool(60_000, 7_200_000, () => {});
+      await w.start(fork("Deploy it.", agent), "", { nextWait }).done;
+      expect(offered.map((o) => [o.includes("report_stuck"), o.includes("next_wait")])).toEqual([[false, false], [true, true]]);
+    }
+  });
+
+  it("loop round fork: when its subagent fails, or the user stops that alone, the round is told so and answers", async () => {
+    for (const [stop, said, why] of [
+      [false, "t2 failed: it ended without an answer", NOT_MERGED.failed],
+      [true, "t2 was stopped by the user before it finished.", NOT_MERGED.stopped],
+    ] as const) {
+      const worker = new Held();
+      const w = await forked({ worker });
+      const t = w.start(fork("Deploy it."));
+      await asked(worker, 1);
+      if (stop) w.tasks.stop("t2");
+      worker.answer(""); // no answer, or one that comes too late
+      await asked(worker, 2);
+      expect(text(worker.asked[1]!.messages)).toBe(`/deploy|${said}\n\n${nothingMerged("t2", why, false)}`);
+      worker.answer("done");
+      expect(await t.done).toMatchObject({ state: "done" });
+      expect([t.round, w.said]).toEqual([{}, []]);
+    }
+  });
+
+  it.each(["user", "tool"] as const)("loop round fork: a stop by the %s while its subagent runs stops both, and the round names it", async (by) => {
+    const worker = new Held();
+    const w = await forked({ worker });
+    const t = w.start(fork("Add new.txt."));
+    await asked(worker, 1);
+    worker.answer(ADD);
+    await asked(worker, 2);
+    expect(w.tasks.stop("t1", by)).toBe(true);
+    expect((await t.done).state).toBe("stopped");
+    expect([w.child().state, t.round, w.said, w.atMerge, w.added(), worker.asked.length]).toEqual(["stopped", { stoppedBy: by }, [], [], false, 2]);
+    expect(w.tasks.running).toBe(0);
+  });
+
+  it("loop round fork: a spending stop while its subagent runs stops both, told as the limit", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const worker = new Held();
+    const w = await forked({ worker, budget });
+    budget.addStopper(() => w.tasks.budgetStop(budget.snapshot().blocked!));
+    const t = w.start(fork("Add new.txt."));
+    await asked(worker, 1);
+    budget.settle({ usd: 1 });
+    expect((await t.done).text.split("\n")[0]).toBe(subagentStopped("t1", "cost"));
+    expect([w.child().state === "running", t.round, w.said, worker.asked.length]).toEqual([false, { limit: "cost" }, [], 1]);
+  });
+
+  it("loop round fork: a limit used up before its subagent starts starts none, told as the limit", async () => {
+    const budget = new Budget({ limits: { requests: 1 } });
+    const worker = new FakeProvider("w", []);
+    const w = await forked({ worker, budget, launch: { make: () => new Held(GPT), ask: async () => (budget.takeRequest(), true) } });
+    const t = w.start(fork("Deploy it.", `model: ${GPT}\n`));
+    expect((await t.done).text.split("\n")[0]).toBe(subagentStopped("t1", "requests"));
+    expect([t.round, w.tasks.all.length, w.said, worker.seen]).toEqual([{ limit: "requests" }, 1, [], []]);
+  });
+
+  it.each([["", undefined], [", and one that used up the session's last request ends the round with the limit", 1]] as const)("loop round fork: its subagent's requests count as the round's on the loop's ledger%s", async (_name, requests) => {
+    const budget = new Budget(requests ? { limits: { requests } } : {});
+    const meter = new Meter(budget, "openrouter:some/model", (async () => new Response("{}")) as typeof fetch);
+    const worker: Provider = { id: meter.provider, complete: (r) => meter.run(r, async ({ signal }) => (await meter.fetch("https://api.test/v1", { signal: signal! }), reply("done"))) };
+    const w = await forked({ worker, budget });
+    const rows: string[] = [];
+    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    const t = inLoop({ kind: "every", ledger, budget }, () => w.start(fork("Deploy it.")));
+    await t.done;
+    expect([w.child().state, t.state, t.round]).toEqual(["done", ...(requests ? ["failed", { limit: "requests" }] : ["done", {}])]);
+    expect(rows).toEqual(requests ? ["sent", "settled"] : ["sent", "settled", "sent", "settled"]);
+  });
+
+  it("loop round fork: its command is asked about in the round's name, and a no starts no subagent", async () => {
+    const owners: (string | undefined)[] = [];
+    const worker = new FakeProvider("w", []);
+    const w = await forked({ worker, sandbox: "box", mode: "ask", ask: async (_s, _d, owner) => (owners.push(owner?.name), false) });
+    const t = w.start(fork("Now !`echo one`"));
+    expect((await t.done).state).toBe("failed");
+    expect([owners, t.round, w.said]).toEqual([["t1 (loop round 1)"], { skillNotRun: true }, [`t1: ${failed("echo one")}`]]);
+    expect([w.tasks.all.length, w.ran, w.onHost, worker.seen]).toEqual([1, [], [], []]);
+  });
+
+  it("loop round fork: a UserPromptExpansion hook that blocks it starts no subagent", async () => {
+    const hook = hookOf({ decision: "block", reason: "not now" });
+    const worker = new FakeProvider("w", []);
+    const w = await forked({ worker, hooks: hook.hooks });
+    const t = w.start(fork("Deploy it."));
+    expect((await t.done).state).toBe("failed");
+    expect([t.round, w.said, w.tasks.all.length, worker.seen]).toEqual([{ skillNotRun: true }, ["t1: A UserPromptExpansion hook blocked /deploy: not now"], 1, []]);
+  });
+
+  it("loop round fork: its own model runs its subagent, asked about in the round's name, the round then answering on its own", async () => {
+    const [worker, other] = [new FakeProvider("w", [reply("done")]), new FakeProvider("o", [reply("deployed")])];
+    const questions: unknown[] = [];
+    const w = await forked({ worker, launch: { make: () => other, ask: async (q, owner) => (questions.push(q, owner.name), true) } });
+    expect(await w.start(fork("Deploy it.", `model: ${GPT}\n`)).done).toMatchObject({ state: "done" });
+    expect([questions, other.seen.length, worker.seen.length, w.child().model, w.said]).toEqual([[QUESTION, "t1 (loop round 1)"], 1, 1, other.id, []]);
+  });
+
+  it("loop round fork: a model with no price is not used for its subagent once the other limits are taken away while it is asked about", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR, requests: 5 } });
+    const worker = new FakeProvider("w", [reply("deployed"), reply("done")]);
+    const other = new Held(GPT);
+    const w = await forked({
+      worker, budget,
+      launch: { make: () => other, unpriced: (spec) => budget.unpriced([spec]), ask: async () => (budget.set("requests", undefined), true) },
+    });
+    expect(await w.start(fork("Deploy it.", `model: ${GPT}\n`)).done).toMatchObject({ state: "done" });
+    expect([other.asked.length, worker.seen.length, w.said]).toEqual([0, 2, [`t1: /deploy's subagent stays on ${worker.id}: ${NO_PRICE}`]]);
+  });
+
+  it("loop round fork: at a no to its model its subagent runs on the subagents' model as it is now, which the skill's line names", async () => {
+    const [worker, now] = [new FakeProvider("w", [reply("done")]), new FakeProvider("now", [reply("deployed")])];
+    const w = await forked({ worker, launch: { make: () => new Held(GPT), ask: async () => false } });
+    const t = w.start(fork("Deploy it.", `model: ${GPT}\n`));
+    w.tasks.setWorker(() => now); // changed in the window once the round had its own
+    expect(await t.done).toMatchObject({ state: "done" });
+    expect([now.seen.length, worker.seen.length, w.child().model, w.said]).toEqual([1, 1, now.id, [`t1: /deploy's subagent stays on ${now.id}: you said no to ${GPT}.`]]);
+  });
+
+  it("loop round fork: its model takes part from its choosing, before its commands are asked about, until its subagent has ended", async () => {
+    const [worker, other] = [new Held(OPUS), new Held(GPT)];
+    const seen: string[][] = [];
+    const w = await forked({
+      worker, sandbox: "box", mode: "ask", ask: async () => (seen.push(w.tasks.takingPart()), true),
+      launch: { make: () => other, ask: async () => (seen.push(w.tasks.takingPart()), true) },
+    });
+    const t = w.start(fork("!`echo one`", `model: ${GPT}\nagent: Explore\n`));
+    await asked(other, 1);
+    expect([...seen, w.tasks.takingPart()]).toEqual([[OPUS], [OPUS, GPT], [OPUS, GPT]]);
+    other.answer("seen");
+    await asked(worker, 1);
+    expect(w.tasks.takingPart()).toEqual([OPUS]);
+    worker.answer("done");
+    await t.done;
+  });
+
+  it("loop round fork: with the sandbox on its commands run in the round's box, and its subagent in a box of its own over a copy of the round's", async () => {
+    const worker = new Held();
+    const w = await forked({ worker, sandbox: "box", mode: "never" });
+    const t = w.start(fork("Now !`add new.txt`"));
+    await asked(worker, 1);
+    expect(w.ran).toEqual([{ command: "add new.txt", cwd: "/work" }]);
+    expect(text(worker.asked[0]!.messages)).toBe("Now out of add new.txt\n");
+    expect([existsSync(path.join(w.work("t2"), "new.txt")), w.added()]).toEqual([true, false]);
+    worker.answer(callTool("c1", "shell", { command: "add more.txt" }));
+    await asked(worker, 2);
+    expect([existsSync(path.join(w.work("t2"), "more.txt")), existsSync(path.join(w.work("t1"), "more.txt")), w.onHost]).toEqual([true, false, []]);
+    worker.answer("added it");
+    await asked(worker, 3);
+    expect(existsSync(path.join(w.work("t1"), "more.txt"))).toBe(true);
+    worker.answer("done");
+    await t.done;
+    expect([w.boxes, w.onHost, w.asked, w.said]).toEqual([["t1", "t2"], [], [], []]);
   });
 });
