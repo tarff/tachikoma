@@ -24435,6 +24435,25 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
   const everything = (r: CompletionRequest) => JSON.stringify([r.system, r.messages]);
   const WRITE = () => callTool("w1", "write_file", { path: "new.txt", content: "hi\n" });
 
+  // A round whose merge is being written, and goes on once `free` is called.
+  async function merging(o: Parameters<typeof windowed>[0] = {}) {
+    const fn = vi.mocked(writeMerge);
+    const real = fn.getMockImplementation()!;
+    onTestFinished(() => void fn.mockImplementation(real));
+    let free: (() => void) | undefined;
+    fn.mockImplementation(async (...a) => {
+      await new Promise<void>((r) => (free = r));
+      return real(...a);
+    });
+    const m = await looping(o);
+    m.worker.answer({ ...WRITE(), cost: 0.01 });
+    await soon(() => m.worker.asked.length === 2);
+    m.worker.answer({ ...reply("wrote it"), cost: 0.01 });
+    await soon(() => free !== undefined);
+    return { ...m, free: () => free!() };
+  }
+  const MERGED = `${ROUND}stopped, but its changes had already been merged. /tasks t1 shows them.`;
+
   it("loop: --every runs its rounds beside an idle lead, saying each line once, counting down between them, and ends", async () => {
     const { app, held, worker, tasks } = await looping({ real: true }, "/loop --every 2s --max-rounds 2 look for issues");
     const start = "Loop: every 2s, round 1 of 2 running.\nThis loop's rounds can read and edit files but not run commands, as the sandbox is off.\n";
@@ -24513,6 +24532,35 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     }
   });
 
+  it("loop: a background subagent that writes, as a round does, still has its notice beside a timer loop", async () => {
+    const { app, held, worker, tasks } = await waiting();
+    tasks.start("write x", { description: "write x", background: true, writes: true });
+    await soon(() => worker.asked.length === 2);
+    worker.answer("x is written");
+    await until(app, "t2 finished");
+    await waitFor(() => held.asked.length === 1);
+    expect([times(app, "t2 finished"), times(app, "t1 finished")]).toEqual([1, 0]);
+  });
+
+  // The user's choice for every command's output (queue.ts, perform).
+  it("loop: a loop started right under another's last line has an empty row above its own first line", async () => {
+    const { app } = await waiting();
+    await type(app, "/loop stop");
+    await until(app, ENDED);
+    await type(app, LINE);
+    await until(app, `${ENDED}\n\n${SHOWN}`);
+  });
+
+  it("loop: a loop refused right under an until-done loop's last line has an empty row above the refusal", async () => {
+    const { app, held } = await windowed();
+    await type(app, '/loop --until "npm test" --max-rounds 1 fix it');
+    await waitFor(() => held.asked.length === 1);
+    await press(app, "\u001b");
+    await until(app, "The loop ended: the turn was stopped.");
+    await type(app, "/loop --every 30m look");
+    await until(app, "The loop ended: the turn was stopped.\n\nA loop needs a limit: ");
+  });
+
   it("loop: a message typed during a timer round is answered at once, its request not the loop's", async () => {
     const m = await looping();
     const { app, held, worker, loops } = m;
@@ -24585,24 +24633,12 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
   });
 
   it("loop: a timer round's merge being written when /loop stop comes is finished, the line saying so", async () => {
-    const fn = vi.mocked(writeMerge);
-    const real = fn.getMockImplementation()!;
-    onTestFinished(() => void fn.mockImplementation(real));
-    let free: (() => void) | undefined;
-    fn.mockImplementation(async (...a) => {
-      await new Promise<void>((r) => (free = r));
-      return real(...a);
-    });
-    const { app, worker, ctx, loops } = await looping();
-    worker.answer(WRITE());
-    await soon(() => worker.asked.length === 2);
-    worker.answer("wrote it");
-    await soon(() => free !== undefined);
+    const { app, ctx, loops, free } = await merging();
     await type(app, "/loop stop");
     await settled();
     expect([times(app, ENDED), loops.running !== undefined]).toEqual([0, true]);
-    free!();
-    await untilOnScreen(app, `${ROUND}stopped, but its changes had already been merged. /tasks t1 shows them.`);
+    free();
+    await untilOnScreen(app, MERGED);
     await until(app, ENDED);
     expect(readFileSync(path.join(ctx.root, "new.txt"), "utf8")).toBe("hi\n");
   });
@@ -24881,18 +24917,19 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await notMerged(m);
     });
 
-    it("loop: /exit ends a waiting timer loop at once, while the budget's stop of a task is still waited for", async () => {
+    it("loop: /exit after a limit ran out during a timer round's merge waits for the merge and the loop's last line", async () => {
       const closed = vi.fn(async () => {});
       const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
-      const m = await waiting({ budget, closeMemory: closed }, "/loop --every 30m --max-rounds 2 look");
-      const stop = vi.spyOn(m.loops, "stop");
-      m.tasks.adopt({ ...standInRun(new Promise(() => {})), stopsLater: true, stop: () => {} }, { command: "npm run dev" });
+      const m = await merging({ budget, closeMemory: closed });
       budget.settle({ units: UNITS_PER_DOLLAR });
-      await until(m.app, "The loop ended: a limit ran out.");
+      await until(m.app, "The cost limit ran out: ");
       await type(m.app, "/exit");
-      expect([stop.mock.calls, closed.mock.calls.length]).toEqual([[["closing"]], 0]);
-      await press(m.app, "\u0003");
+      await settled();
+      expect(closed).not.toHaveBeenCalled();
+      m.free();
       await waitFor(() => closed.mock.calls.length === 1);
+      expect(said(m.app, `${MERGED}\n${CLOSING}`)).toBe(1);
+      expect(readFileSync(path.join(m.ctx.root, "new.txt"), "utf8")).toBe("hi\n");
     });
 
     // As after a crash or a signal: the teardown is all that tells the loop.

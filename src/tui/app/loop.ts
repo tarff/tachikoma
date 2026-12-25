@@ -133,8 +133,8 @@ export function windowLoops(o: LoopParts) {
       o.say(gray(untilState(visible(repeat.until), 1, max)));
       return untilDone(now, repeat.until, prompt);
     }
-    o.say(gray(everyState(repeat.every, 1, max)));
-    if (o.sandbox === "off") o.say(gray(NO_COMMANDS));
+    const starts = everyState(repeat.every, 1, max);
+    o.say(gray(o.sandbox === "off" ? `${starts}\n${NO_COMMANDS}` : starts)); // one line said, so no empty row comes between
     return timed(now, repeat.every, prompt);
   };
 

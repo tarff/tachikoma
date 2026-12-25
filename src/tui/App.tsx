@@ -485,11 +485,7 @@ export function App(props: AppProps) {
       bus: ui.bus,
       say: (line) => {
         latest.current.endRun();
-        const under = own !== null && ui.lastSaid.current === own;
-        const { current: first } = ui.command; // whether a command's first line is still to come, which is a block (output.ts)
-        if (under) ui.command.current = false;
-        latest.current.say(under ? line : { ...line, block: true });
-        ui.command.current = first;
+        latest.current.say(own && ui.lastSaid.current === own ? line : { ...line, block: true });
         own = ui.lastSaid.current;
       },
     });
