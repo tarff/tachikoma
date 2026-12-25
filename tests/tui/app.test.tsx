@@ -30,7 +30,7 @@ import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { inLoop, type LoopContext, offeredInWindow, outsideLoop } from "../../src/core/loopContext.js";
 import { Ledger } from "../../src/core/loopLedger.js";
-import { checkFailedPrompt, costAlone, FREE_REQUEST } from "../../src/core/loopText.js";
+import { checkFailedPrompt, costAlone, FREE_REQUEST, LOOP_COMMAND, LOOP_MENU } from "../../src/core/loopText.js";
 import { cannot, type Ended, Session, type SessionOptions } from "../../src/core/session.js";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
@@ -21332,7 +21332,7 @@ describe("budget in the window", () => {
     for (let i = 0; i < 2; i++) await tick();
     expect(lead.asked).toHaveLength(2);
     await type(app, "/nope");
-    await untilOnScreen(app, "/rewind, /tasks, /budget [time|requests|cost <value|off>], /hooks, /mcp,");
+    await untilOnScreen(app, `/rewind, /tasks, /budget [time|requests|cost <value|off>], ${LOOP_COMMAND}, /hooks, /mcp,`);
   });
 
   it("budget: says the changes and the lines grey, and the usage, a bad value, a refusal and the limit's line red", async () => {
@@ -24471,6 +24471,40 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     expect(plain(app)).not.toContain("looked");
     await type(app, "/tasks t1");
     await until(app, "looked around");
+  });
+
+  // Piece 8: before /loop was in the `/` menu, Enter after it picked the skill, the menu's only entry then.
+  it("loop: Enter after /loop runs that, not a skill whose name starts with it, also with words after it, and the skill is still reached", async () => {
+    const home = tempDir("tachi-skills-home-");
+    const dir = path.join(home, ".tachikoma", "skills", "loop-check");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "SKILL.md"), "---\nname: loop-check\ndescription: Checks loops\n---\nCheck this: $ARGUMENTS\n");
+    const { app, held, worker, loops } = await windowed({ skills: { home } });
+    await press(app, "/loop");
+    await until(app, `\n  /loop        ${LOOP_MENU.note}\n  /loop-check  Checks loops\n`);
+    await press(app, "\r");
+    await until(app, "No loop is running.");
+    await type(app, LINE);
+    await soon(() => worker.asked.length === 1);
+    await type(app, "/loop");
+    await waitFor(() => times(app, SHOWN) === 2);
+    await type(app, "/loop stop");
+    await until(app, ENDED);
+    expect([loops.running, held.asked.length, worker.asked.length]).toEqual([undefined, 0, 1]);
+    await type(app, "/loop-check the tests");
+    await waitFor(() => held.asked.length === 1);
+    held.answer("checked");
+    await until(app, "checked");
+    await gone(app, "Esc to stop");
+    await type(app, "/loop-");
+    await waitFor(() => held.asked.length === 2);
+    held.answer("again");
+    await until(app, "again");
+    await gone(app, "Esc to stop");
+    await press(app, "/loop", "\u001b[B", "\r"); // Down, then Enter
+    await waitFor(() => held.asked.length === 3);
+    const sent = held.asked.map((r) => /Check this: .*/.exec(texts(r.messages.at(-1)!).join("\n"))?.[0]);
+    expect(sent).toEqual(["Check this: the tests", "Check this: ", "Check this: "]);
   });
 
   it("loop: a timer loop is refused with no limit, nothing started, and goes ahead with one of /budget's alone", async () => {

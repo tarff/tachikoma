@@ -96,8 +96,9 @@ import { loopsDir, roundFolder } from "./core/loopLock.js";
 import { type NewLoop, ownNewLoop, ownRound, type RoundMessage, tellLoop } from "./core/loopOwner.js";
 import { addRow, type LoopLimits, type StartRow } from "./core/loopRecord.js";
 import {
-  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS, HELP_UNTIL,
-  HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, noLeadNow, recordNotWritten, sandboxStays, savedModelGone,
+  carriedOnPrompt, HELP_EVERY, HELP_EVERY_USAGE, HELP_LOOP, HELP_LOOP_DEFAULTS, HELP_LOOP_USAGE, HELP_MAX_ROUNDS,
+  HELP_UNTIL, HELP_UNTIL_USAGE, inUse, LOOP_IN_PRINT, loopNotStarted, noLeadNow, recordNotWritten, sandboxStays,
+  savedModelGone,
 } from "./core/loopText.js";
 import { type Ask, type Owner, PermissionGate, type Protection, visible } from "./core/permissions.js";
 import { subagentPrompt, systemPrompt } from "./core/prompt.js";
@@ -249,7 +250,8 @@ passes that many tokens (/autocompact off: only when a request would not fit), /
 to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
 subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows
 the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;
-/budget cost off removes it), /hooks lists
+/budget cost off removes it),
+${HELP_LOOP} /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
 /index builds or refreshes this project's index for search by meaning and offers to remove the

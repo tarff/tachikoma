@@ -292,7 +292,10 @@ passes that many tokens (/autocompact off: only when a request would not fit), /
 to an earlier prompt in the conversation, the files or both (Esc Esc does too), /tasks lists
 subagents and background commands (/tasks t1 shows one, /tasks stop stops them), /budget shows
 the limits and what is used (/budget time 45m, /budget requests 100 and /budget cost 3 set one;
-/budget cost off removes it), /hooks lists
+/budget cost off removes it),
+/loop repeats a prompt until a command passes or on a timer (/loop --until "npm test" --max-rounds 5 fix the
+failing tests, /loop --every 30m --max-rounds 10 check for new issues; /loop shows the running loop, /loop stop
+ends it), /hooks lists
 the hooks in force, /mcp lists the MCP servers, /memory shows long-term memory's state
 (/memory setup sets it up), /lesson <text> records a lesson, /errors summarises the error log,
 /index builds or refreshes this project's index for search by meaning and offers to remove the
