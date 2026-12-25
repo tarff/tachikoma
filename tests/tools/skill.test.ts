@@ -577,6 +577,8 @@ describe("skill tool, a fork skill that writes", () => {
   }
   const writes = () => [callTool("w1", "write_file", { path: "a.txt", content: "new\n" }), reply("changed a.txt")];
 
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 5,761 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("runs agent left out or general-purpose as a writer and Explore, Plan or another name as a reader, typed or " +
     "called, its commands first through the lead's gate in its folder", async () => {
     const cases: [string, boolean][] = [
@@ -604,7 +606,7 @@ describe("skill tool, a fork skill that writes", () => {
         expect([w.a(), w.copies()], said).toEqual(writer ? ["new\n", true] : ["old\n", false]);
         expect(done.text, said).toBe(writer ? "changed a.txt\n\nMerged 1 file from t1: a.txt." : "found it");
       }
-  });
+  }, 20_000);
 
   it("asks a typed writing fork's merge question in ask mode: a yes merges, a no leaves the project as it was",
     async () => {
