@@ -126,7 +126,7 @@ export interface AppProps {
   makeProvider: (spec: string) => Provider;
   bindAsk: (ask: Ask) => void;
   // Takes what the window hands a loop (queue.ts, LoopWindow; release 13a plan, part 2c, piece 3a), once, as the window
-  // opens; without it, as in the program until a loop can start here, nothing takes it.
+  // opens: the tests' alone, as the window's own loop is given it without this (below, windowLoops).
   bindLoop?: (w: LoopWindow) => void;
   // `/login …` and `/logout …`: the words after the command, where to show what it says, a signal
   // Ctrl-C aborts, and how a command is typed here ("/").
