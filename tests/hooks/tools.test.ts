@@ -409,7 +409,7 @@ describe("outputFrom: a hook's updatedToolOutput, turned back into what the mode
     for (const name of ["read_file", "edit_file", "find_files", "search_files", "todo", "shell_output", "stop_task"]) {
       expect(outputFrom(name, "new text")).toBe("new text");
     }
-    for (const name of ["memory_search", "memory_save", "record_lesson"]) {
+    for (const name of ["memory_search", "memory_save", "record_lesson", "skill_file"]) {
       expect(outputFrom(name, "new text")).toBe("new text");
     }
   });
@@ -425,6 +425,7 @@ describe("outputFrom: a hook's updatedToolOutput, turned back into what the mode
 
   it("uses nothing of a shape that does not match", () => {
     expect(outputFrom("read_file", { text: "x" })).toBeNull();
+    expect(outputFrom("skill_file", { text: "x" })).toBeNull();
     expect(outputFrom("shell", "plain")).toBeNull();
     expect(outputFrom("shell", { stdout: "out" })).toBeNull();
     expect(outputFrom("delegate", { content: [{ type: "image" }] })).toBeNull();
