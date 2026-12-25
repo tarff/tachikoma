@@ -23180,6 +23180,32 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     expect([asked()[2], times(app, PASSED)]).toEqual(["thanks", 1]);
   });
 
+  it("loop: says each line once when its rounds run out, and when its model is stuck and the check still fails", async () => {
+    const { started, executor } = checks();
+    const { held, lead } = asking();
+    const { app } = await mount([], { lead, executor });
+    const ONE = '/loop --until "npm test" --max-rounds 1 fix it';
+    const FAILED = "Round 1 of 1: the check failed (exit code 1).\n";
+    await type(app, ONE);
+    await waitFor(() => held.asked.length === 1);
+    held.answer("tried");
+    await waitFor(() => started.length === 1);
+    started[0]!.end(1);
+    const OUT = `${FAILED}The rounds limit ran out: 1 of 1 rounds.\n`;
+    await until(app, OUT);
+    await gone(app, "Esc to stop");
+    await type(app, ONE);
+    await waitFor(() => held.asked.length === 2);
+    held.answer(callTool("c1", "report_stuck", { reason: "no way on" }));
+    await waitFor(() => started.length === 2);
+    started[1]!.end(1);
+    const FAILS = `${FAILED}The check still fails, so the loop stopped.\n`;
+    await until(app, FAILS);
+    await gone(app, "Esc to stop");
+    const STUCK = "\nThe model reported it was stuck: no way on\n";
+    expect([OUT, STUCK, FAILS, "The rounds limit", "The model reported", "The check still"].map((l) => times(app, l))).toEqual([1, 1, 1, 1, 1, 1]);
+  });
+
   it("loop: is refused with no limit, nothing sent, and goes ahead with one of /budget's alone", async () => {
     const budget = new Budget();
     const { held, lead } = asking();
@@ -23203,23 +23229,26 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     expect(plain(app)).not.toContain("Loop: until");
   });
 
+  const USAGE = 'Usage: /loop --until "<command>" [--max-rounds <n>] <prompt>, /loop --every <time> [--max-rounds <n>] <prompt>, /loop, /loop stop';
   it.each([
-    ["/loop fix it", "Usage: /loop --until"],
-    ["/Loop stop now", "Usage: /loop --until"],
-    ['/loop --until "npm test"', "Usage: /loop --until"],
+    ["/loop fix it", USAGE],
+    ["/Loop stop now", USAGE],
+    ['/loop --until "npm test"', USAGE],
     ["/loop --until --max-rounds 3 fix it", "--until needs a command"],
     ['/loop --until "npm test" --max-rounds 3 /clear', "A loop's prompt cannot be a command (/clear)."],
     ['/loop --until "npm test" --max-rounds 3 /loop fix it', "A loop's prompt cannot be a command (/loop)."],
     ['/loop --until "npm test" --max-rounds 3 /my-skil fix it', "A loop's prompt cannot be a command (/my-skil)."],
     ["/loop", "No loop is running."],
     ["/loop stop", "No loop is running."],
-    ["/loop --every 30m", "Usage: /loop --until"],
-    ["/loop --every soon --max-rounds 3 x", "--every must be a time such as 30m or 1h, or a shortest and a longest wait such as"],
+    ["/loop --every 30m", USAGE],
+    ["/loop --every soon --max-rounds 3 x", '--every must be a time such as 30m or 1h, or a shortest and a longest wait such as 10m-2h (got "soon")'],
+    ['/loop --until "npm test" --every 30m fix it', "--until and --every cannot be used together."],
+    ['/loop --until "npm test" --max-rounds 0 fix it', '--max-rounds must be a whole number from 1 (got "0")'],
   ])("loop: %s is never a paid turn, typed or queued beside a message", async (line, says) => {
     const { held, lead, asked } = asking();
     const { app } = await mount([], { lead, executor: checks().executor });
     await type(app, line);
-    await until(app, says);
+    await untilOnScreen(app, says); // the longer ones wrap
     expect(held.asked).toHaveLength(0);
     await press(app, "one", "\r", "two", "\r", line, "\r", "three", "\r");
     held.answer("r1");
@@ -23227,7 +23256,7 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     held.answer("r2");
     await waitFor(() => held.asked.length === 3);
     expect(asked()).toEqual(["one", "two", "three"]);
-    expect(times(app, says)).toBe(2);
+    expect(plain(app).replace(/\s+/g, " ").split(says).length - 1).toBe(2);
   });
 
   it("loop: a message typed during its turn is answered before the check, and is not the loop's", async () => {
@@ -24527,12 +24556,20 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     await soon(() => m.worker.asked.length === 1);
     return m;
   }
-  // The same, its first round over and the loop waiting for the second.
+  // A time as the window writes it, this machine's own, whatever its zone.
+  const local = (ms: number) => {
+    const d = new Date(ms);
+    const two = (n: number) => `${n}`.padStart(2, "0");
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+  };
+  // The same, its first round over and the loop, one of every 30 minutes, waiting for the second.
   async function waiting(o: Parameters<typeof windowed>[0] = {}, line = LINE) {
     const m = await looping(o, line);
     m.worker.answer({ ...reply("looked around"), cost: 0.01 });
     await soon(() => m.loops.running?.next !== undefined);
-    await until(m.app, "Waiting: round 2 starts at");
+    const line2 = `Waiting: round 2 starts at ${local(m.clock.now() + HALF_HOUR)}.`;
+    await until(m.app, line2);
+    expect([times(m.app, line2), times(m.app, "Waiting: ")]).toEqual([1, 1]);
     return m;
   }
   const askedOf = (m: { held: Held }) => m.held.asked.map((r) => texts(r.messages.at(-1)!).join("|"));
@@ -24575,6 +24612,44 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     expect(plain(app)).not.toContain("looked");
     await type(app, "/tasks t1");
     await until(app, "looked around");
+  });
+
+  it("loop: a wait that the time limit ends is said once, with when that is, in the place of the next start", async () => {
+    // The budget's own time stands still, none of it used, so that the limit is a minute from the clock above.
+    const budget = new Budget({ limits: { time: 60_000 }, counts: "wall", now: () => 0, setTimer: () => 0, clearTimer: () => {} });
+    const { app, worker, clock, loops } = await looping({ budget });
+    worker.answer({ ...reply("looked around"), cost: 0.01 });
+    const line2 = `Waiting: the time limit runs out at ${local(clock.now() + 60_000)}, before round 2 would start.\n`;
+    await soon(() => loops.running?.next !== undefined);
+    await until(app, line2);
+    expect([times(app, line2), times(app, "Waiting: ")]).toEqual([1, 1]);
+  });
+
+  it("loop: a timer round that failed, one that was stuck and one without an answer are each told once, and the loop goes on", async () => {
+    const { app, worker, ctx, clock, loops } = await windowed();
+    vi.spyOn(worker, "complete").mockRejectedValueOnce(new Error("overloaded"));
+    const next = async (asked: number) => {
+      await soon(() => loops.running?.next !== undefined);
+      clock.move(HALF_HOUR);
+      await soon(() => worker.asked.length === asked);
+    };
+    await type(app, "/loop --every 30m --max-rounds 3 look for issues");
+    await next(1);
+    worker.answer({ ...WRITE(), cost: 0.01 });
+    await soon(() => worker.asked.length === 2);
+    worker.answer({ ...callTool("c1", "report_stuck", { reason: "no way on" }), cost: 0.01 });
+    await next(3);
+    worker.answer({ ...reply(""), cost: 0.01 });
+    await until(app, "The loop finished: 3 of 3 rounds.");
+    const flat = plain(app).replace(/\s+/g, " "); // the longer ones wrap
+    expect([
+      "✗ provider: overloaded",
+      "Loop round 1 of 3 (t1): a request failed. /tasks t1 shows it. Waiting: ",
+      "Loop round 2 of 3 (t2): the model reported it was stuck: no way on. Nothing was merged; /tasks t2 shows what was kept. Waiting: ",
+      "Loop round 3 of 3 (t3): ended without an answer. /tasks t3 shows it. The loop finished: ",
+      "overloaded", "Loop round 1", "Loop round 2", "Loop round 3",
+    ].map((l) => flat.split(l).length - 1), app.lastFrame()).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+    expect(existsSync(path.join(ctx.root, "new.txt"))).toBe(false);
   });
 
   // Piece 8: before /loop was in the `/` menu, Enter after it picked the skill, the menu's only entry then.
