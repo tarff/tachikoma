@@ -582,9 +582,10 @@ export function App(props: AppProps) {
       ui.todos.current = { items, hidden: false };
       ui.rerender((n) => n + 1);
     };
-    const onNote = (text: string) => {
+    // Red when it says why a loop's round's skill failed, as a typed skill's line is (queue.ts, perform).
+    const onNote = (text: string, failed?: boolean) => {
       latest.current.endRun();
-      sayNotice(gray(text));
+      sayNotice(failed ? { text, color: "error" } : gray(text));
     };
     // A hook's grey line (release 8b plan, choice 23), escaped whole: it carries the hook's own words, raw, and its command,
     // so a line break in them cannot pass for a line of the window's own (Task 6's review).

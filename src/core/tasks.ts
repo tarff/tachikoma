@@ -1243,10 +1243,10 @@ export class Tasks {
       return { state: "failed", text: subagentStopped(t.id, ended.limit) };
     }
     // A round's skill that did not run, nothing sent: a UserPromptExpansion hook's block or stop has said so itself, and any
-    // other reason is said here, once, in the round's name (D16).
+    // other reason is said here, once, in the round's name (D16), and whether it is a failure or a refusal.
     if (t.round && ended && ("unexpanded" in ended || "blocked" in ended || ("stopped" in ended && ended.unsent))) t.round.skillNotRun = true;
     if (ended && "unexpanded" in ended) {
-      this.opts.bus.emit("note", `${t.id}: ${ended.unexpanded}`);
+      this.opts.bus.emit("note", `${t.id}: ${ended.unexpanded}`, !ended.declined);
       return { state: "failed", text: ended.unexpanded };
     }
     // Its model reported it was stuck: never done, so a writer's edits are not merged (release 13a plan, step 9).

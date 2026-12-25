@@ -24606,6 +24606,9 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
     // A box for each round, where a command ends at once with `out of <command>`; the project is copied through the lead's, a
     // stand-in that runs its helper with the host's Node (as tests/core/writers.test.ts has both).
     it("loop: a skill's command is asked about in the round's name, runs in the round's box at a yes, and at a no its line and the loop's last come once", async () => {
+      const level = chalk.level;
+      chalk.level = 1;
+      onTestFinished(() => void (chalk.level = level));
       const ran: string[] = [];
       const never = () => Promise.reject(new Error("not used"));
       const box = (root: string): BoxKit => {
@@ -24644,6 +24647,8 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await untilOnScreen(app, 't2: Shell command permission check failed for pattern "npm run build"');
       await until(app, "The loop ended: round 2's skill did not run.");
       await settled();
+      // Grey for a no, as a typed skill's line.
+      expect(app.lastFrame()).toContain('\n\n\u001b[90m● t2: Shell command permission check failed for pattern "npm run build"\u001b[39m\n\n\u001b[90mThe loop ended: round 2');
       expect([times(app, "permission check failed"), times(app, "skill did not run"), times(app, "Loop round 2")]).toEqual([1, 1, 0]);
       expect([ran.length, worker.asked.length, held.asked.length, loops.running]).toEqual([1, 1, 0, undefined]);
     });
@@ -24656,6 +24661,23 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await until(app, "The loop ended: round 1's skill did not run.");
       await settled();
       expect([times(app, "was not run"), worker.asked.length, held.asked.length, loops.running]).toEqual([1, 0, 0, undefined]);
+    });
+
+    it("loop: the line saying a round's skill failed is red after its grey mark, no error event, the loop's last line grey right under it", async () => {
+      await inColour(1, async () => {
+        const { home } = skillHome("builder", "It says: !`npm run build`");
+        const { app, bus } = await windowed({ skills: { home } });
+        const errors: unknown[] = [];
+        bus.on("error", (e) => void errors.push(e));
+        await type(app, "/loop --every 30m --max-rounds 3 /builder");
+        await until(app, "The loop ended: round 1's skill did not run.");
+        const [red, grey, end] = ["\u001b[31m", "\u001b[90m", "\u001b[39m"];
+        expect(app.lastFrame()).toContain(
+          `\n\n${grey}● ${red}t1: /builder was not run: it has commands, and this loop's rounds cannot run commands, as the ${end}\n` +
+          `  ${red}sandbox is off.${end}\n\n${grey}The loop ended: round 1's skill did not run.${end}`,
+        );
+        expect(errors).toEqual([]);
+      });
     });
 
     it("loop: /exit while a round's skills are read leaves at once, and no round starts", async () => {
