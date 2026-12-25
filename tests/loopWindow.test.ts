@@ -154,7 +154,7 @@ describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, 
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     const closed = new Promise<number | null>((resolve, reject) => child.on("error", reject).on("close", resolve));
-    const shows = (text: string) => h.until(() => expect(stripVTControlCharacters(stdout)).toContain(text));
+    const shows = (text: string) => h.until(() => expect(stripVTControlCharacters(stdout), stderr).toContain(text));
     const typed = async (words: string) => {
       child.stdin.write(words);
       await sleep(200); // Enter as a key of its own, as tests/cli.test.ts's exit types it
@@ -175,6 +175,7 @@ describe("a window's timer round, as the launch wires it", { timeout: 60_000 }, 
     await shows("Loop round 1 of 1 (t3): finished.");
     await shows("The loop finished: 1 of 1 rounds.");
     await typed("/exit");
+    await h.until(() => expect(child.exitCode, "the window did not end after /exit").not.toBeNull());
     expect([await closed, stripVTControlCharacters(stderr)]).toEqual([0, ""]);
 
     expect([lead.map(offered), rounds.map(offered)]).toEqual([[0], [1, 1, 1, 1, 1, 1, 1]]);
