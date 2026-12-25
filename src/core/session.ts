@@ -183,6 +183,14 @@ const unlessStopped = <T>(p: Promise<T>, signal?: AbortSignal) =>
     });
   });
 
+// Whether the names a skill took away take this tool.
+// A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
+// step 11's review).
+export function takes(taken: Iterable<string>, name: string): boolean {
+  for (const t of taken) if (t === name || (t.endsWith("*") && name.startsWith(t.slice(0, -1)))) return true;
+  return false;
+}
+
 // How a turn ended, when a hook ended it (Session.send); `unsupplied`, when what the MCP servers supply for the prompt was
 // not got, or a stop came while it was being got, so nothing was sent or saved (release 8c plan, Task 13);
 // `unexpanded`, when a typed skill did not run, with the one line saying why, and `declined` when it was refused rather
@@ -1585,11 +1593,12 @@ export class Session {
     // UserPromptExpansion, for a typed command that becomes a prompt, after UserPromptSubmit and before anything the
     // command sets going: a typed skill's commands, or an MCP prompt's fetch, which `supply` makes only once this has
     // let it through (release 10 plan, step 15). Its text for the model goes beside the expanded prompt; a block or a
-    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved.
+    // stop ends the turn as UserPromptSubmit's do, nothing sent or saved. In a subagent, only for the skill a loop's round
+    // was handed (release 13a plan-stage2c, D16).
     const expansion: Part[] = [];
     let unexpanded: Ended | undefined;
     const expanding: Expanding = async (fields) => {
-      if (!words || this.opts.subagent || !hooks) return true;
+      if (!words || (this.opts.subagent && !skill) || !hooks) return true;
       const e = await this.#userPromptExpansion(hooks, { ...fields, prompt: words }, signal);
       if (Array.isArray(e)) expansion.push(...e);
       else unexpanded = e ?? { cancelled: true }; // the user's stop gives the words back (step 15's review)
@@ -2189,15 +2198,9 @@ export class Session {
 
   // Whether a tool is taken away, and for how long: for the session's whole run, or for the turn by a skill (release 10
   // plan, step 11).
-  // A name ending in `*` takes every tool whose name starts with the part before it (the user's choice at
-  // step 11's review).
   #gone(name: string): "session" | "turn" | undefined {
-    const takes = (taken: Iterable<string>) => {
-      for (const t of taken) if (t === name || (t.endsWith("*") && name.startsWith(t.slice(0, -1)))) return true;
-      return false;
-    };
-    if (this.opts.takenAway && takes(this.opts.takenAway)) return "session";
-    return takes(this.#away) ? "turn" : undefined;
+    if (this.opts.takenAway && takes(this.opts.takenAway, name)) return "session";
+    return takes(this.#away, name) ? "turn" : undefined;
   }
 
   // A turn's tools taken away end with it,

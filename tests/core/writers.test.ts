@@ -4,32 +4,40 @@ import { afterEach, beforeAll, describe, expect, it, type Mock, onTestFinished, 
 import { z } from "zod";
 import { withLock } from "../../src/auth/lock.js";
 import { privateDir } from "../../src/auth/private.js";
-import { Budget, BudgetRefusal } from "../../src/core/budget.js";
+import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { judgeNotAsked, subagentNotStarted, subagentStopped } from "../../src/core/budgetText.js";
 import { Checkpoints, type Ending } from "../../src/core/checkpoints.js";
+import { inLoop } from "../../src/core/loopContext.js";
+import { Ledger } from "../../src/core/loopLedger.js";
 import { noteBefore } from "../../src/core/loopText.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
 import { type Recording, type Recordings, Session } from "../../src/core/session.js";
-import { type SubagentTask, Tasks } from "../../src/core/tasks.js";
+import { type LoopRound, type SubagentTask, Tasks, type TasksOptions } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
 import type { Message, Provider, Turn } from "../../src/core/types.js";
-import { decide, type Decided, keptPlaces, type Kit, leadKept, mergeCopy, type WriterCopy } from "../../src/core/writer.js";
+import { type BoxKit, decide, type Decided, keptPlaces, type Kit, leadKept, mergeCopy, type WriterCopy } from "../../src/core/writer.js";
 import { conflictOff, finishingMerge, inKeptCopy, judgeRefused, LEFT_OUT, NOT_MERGED, nothingMerged, notReadForJudge, otherHalf, outsideCopy, WHERE, writerPrompt } from "../../src/core/writerText.js";
+import type { Executor } from "../../src/exec/executor.js";
 import { LocalExecutor, LocalWorkspace } from "../../src/exec/local.js";
 import type { Hook } from "../../src/hooks/config.js";
 import { Hooks, type Where } from "../../src/hooks/hooks.js";
 import { pathsFor } from "../../src/hooks/tools.js";
+import { Meter } from "../../src/providers/metered.js";
 import { judgeOf } from "../../src/safety/judge.js";
+import { BoxWorkspace } from "../../src/sandbox/boxWorkspace.js";
+import { type DockerRun, launch } from "../../src/sandbox/docker.js";
 import { checkMerge, type MergePlan, type Planned, type Written, writeMerge } from "../../src/sandbox/merge.js";
 import { inMergeLock, mergeLockFile } from "../../src/sandbox/mergeLock.js";
 import { heldCopies, keep, keptCopies, recoverWriters, writerCopy, writerLock } from "../../src/sandbox/writerCopy.js";
+import { type Skill, skillFrom } from "../../src/skills/load.js";
 import { shellTools } from "../../src/tools/commands.js";
 import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { nextWaitTool, reportStuckTool } from "../../src/tools/loop.js";
+import { roundSkills } from "../../src/tools/skill.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
-import { Bus, callTool, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, tempContext, tempDir } from "../helpers.js";
+import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, standInRun, tempContext, tempDir } from "../helpers.js";
 
 // Step 19's lock spy: every lock is taken with withLock (the merge lock through mergeLock.ts, a copy's own through
 // writer.ts), so a decision made while it is never called took none. It runs as it is.
@@ -95,7 +103,8 @@ const results = (messages: Message[]) => messages.at(-1)!.parts.flatMap((p) => (
 const turns = (...t: Turn[]) => t;
 
 // A project with two files, a data folder not made yet (the writer makes it, step 10's note), and Tasks with a kit whose
-// merge is a stand-in recording what it saw. `mode` is the lead's gate's; its asker and judge record and say no.
+// merge is a stand-in recording what it saw. `mode` is the lead's gate's; its asker and judge record and say no, or answer
+// as `ask` and `judge` do. `box`: the kit's box kit over the project, none with the sandbox off.
 async function world(o: {
   worker: Provider;
   mode?: Mode;
@@ -107,6 +116,11 @@ async function world(o: {
   transcript?: () => Transcript | undefined;
   budget?: Budget;
   kit?: false; // no writer's kit, as a launch with the sandbox on has none until step 26
+  ask?: Ask;
+  judge?: Judge;
+  box?: (project: string) => BoxKit;
+  executor?: Executor; // the lead's
+  roundSkill?: TasksOptions["roundSkill"];
 }) {
   const top = privateTemp("tachi-writers-");
   const data = path.join(top, "data");
@@ -118,9 +132,9 @@ async function world(o: {
   const asked: string[] = [];
   const judged: string[] = [];
   const mode = o.mode ?? "ask";
-  const gate = new PermissionGate(mode, async (summary) => (asked.push(summary), false), undefined, {
+  const gate = new PermissionGate(mode, async (...a) => (asked.push(a[0]), o.ask ? o.ask(...a) : false), undefined, {
     root: project,
-    judge: async (action) => (judged.push(action.summary), { allow: false, reason: "no" }),
+    judge: async (action, ...a) => (judged.push(action.summary), o.judge ? o.judge(action, ...a) : { allow: false, reason: "no" }),
   });
   const copyOf = (id = "t1") => path.join(data, "writers", "s1", id);
   const merges: { copy: WriterCopy; answer: string; kept: number; held: string[] }[] = [];
@@ -138,6 +152,7 @@ async function world(o: {
     tools: o.tools ?? WRITER_TOOLS,
     instructions: o.instructions ?? "",
     merge: o.merge ?? standIn,
+    ...(o.box ? { box: o.box(project) } : {}),
   };
   const bus = new Bus();
   // The lead's hooks run in the project and are sent its paths, as the launch's are (cli.tsx).
@@ -150,8 +165,9 @@ async function world(o: {
       worker: () => worker,
       system: "sub",
       tools: SUBAGENT_TOOLS,
-      ctx: { root: project, executor: new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
+      ctx: { root: project, executor: o.executor ?? new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
       ...(o.kit === false ? {} : { kit }),
+      ...(o.roundSkill ? { roundSkill: o.roundSkill } : {}),
       ...(o.budget ? { budget: o.budget } : {}),
       ...(o.hooks ? { hooks: new Hooks({ hooks: o.hooks, off: false, leftOut: [] }, where, bus), paths: pathsFor(project, null) } : {}),
       ...(o.transcript ? { transcript: o.transcript } : {}),
@@ -2599,5 +2615,315 @@ describe("a loop's round", { timeout: 15_000 }, () => {
     const { state, text } = await t.done;
     expect([state, text.split("\n")[0]]).toEqual(["failed", (what === "a place" ? subagentNotStarted : subagentStopped)("t1", "time")]);
     expect([t.round, worker.asked.length]).toEqual([{ limit: "time" }, what === "its model" ? 1 : 0]);
+  });
+});
+
+// Release 13a plan-stage2c, piece 5b-i (its D16): a round whose prompt is a skill runs it inside its own copy, through the
+// real maker (tools/skill.ts, roundSkills), given what cli.tsx gives it. Docker is a stand-in: the lead's box runs its
+// helper with the host's Node over the project (as tests/sandbox/writerBox.test.ts has it), and a round's box records what
+// is started in it.
+describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
+  const deploy = (body: string, front = ""): Skill =>
+    skillFrom(`---\nname: deploy\ndescription: Deploys\n${front}---\n${body}\n`, "/skills/deploy", "userSettings").skill!;
+  const failed = (command: string) => `Shell command permission check failed for pattern "${command}"`;
+  const text = (messages: Message[] | undefined) => (messages?.[0]?.parts ?? []).flatMap((p) => (p.type === "text" ? [p.text] : [])).join("|");
+
+  // `sandbox`: with "box", each round has a box of its own; `ran` holds what was started in one, with its folder, and
+  // `onHost` what the lead's own runner was given. `add <file>` writes that file in the round's copy, `serve` runs until it
+  // is stopped, anything else ends at once with `out of <command>`. `launch`: more of what the launch gives a skill.
+  async function skilled(o: Omit<Parameters<typeof world>[0], "box" | "executor" | "roundSkill"> & { sandbox?: "off" | "box"; launch?: Partial<ReturnType<Parameters<typeof roundSkills>[0]>> }) {
+    const ran: { command: string; cwd: string }[] = [];
+    const onHost: string[] = [];
+    const stops: string[] = [];
+    const never = () => Promise.reject(new Error("not used"));
+    const box = (project: string): BoxKit => {
+      const run: DockerRun = async (args, more = {}) => {
+        if (args.includes("{{.State.Running}}")) return { code: 0, out: "true\n", err: "" };
+        if (args[0] !== "exec" || args[1] !== "-i") return { code: 0, out: "", err: "" };
+        return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], more);
+      };
+      const start: BoxKit["start"] = async (copy) => {
+        const executor: Executor = {
+          exec: never,
+          start: (handed, cwd) => {
+            const command = handed.replace(/^exec 2>&1\n/, "");
+            ran.push({ command, cwd });
+            if (command.startsWith("add ")) writeFileSync(path.join(copy.work, command.slice(4)), "added\n");
+            const { stop, ...r } = standInRun(command === "serve" ? new Promise(() => {}) : Promise.resolve({ code: command === "fail" ? 3 : 0, signal: null, stdout: `out of ${command}\n`, stderr: "" }));
+            return { ...r, stop: () => (stops.push(command), stop()) };
+          },
+        };
+        const workspace = Object.assign(new LocalWorkspace(copy.work, [{ path: copy.work, write: true }]), { root: "/work" });
+        return { executor, workspace, stop: async () => true };
+      };
+      return { lead: new BoxWorkspace("lead", run, project), shell: "bash", start, fits: () => true, claude: never };
+    };
+    const executor: Executor = { exec: never, start: (command) => (onHost.push(command), standInRun(Promise.resolve({ code: 0, signal: null, stdout: "", stderr: "" }))) };
+    const { sandbox = "off", launch: more, ...rest } = o;
+    const roundSkill = roundSkills(() => ({ sessionId: "s1", make: () => never() as never, ...(o.budget ? { budget: o.budget } : {}), ...more }));
+    const w = await world({ ...rest, executor, roundSkill, ...(sandbox === "box" ? { box } : {}) });
+    const said: string[] = [];
+    w.bus.on("note", (line) => void said.push(line));
+    w.bus.on("hook-note", (line) => void said.push(line));
+    const start = (skill: Skill, args = "", round: Omit<LoopRound, "skill"> = {}) =>
+      w.tasks.start(`/deploy${args && ` ${args}`}`, { description: "loop round 1", background: true, writes: true, round: { ...round, skill: { skill, args } } });
+    return { ...w, ran, onHost, stops, said, start };
+  }
+
+  it("loop round skill: with the sandbox off, a skill without commands runs: its typed line, its text filled in, then the note", async () => {
+    const worker = new FakeProvider("w", [reply("done")]);
+    const w = await skilled({ worker });
+    const t = w.start(deploy("Deploy $0 to $1."), "app staging", { after: [{ type: "text", text: noteBefore("look at b.txt"), from: "note" }] });
+    expect(await t.done).toEqual({ state: "done", text: "merged: done" });
+    expect(worker.seen).toEqual([[{ role: "user", parts: [
+      { type: "text", text: "/deploy app staging" },
+      { type: "text", text: "Base directory for this skill: /skills/deploy\n\nDeploy app to staging.\n", from: "skill" },
+      { type: "text", text: noteBefore("look at b.txt"), from: "note" },
+    ] }]]);
+    expect([t.round, w.said, w.asked, w.onHost]).toEqual([{}, [], [], []]);
+  });
+
+  it("loop round skill: its command runs in the round's own copy, the project as it was until the merge, the lead told nothing", async () => {
+    const worker = new FakeProvider("w", [reply("done")]);
+    let atMerge: unknown;
+    let project = "";
+    const w = await skilled({
+      worker, sandbox: "box", mode: "never",
+      merge: async (copy, answer) => {
+        atMerge = [existsSync(path.join(copy.work, "new.txt")), existsSync(path.join(project, "new.txt"))];
+        return { text: answer, keep: false };
+      },
+    });
+    project = w.project;
+    const t = w.start(deploy("In ${CLAUDE_PROJECT_DIR}: !`add new.txt`"));
+    expect(await t.done).toEqual({ state: "done", text: "done" });
+    expect(w.ran).toEqual([{ command: "add new.txt", cwd: "/work" }]);
+    expect(text(worker.seen[0])).toBe("/deploy|In /work: out of add new.txt\n");
+    expect([atMerge, w.onHost, w.asked, w.said]).toEqual([[true, false], [], [], []]);
+    expect([w.tasks.wakes(), w.tasks.take()]).toEqual([false, []]);
+  });
+
+  it("loop round skill: its command is asked about in the round's name; at a no nothing runs or is sent, and its one line names the round", async () => {
+    const owners: (string | undefined)[] = [];
+    for (const [no, answers] of [["echo one", [false]], ["echo two", [true, false]]] as const) {
+      const worker = new FakeProvider("w", []);
+      const left = [...answers];
+      const w = await skilled({ worker, sandbox: "box", ask: async (_s, _d, owner) => (owners.push(owner?.name), left.shift()!) });
+      const t = w.start(deploy("!`echo one` and !`echo two`"));
+      const end = await t.done;
+      expect([end.state, end.text.split("\n")[0], w.said]).toEqual(["failed", failed(no), [`t1: ${failed(no)}`]]);
+      expect(t.round).toEqual({ skillNotRun: true });
+      expect([w.ran, w.onHost, worker.seen, w.merges, w.tasks.take()]).toEqual([[], [], [], [], []]);
+    }
+    expect(owners).toEqual(["t1 (loop round 1)", "t1 (loop round 1)", "t1 (loop round 1)"]);
+  });
+
+  it("loop round skill: in auto mode the judge decides about its command, its request counted by the loop's ledger", async () => {
+    const budget = new Budget();
+    const meter = new Meter(budget, "openrouter:some/judge", (async () => new Response("{}")) as typeof fetch);
+    const model: Provider = { id: meter.provider, complete: (r) => meter.run(r, async ({ signal }) => (await meter.fetch("https://api.test/v1", { signal: signal! }), reply('{"allow": false, "reason": "not now"}'))) };
+    const lead = { prompts: [], calls: [], lead: model };
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", mode: "auto", budget, judge: judgeOf(model, () => lead, "", new Bus()) });
+    const rows: string[] = [];
+    const ledger = new Ledger({ add: (row) => rows.push(row.row), time: () => 0, stop: () => {}, limits: () => ({}) });
+    ledger.ready();
+    const t = inLoop({ kind: "every", ledger, budget }, () => w.start(deploy("!`echo one`")));
+    await t.done;
+    expect([t.round, w.said]).toEqual([{ skillNotRun: true }, [`t1: ${failed("echo one")}`]]);
+    expect([rows, w.judged, w.asked, w.ran, worker.seen]).toEqual([["sent", "settled"], ["run for /deploy: echo one"], [], [], []]);
+  });
+
+  it("loop round skill: with the sandbox off, one that has commands is refused with its line, in every mode: nothing asked, made, run or sent", async () => {
+    for (const mode of ["ask", "project", "auto", "never"] as const)
+      for (const body of ["!`echo one`", "```!\necho one\n```"]) {
+        const worker = new FakeProvider("w", []);
+        const w = await skilled({ worker, mode });
+        const t = w.start(deploy(body, "model: other:x\n"));
+        const line = "/deploy was not run: it has commands, and this loop's rounds cannot run commands, as the sandbox is off.";
+        expect((await t.done).text.split("\n")[0]).toBe(line);
+        expect([t.round, w.said]).toEqual([{ skillNotRun: true }, [`t1: ${line}`]]);
+        expect([w.asked, w.judged, w.onHost, worker.seen]).toEqual([[], [], [], []]);
+      }
+  });
+
+  it("loop round skill: a command of it that fails ends the round unsent, its line with the command's output once", async () => {
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", mode: "never" });
+    const t = w.start(deploy("!`fail` !`echo two`"));
+    expect((await t.done).state).toBe("failed");
+    expect([t.round, w.said]).toEqual([{ skillNotRun: true }, ['t1: Shell command failed for pattern "fail":\nout of fail']]);
+    expect([w.ran.map((r) => r.command), worker.seen]).toEqual([["fail"], []]);
+  });
+
+  it("loop round skill: a stop while its command runs stops the command and is the user's", async () => {
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", mode: "never" });
+    const t = w.start(deploy("!`serve`"));
+    await vi.waitFor(() => expect(w.ran).toHaveLength(1), { timeout: COPY_WAIT_MS });
+    expect(w.tasks.stop("t1")).toBe(true);
+    expect((await t.done).state).toBe("stopped");
+    expect([w.stops, t.round, w.said, worker.seen]).toEqual([["serve"], { stoppedBy: "user" }, [], []]);
+  });
+
+  it("loop round skill: a limit used up before its command starts is told as the limit, not as a skill that did not run", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", budget, ask: async () => (budget.settle({ usd: 1 }), true) });
+    const t = w.start(deploy("!`echo one`"));
+    expect((await t.done).text.split("\n")[0]).toBe(subagentStopped("t1", "cost"));
+    expect([t.round, w.ran, w.said]).toEqual([{ limit: "cost" }, [], []]);
+  });
+
+  // A charge that was not reported stops nothing that runs, so only the check just before the command can refuse it.
+  it("loop round skill: a charge of unknown size while its command is asked about starts no command, told as the limit", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const worker = new FakeProvider("w", []);
+    const w = await skilled({ worker, sandbox: "box", budget, ask: async () => (budget.settle("unknown"), true) });
+    const t = w.start(deploy("!`echo one`"));
+    expect((await t.done).text.split("\n")[0]).toBe(subagentStopped("t1", "unknown"));
+    expect([t.round, w.ran, w.said, worker.seen]).toEqual([{ limit: "unknown" }, [], [], []]);
+  });
+
+  // The skill's own model, of another provider than the round's, so it is asked about.
+  const QUESTION = "t1: This skill runs on `openai:gpt-5.5`, which will be sent the skill's filled-in text and its commands' output, not the conversation. Go ahead";
+  const OPUS = "anthropic:claude-opus-5-5";
+  const GPT = "openai:gpt-5.5";
+  const NO_PRICE = `${GPT} has no price, so the cost limit needs a time or request limit as well.`;
+
+  it("loop round skill: its own model runs the round, asked about first in the round's name and in a subagent's words", async () => {
+    const [worker, other] = [new Held(OPUS), new Held(GPT)];
+    const questions: unknown[] = [];
+    const w = await skilled({ worker, launch: { make: () => other, ask: async (q, owner) => (questions.push(q, owner.name, owner.id), true) } });
+    const t = w.start(deploy("Deploy it.", `model: ${GPT}\n`));
+    await asked(other, 1);
+    other.answer("done");
+    expect(await t.done).toMatchObject({ state: "done" });
+    expect([questions, worker.asked.length, w.said, t.round]).toEqual([[QUESTION, "t1 (loop round 1)", "t1"], 0, [], {}]);
+  });
+
+  it("loop round skill: a hook's question about the switch to its model begins with the round's id too", async () => {
+    const hook = hookOf({ hookSpecificOutput: { hookEventName: "PreModelSwitch", permissionDecision: "ask", permissionDecisionReason: "is it dear?" } }, "PreModelSwitch");
+    const questions: string[] = [];
+    const w = await skilled({ worker: new FakeProvider("w", [reply("done")]), hooks: hook.hooks, launch: { make: () => new Held(GPT), ask: async (q) => (questions.push(q), questions.length === 1) } });
+    expect(await w.start(deploy("Deploy it.", `model: ${GPT}\n`)).done).toMatchObject({ state: "done" });
+    expect(questions).toEqual([QUESTION, `t1: A hook asks: is it dear? Switch to ${GPT}`]);
+  });
+
+  it("loop round skill: at a no to its model the round goes on with its own, the skill's line passed on once", async () => {
+    const worker = new FakeProvider("w", [reply("done")]);
+    const w = await skilled({ worker, launch: { make: () => new Held(GPT), ask: async () => false } });
+    expect(await w.start(deploy("Deploy it.", `model: ${GPT}\n`)).done).toMatchObject({ state: "done" });
+    expect([worker.seen.length, w.said]).toEqual([1, [`t1: /deploy's subagent stays on ${worker.id}: you said no to ${GPT}.`]]);
+  });
+
+  it("loop round skill: the tools it takes away are not offered to the round, and its line about them comes once", async () => {
+    const offered: string[][] = [];
+    const answers = [callTool("c1", "read_file", { path: "a.txt" }), reply("done")];
+    const worker: Provider = { id: "fake:w", complete: async (r) => (offered.push(r.tools.map((tool) => tool.name)), answers.shift()!) };
+    const w = await skilled({ worker });
+    const skill = deploy("Deploy it.", 'disallowed-tools: ["Write(docs/*)"]\n');
+    expect(await w.start(skill).done).toMatchObject({ state: "done" });
+    expect(offered.map((o) => [o.includes("read_file"), o.includes("report_stuck"), o.includes("write_file")])).toEqual([[true, true, false], [true, true, false]]);
+    expect(w.said).toEqual(['t1: /deploy takes the whole write_file tool away for "Write(docs/*)": Tachikoma cannot take away part of a tool.']);
+  });
+
+  it("loop round skill: the round's instructions name the tools it really has, without those its skill takes away", async () => {
+    const names = "read_file, find_files, search_files, write_file, edit_file, delegate and report_stuck";
+    for (const [front, named] of [
+      ["", names],
+      ["disallowed-tools: [Write, Edit]\n", "read_file, find_files, search_files, delegate and report_stuck"],
+      ['disallowed-tools: ["write*"]\n', names.replace("write_file, ", "")],
+    ] as const) {
+      const systems: string[] = [];
+      const worker: Provider = { id: "fake:w", complete: async (r) => (systems.push(r.system), reply("done")) };
+      const w = await skilled({ worker });
+      expect(await w.start(deploy("Deploy it.", front)).done).toMatchObject({ state: "done" });
+      expect(systems.map((s) => s.split("\n").find((l) => l.startsWith("Your tools include ")))).toEqual([`Your tools include ${named}. Call them directly.`]);
+    }
+  });
+
+  it("loop round skill: its session's grey notes come with the round's id, and a round without a skill passes none on", async () => {
+    for (const skill of [true, false]) {
+      const worker: Provider = { id: "fake:w", complete: async (r) => (r.leftOut?.(1, "the limit"), reply("done")) };
+      const w = await skilled({ worker });
+      const t = skill ? w.start(deploy("Deploy it.")) : w.tasks.start("/deploy", { description: "loop round 1", background: true, writes: true, round: {} });
+      expect(await t.done).toMatchObject({ state: "done" });
+      expect(w.said).toEqual(skill ? ["t1: 1 picture was left out of this request to fit the limit."] : []);
+    }
+  });
+
+  // A hook of the event that keeps what it was sent and answers `answer`.
+  function hookOf(answer: object, event: Hook["event"] = "UserPromptExpansion") {
+    const own = tempDir("tachi-writers-round-skill-");
+    const [script, sent] = [path.join(own, "hook.cjs"), path.join(own, "sent.jsonl")];
+    writeFileSync(script, `const fs = require("node:fs"); const s = fs.readFileSync(0, "utf8"); fs.appendFileSync(${JSON.stringify(sent)}, s.trim() + "\\n"); process.stdout.write(${JSON.stringify(JSON.stringify(answer))});`);
+    const hooks: Hook[] = [{ event, matcher: { all: true }, command: process.execPath, args: [script], async: false, where: "" }];
+    return { hooks, got: () => (existsSync(sent) ? readFileSync(sent, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>) : []) };
+  }
+
+  it("loop round skill: a UserPromptExpansion hook that blocks or stops it says so once, nothing of the skill run or sent", async () => {
+    const ways = [
+      { answer: { decision: "block", reason: "not now" }, state: "failed", round: { skillNotRun: true }, line: "A UserPromptExpansion hook blocked /deploy: not now" },
+      { answer: { continue: false, stopReason: "enough" }, state: "stopped", round: { stoppedBy: "hook", skillNotRun: true }, line: "A UserPromptExpansion hook stopped the turn: enough" },
+    ];
+    for (const { answer, state, round, line } of ways) {
+      const worker = new FakeProvider("w", []);
+      const hook = hookOf(answer);
+      const w = await skilled({ worker, sandbox: "box", mode: "never", hooks: hook.hooks });
+      const t = w.start(deploy("!`echo one`"), "app");
+      expect((await t.done).state).toBe(state);
+      expect([t.round, w.said, w.ran, worker.seen]).toEqual([round, [`t1: ${line}`], [], []]);
+      expect(hook.got()).toMatchObject([{ agent_id: "t1", prompt: "/deploy app", command_name: "deploy", command_args: "app", command_source: "userSettings", expansion_type: "slash_command" }]);
+    }
+  });
+
+  it("loop round skill: its commands go to the round's own hooks: one a hook blocks does not run, said once, and the round goes on", async () => {
+    const hook = hookOf({ hookSpecificOutput: { hookEventName: "PreSkillShellCommand", permissionDecision: "deny", permissionDecisionReason: "not here" } }, "PreSkillShellCommand");
+    const worker = new FakeProvider("w", [reply("done")]);
+    const w = await skilled({ worker, sandbox: "box", mode: "never", hooks: hook.hooks });
+    const t = w.start(deploy("Now !`echo one`"));
+    expect(await t.done).toMatchObject({ state: "done" });
+    expect([w.ran, text(worker.seen[0])]).toEqual([[], "/deploy|Now [not run: blocked by hook: not here]\n"]);
+    expect([t.round, w.said]).toEqual([{}, ["t1: Not run in /deploy: echo one (blocked by hook: not here)"]]);
+    expect(hook.got()).toMatchObject([{ agent_id: "t1", command_name: "deploy", invoked_by: "user", tool_input: { command: "echo one" } }]);
+  });
+
+  it("loop round skill: a round without a skill and an ordinary subagent fire no UserPromptExpansion, whatever their task says", async () => {
+    const hook = hookOf({ decision: "block" });
+    const w = await skilled({ worker: new FakeProvider("w", [reply("one"), reply("two"), reply("three")]), hooks: hook.hooks });
+    const how = { description: "d", background: true };
+    for (const more of [{ writes: true, round: {} }, { writes: true }, {}]) expect(await w.tasks.start("/deploy app", { ...how, ...more }).done).toMatchObject({ state: "done" });
+    expect(hook.got()).toEqual([]);
+  });
+
+  it("loop round skill: a model with no price is not used once the other limits are taken away while it is asked about", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR, requests: 5 } });
+    const worker = new FakeProvider("w", [reply("done")]);
+    const other = new Held(GPT);
+    const w = await skilled({
+      worker, budget,
+      launch: { make: () => other, unpriced: (spec) => budget.unpriced([spec]), ask: async () => (budget.set("requests", undefined), true) },
+    });
+    expect(await w.start(deploy("Deploy it.", `model: ${GPT}\n`)).done).toMatchObject({ state: "done" });
+    expect([other.asked.length, worker.seen.length, w.said]).toEqual([0, 1, [`t1: /deploy's subagent stays on ${worker.id}: ${NO_PRICE}`]]);
+  });
+
+  it("loop round skill: its model takes part from its choosing, before its commands are asked about, until the round ends", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR, requests: 5 } });
+    const [worker, other] = [new Held(OPUS), new Held(GPT)];
+    const seen: string[][] = [];
+    const w = await skilled({
+      worker, budget, sandbox: "box", ask: async () => (seen.push(w.tasks.takingPart()), true),
+      launch: { make: () => other, unpriced: (spec) => budget.unpriced([spec]), ask: async () => (seen.push(w.tasks.takingPart()), true) },
+    });
+    const t = w.start(deploy("!`echo one`", `model: ${GPT}\n`));
+    await asked(other, 1);
+    expect([...seen, w.tasks.takingPart()]).toEqual([[OPUS], [OPUS, GPT], [OPUS, GPT]]);
+    // What /budget requests off asks (tui/app/queue.ts): refused, as the model in use has no price.
+    expect(budget.unpriced(w.tasks.takingPart(), { kind: "requests", value: undefined })).toBe(GPT);
+    other.answer("done");
+    await t.done;
+    expect(w.tasks.takingPart()).toEqual([]);
   });
 });

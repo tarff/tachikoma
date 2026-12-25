@@ -10,10 +10,13 @@ import { approveOf, mcpTools } from "../mcp/tools.js";
 import { charged } from "../providers/pricing.js";
 import type { ClaudeBox } from "../sandbox/claudeBox.js";
 import { inMergeLock } from "../sandbox/mergeLock.js";
+import { toolsTaken } from "../skills/disallowed.js";
+import type { Skill } from "../skills/load.js";
 import { shellTools } from "../tools/commands.js";
 import { delegateTool } from "../tools/delegate.js";
 import type { Place } from "../tools/files.js";
 import { reportStuckTool } from "../tools/loop.js";
+import type { RoundSkill } from "../tools/skill.js";
 import type { Tool, ToolContext } from "../tools/tool.js";
 import { type AuthStatusRun, checkSignIn } from "../workers/claudeAuth.js";
 import { workerEnv } from "../workers/claudeEnv.js";
@@ -28,7 +31,7 @@ import { Bus, type ErrorEvent, type Events } from "./bus.js";
 import { LedgerBlocked } from "./loopLedger.js";
 import type { Own, Owner, PermissionGate } from "./permissions.js";
 import { subagentPrompt, writerSubagentPrompt } from "./prompt.js";
-import { type Ended, Session, truncate, truncateLeaving } from "./session.js";
+import { type Ended, Session, takes, truncate, truncateLeaving } from "./session.js";
 import { pathsOf, Transcript } from "./transcript.js";
 import { errorText, type Message, type Part, type Provider, type Usage } from "./types.js";
 import { copyFor, dropCopy, finish, keptPlaces, type Kit, mergeCopy, type MergeInto, type WriterBox, type WriterCopy } from "./writer.js";
@@ -56,6 +59,9 @@ export interface LoopRound {
   nextWait?: Tool;
   // Sent after its prompt, in the same message: the note of the round before, marked as Tachikoma's (W45).
   after?: Part[];
+  // Its prompt is a typed skill, read just before by the loop, the task then the line as typed (D16): the round runs it in
+  // its own copy (TasksOptions.roundSkill), and one that did not run is told in RoundEnd.skillNotRun.
+  skill?: { skill: Skill; args: string };
 }
 
 // How a loop's round ended (release 13a plan-stage2c, D10), each kept apart from the others and from the task's state and
@@ -69,7 +75,7 @@ export interface RoundEnd {
   // included, though its model had answered by then.
   limit?: Reason;
   stuck?: string; // the reason its model gave, a stop after it included
-  skillNotRun?: true; // its prompt was a skill that did not run (set from piece 5b-i on)
+  skillNotRun?: true; // its prompt was a skill that did not run, the reason said to the user already (D16)
 }
 
 // One subagent, as the panel and /tasks show it.
@@ -183,6 +189,9 @@ export interface TasksOptions {
   // its own is made from (workerEnv), read at each task's start; claudeProgram and Tachikoma's own unless given.
   claudeProgram?: (env: NodeJS.ProcessEnv) => Program | undefined;
   env?: NodeJS.ProcessEnv;
+  // How a loop's round runs a skill its prompt is (release 13a plan-stage2c, D16; tools/skill.ts, roundSkills); a launch
+  // whose loops start rounds gives it.
+  roundSkill?: RoundSkill;
 }
 
 // A Claude Code worker's name as listed, from names.ts's reading of it (release 12c plan, step 9).
@@ -268,6 +277,7 @@ export class Tasks {
   // A writer's W71, when it ended without its changes merging, stopped or failed (step 21), said after its own words.
   #unmerged = new Map<string, string>();
   #fallbacks = new Map<string, string>(); // each subagent's fallback, by its id, as it started with it (A18)
+  #skillModels = new Map<string, string>(); // the model a round's skill chose, by the round's id (release 13a plan-stage2c, D16)
   #working = new Map<string, () => void>(); // each background command's working-time report, ended at its end (A14)
   #next = 1; // the next id's number: from(n) raises it past a loaded conversation's subagents (release 8a plan, choice 4)
   // Each writer still running (release 12b plan, step 24): whether it holds a place now, how many of its waits for its own
@@ -323,12 +333,11 @@ export class Tasks {
   }
 
   // The model and the fallback of every subagent running or waiting, by their `provider:model` ids, those each started
-  // with, for the dollar limit's check (release 12a plan, step 16; A18).
+  // with, and a loop's round's skill's own model, for the dollar limit's check (release 12a plan, step 16; A18).
   takingPart(): string[] {
     return this.all.flatMap((t) => {
       if (t.kind !== "subagent" || (t.state !== "running" && t.state !== "waiting")) return [];
-      const fallback = this.#fallbacks.get(t.id);
-      return fallback === undefined ? [t.model] : [t.model, fallback];
+      return [t.model, this.#fallbacks.get(t.id), this.#skillModels.get(t.id)].filter((m) => m !== undefined);
     });
   }
 
@@ -1063,6 +1072,8 @@ export class Tasks {
     });
     // A hook's grey lines reach the user through the lead's bus, as its errors do (second round, finding 3).
     bus.on("hook-note", (line, named) => this.opts.bus.emit("hook-note", named ? line : `${t.id}: ${line}`));
+    // So do the grey lines of a loop's round's skill (release 13a plan-stage2c, D16).
+    if (round?.skill) bus.on("note", (line) => this.opts.bus.emit("note", `${t.id}: ${line}`));
     bus.on("tool-start", ({ name, input }) => {
       t.lastTool = { name, input };
       this.#changed();
@@ -1098,8 +1109,13 @@ export class Tasks {
     const looped = round ? [reportStuckTool, ...(round.nextWait ? [round.nextWait] : [])] : [];
     const tools = work && kit ? (t.parent === undefined ? [...kit.tools, ...shell, ownDelegate(), ...looped] : [...kit.tools, ...shell]) : this.opts.tools;
     const memory = this.opts.tools.some((tool) => tool.spec.name === "memory_search");
+    // What a round's skill takes away from the round is not among the tools its prompt names, as it is not offered (D16); a
+    // fork skill takes it from its own subagent instead.
+    const s = round?.skill?.skill;
+    const away = s && s.context !== "fork" ? toolsTaken(s.name, s.disallowedTools).names : [];
+    const named = tools.map((tool) => tool.spec.name).filter((name) => !takes(away, name));
     const system = work && kit
-      ? [writerSubagentPrompt(at!, tools.map((tool) => tool.spec.name), takenAway), kit.instructions].filter(Boolean).join("\n\n")
+      ? [writerSubagentPrompt(at!, named, takenAway), kit.instructions].filter(Boolean).join("\n\n")
       : at && kit ? [subagentPrompt(at, memory), kit.instructions].filter(Boolean).join("\n\n")
       : this.opts.system;
     // A writer's merge lock is its own work/ folder's, waiting with W78 on the lead's bus, as the lead's does (cli.tsx),
@@ -1188,7 +1204,14 @@ export class Tasks {
         }
       }
       if (signal.aborted) return null;
-      ended = await session.send(round?.after?.length ? [{ type: "text", text: t.task }, ...round.after] : t.task, signal);
+      // A round's skill runs in the round's own place, and is never handed the lead's command runner (D16): with the
+      // sandbox off, `ctx` holds that one, and the round has none.
+      const skill = round?.skill && this.opts.roundSkill!(round.skill.skill, round.skill.args, {
+        root: at!, gate, model: provider, owner, picked: (model) => void this.#skillModels.set(t.id, model.id),
+        ...(hooks ? { hooks } : {}), ...(boxed ? { executor: boxed.executor } : {}),
+      });
+      const parts = round?.after?.length ? [{ type: "text" as const, text: t.task }, ...round.after] : t.task;
+      ended = await session.send(parts, signal, undefined, undefined, skill);
     } finally {
       working?.();
       if (!copy) this.#release(); // a writer's, after its copy's end (#writer)
@@ -1200,6 +1223,13 @@ export class Tasks {
       if (seen) seen.limited = true; // a writer's W71 says it was stopped (#writer; step 21's review)
       if (t.round) t.round.limit ??= ended.limit;
       return { state: "failed", text: subagentStopped(t.id, ended.limit) };
+    }
+    // A round's skill that did not run, nothing sent: a UserPromptExpansion hook's block or stop has said so itself, and any
+    // other reason is said here, once, in the round's name (D16).
+    if (t.round && ended && ("unexpanded" in ended || "blocked" in ended || ("stopped" in ended && ended.unsent))) t.round.skillNotRun = true;
+    if (ended && "unexpanded" in ended) {
+      this.opts.bus.emit("note", `${t.id}: ${ended.unexpanded}`);
+      return { state: "failed", text: ended.unexpanded };
     }
     // Its model reported it was stuck: never done, so a writer's edits are not merged (release 13a plan, step 9).
     if (ended && "stuck" in ended) {
