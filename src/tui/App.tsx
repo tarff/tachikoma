@@ -180,7 +180,7 @@ export interface AppProps {
   // names (release 8a plan, Task 7).
   saved: WindowSessions;
   // Takes the lines SessionEnd's hooks said as the user left where the window could not show them, in full screen or copy
-  // mode, escaped, to print once Ink has ended (queue.ts, leave; release 8b plan, Task 10).
+  // mode, escaped, to print once Ink has ended (queue.ts, leave; release 8b plan, Task 10). A loop's too, in copy mode.
   leftLines?: (lines: string[]) => void;
   // Long-term memory's closing as the window is left, once SessionEnd is done (queue.ts, leave; 8d plan, step 27);
   // without it, as in most tests and with memory switched off, leaving only exits.
@@ -490,6 +490,9 @@ export function App(props: AppProps) {
         latest.current.endRun();
         latest.current.say(own && ui.lastSaid.current === own ? line : { ...line, block: true });
         own = ui.lastSaid.current;
+        // Copy mode's leaving is drawn in place of the conversation, so a line said then is handed back too, as
+        // SessionEnd's are (queue.ts, endSession).
+        if (ui.leaving.current && ui.copy) ui.leftLines?.([line.text]);
       },
     });
     // A message ending in its one tool call with a row of its own leaves that call's tool line the last said, for its
