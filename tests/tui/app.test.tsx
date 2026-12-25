@@ -156,6 +156,13 @@ vi.mock("../../src/sandbox/merge.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/sandbox/merge.js")>();
   return { ...real, checkMerge: vi.fn(real.checkMerge), writeMerge: vi.fn(real.writeMerge) };
 });
+// The loops of the window opened last, as App.tsx makes them, so a test can start a timer loop in it, which no typed line
+// does before piece 11 (release 13a plan, part 2c, piece 9b); they run as they are.
+const madeLoops = vi.hoisted(() => ({}) as { last: ReturnType<typeof import("../../src/tui/app/loop.js").windowLoops> });
+vi.mock("../../src/tui/app/loop.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../src/tui/app/loop.js")>();
+  return { ...real, windowLoops: (...args: Parameters<typeof real.windowLoops>) => (madeLoops.last = real.windowLoops(...args)) };
+});
 
 // Wait until the screen shows `text`; the session runs real file I/O in the background.
 async function until(app: ReturnType<typeof render>, text: string) {
@@ -24155,6 +24162,188 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
           release.mockRestore();
         }
       });
+    });
+  });
+
+  // Piece 9b (its D14): the status line's part for the running loop, and its countdown to a timer loop's next round.
+  describe("in the status line", () => {
+    // Each part in the window's last drawing that is a loop's, whatever it says.
+    const part = (app: ReturnType<typeof render>) => plain(app).match(/\bloop(?: \d+(?: of \d+)?|: next in \w+)(?= │|$)/gm) ?? [];
+    // As waitFor, for longer: a round of a timer loop copies its project first.
+    const soon = async (check: () => boolean) => {
+      for (let i = 0; i < 200 && !check(); i++) await tick();
+      expect(check()).toBe(true);
+    };
+    // A window whose lead is idle, with a timer loop's rounds sent to `worker`, a paid model by its meter. `begin` starts
+    // the loop, as a typed line will; no loop here has more than 3 rounds.
+    async function timed(o: Parameters<typeof mount>[1] = {}) {
+      const budget = new Budget();
+      const worker = new Held("openrouter:some/model");
+      const meter = new Meter(budget, worker.id, (async () => new Response("{}")) as typeof fetch);
+      const paid: Provider = {
+        id: worker.id,
+        complete: (req) =>
+          meter.run(req, async ({ signal }) => {
+            await meter.fetch("https://api.test/v1", { signal: signal! });
+            return worker.complete(req);
+          }),
+      };
+      const m = await mount([], { lead: new Held("fake:a"), worker: paid, writes: true, mode: "project", budget, ...o });
+      const loops = madeLoops.last;
+      const begin = (shortest: number, maxRounds: 2 | 3) => loops.start({ repeat: { every: { shortest } }, maxRounds, prompt: "look", first: "look" })!;
+      return { ...m, worker, loops, begin };
+    }
+
+    it("loop: its part holds the round under way during an until-done loop, and goes at its end", async () => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor });
+      expect(part(app)).toEqual([]);
+      await type(app, LINE);
+      await until(app, "Working");
+      expect(part(app)).toEqual(["loop 1 of 3"]);
+      held.answer("tried");
+      await until(app, CHECKING);
+      expect(part(app)).toEqual(["loop 1 of 3"]);
+      started[0]!.end(1);
+      await waitFor(() => held.asked.length === 2);
+      await waitFor(() => part(app)[0] === "loop 2 of 3");
+      held.answer("again");
+      await waitFor(() => started.length === 2);
+      started[1]!.end(0);
+      await until(app, PASSED);
+      await gone(app, "Esc to stop");
+      expect(part(app)).toEqual([]);
+    });
+
+    it("loop: its part goes too when its rounds are used up, and names no limit when it has none", async () => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor, budget: new Budget({ limits: { requests: 9 } }) });
+      await type(app, '/loop --until "npm test" --max-rounds 1 fix it');
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      started[0]!.end(1);
+      await gone(app, "Esc to stop");
+      await waitFor(() => part(app).length === 0);
+      await type(app, '/loop --until "npm test" fix it');
+      await waitFor(() => held.asked.length === 2);
+      expect(part(app)).toEqual(["loop 1"]);
+      held.answer("tried");
+      await waitFor(() => started.length === 2);
+      started[1]!.end(1);
+      await waitFor(() => part(app)[0] === "loop 2");
+    });
+
+    it("loop: its part stays while a stopped loop's check is still ending, and goes then", async () => {
+      const { started, executor } = checks(true);
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      held.answer("tried");
+      await until(app, CHECKING);
+      await press(app, "/loop stop", "\r");
+      expect([started[0]!.stopped, part(app)]).toEqual([true, ["loop 1 of 3"]]);
+      started[0]!.run.stop();
+      await until(app, "The loop was stopped.");
+      await waitFor(() => part(app).length === 0);
+    });
+
+    it("loop: its part counts down each second in an idle window while a timer loop waits, and nothing is redrawn after", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { app, worker, loops, begin } = await timed();
+        const idle = vi.getTimerCount();
+        const drawn = app.frames.length;
+        vi.advanceTimersByTime(50_000); // so the window's own time is 50 s old as the loop starts
+        await tick();
+        expect(app.frames.length).toBe(drawn);
+        const over = begin(120_000, 3);
+        await soon(() => worker.asked.length === 1);
+        expect(part(app)).toEqual(["loop 1 of 3"]);
+        worker.answer("looked");
+        await soon(() => plain(app).includes("Waiting: round 2 starts at"));
+        expect([part(app), vi.getTimerCount()]).toEqual([["loop: next in 2m"], idle + 1]);
+        // No step of 1 s goes past the window's own redraw of each minute, 60 s and 120 s after it opened.
+        for (const [ms, says] of [[1000, "2m"], [60_000, "59s"], [1000, "58s"], [57_000, "1s"], [1000, "0s"], [1000, "0s"]] as const) {
+          vi.advanceTimersByTime(ms);
+          await tick();
+          expect(part(app)).toEqual([`loop: next in ${says}`]);
+        }
+        loops.stop("stopped");
+        await over;
+        await until(app, "The loop was stopped.");
+        expect([part(app), vi.getTimerCount(), worker.asked.length]).toEqual([[], idle, 1]);
+        const after = app.frames.length;
+        vi.advanceTimersByTime(8000); // to 1 s before the minute's redraw
+        await tick();
+        expect(app.frames.length).toBe(after);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("loop: its part names each round of a timer loop and the wait between them, and goes at its end", async () => {
+      const { app, worker, begin } = await timed();
+      const over = begin(3000, 2);
+      await soon(() => worker.asked.length === 1);
+      expect(part(app)).toEqual(["loop 1 of 2"]);
+      worker.answer("looked");
+      await soon(() => worker.asked.length === 2);
+      expect(app.frames.some((f) => /\bloop: next in [1-3]s/.test(stripVTControlCharacters(f)))).toBe(true);
+      expect(part(app)).toEqual(["loop 2 of 2"]);
+      worker.answer("looked");
+      await over;
+      await until(app, "The loop finished: 2 of 2 rounds.");
+      expect(part(app)).toEqual([]);
+    });
+
+    it.each(["until", "every"] as const)("loop: its part goes also when the loop ends with nothing more to say (--%s)", async (kind) => {
+      // A request that cost nothing under a cost limit alone: the error of the next one, refused, has the ending's line.
+      const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+      const meter = new Meter(budget, "openrouter:some/model", (async () => new Response("{}")) as typeof fetch);
+      const answers = [callTool("c1", "read_file", { path: "a.txt" }), reply("never")].map((t) => ({ ...t, cost: 0 }));
+      const free: Provider = {
+        id: meter.provider,
+        complete: (req) =>
+          meter.run(req, async ({ signal }) => {
+            await meter.fetch("https://api.test/v1", { signal: signal! });
+            return answers.shift()!;
+          }),
+      };
+      const m = kind === "until" ? await mount([], { lead: free, budget, executor: checks().executor }) : await timed({ worker: free, budget });
+      if (kind === "until") await type(m.app, '/loop --until "npm test" fix it');
+      else await madeLoops.last.start({ repeat: { every: { shortest: 60_000 } }, prompt: "look", first: "look" });
+      await soon(() => plain(m.app).replace(/\s+/g, " ").includes(FREE_REQUEST));
+      await soon(() => madeLoops.last.running === undefined);
+      await tick();
+      expect([part(m.app), answers.length]).toEqual([[], 1]);
+    });
+
+    it("loop: a window that goes while a timer loop waits leaves no timer, and starts no round", async () => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+      try {
+        const { app, worker, loops, begin } = await timed();
+        const over = begin(120_000, 3);
+        await soon(() => worker.asked.length === 1);
+        worker.answer("looked");
+        await soon(() => part(app)[0] === "loop: next in 2m");
+        app.unmount();
+        await waitFor(() => loops.running === undefined);
+        await over;
+        expect([vi.getTimerCount(), worker.asked.length]).toEqual([0, 1]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("loop: a status list of the user's own that does not name it shows no part", async () => {
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, segments: ["lead", "tasks"] });
+      await type(app, LINE);
+      await until(app, "Working");
+      expect([held.asked.length, part(app)]).toEqual([1, []]);
     });
   });
 });
