@@ -11,6 +11,7 @@ import { inLoop } from "../../src/core/loopContext.js";
 import { Ledger } from "../../src/core/loopLedger.js";
 import { noteBefore } from "../../src/core/loopText.js";
 import { type Action, type Ask, type Judge, type MergeChanges, type Mode, type Own, type Owner, PermissionGate } from "../../src/core/permissions.js";
+import { subagentPrompt } from "../../src/core/prompt.js";
 import { type Recording, type Recordings, Session } from "../../src/core/session.js";
 import { type LoopRound, type SubagentTask, Tasks, type TasksOptions } from "../../src/core/tasks.js";
 import { type Line, readTranscript, Transcript } from "../../src/core/transcript.js";
@@ -38,7 +39,7 @@ import { editFileTool, type Place, readFileTool, writeFileTool } from "../../src
 import { SUBAGENT_TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
 import { delegateTool } from "../../src/tools/delegate.js";
 import { nextWaitTool, reportStuckTool } from "../../src/tools/loop.js";
-import { roundSkills, skillFileTool } from "../../src/tools/skill.js";
+import { roundSkills, skillFileTool, skillTool } from "../../src/tools/skill.js";
 import { defineTool, type Tool } from "../../src/tools/tool.js";
 import { Bus, callTool, collectErrors, FakeProvider, fileTempDir, Held, NO_PID, removeTree, reply, standInRun, tempContext, tempDir } from "../helpers.js";
 
@@ -135,6 +136,8 @@ async function world(o: {
   roundSkill?: TasksOptions["roundSkill"];
   skillFile?: TasksOptions["skillFile"];
   max?: number; // --max-tasks
+  reading?: Tool[]; // a reader's tools
+  system?: (project: string) => string; // and its instructions, when the lead started it
 }) {
   const top = privateTemp("tachi-writers-");
   const data = path.join(top, "data");
@@ -177,8 +180,8 @@ async function world(o: {
       bus,
       max: o.max ?? 8,
       worker: () => worker,
-      system: "sub",
-      tools: SUBAGENT_TOOLS,
+      system: o.system?.(project) ?? "sub",
+      tools: o.reading ?? SUBAGENT_TOOLS,
       ctx: { root: project, executor: o.executor ?? new LocalExecutor(), workspace: new LocalWorkspace(project), gate },
       ...(o.kit === false ? {} : { kit }),
       ...(o.roundSkill ? { roundSkill: o.roundSkill } : {}),
@@ -3077,12 +3080,12 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     expect([owners, w.atMerge, w.added(), t.round]).toEqual([["t2 (skill deploy)", "t1 (loop round 1)"], [[true, false]], false, {}]);
   });
 
-  it("loop round fork: a subagent whose agent only reads has the reading tools alone, in the round's copy", async () => {
+  it("loop round fork: a subagent whose agent only reads has the reading tools and skill_file alone, in the round's copy", async () => {
     const worker = new Held();
     const w = await forked({ worker });
     const t = w.start(fork("Look.", "agent: Explore\n"));
     await asked(worker, 1);
-    expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual(SUBAGENT_TOOLS.map((s) => s.spec.name));
+    expect(worker.asked[0]!.tools.map((s) => s.name)).toEqual([...SUBAGENT_TOOLS.map((s) => s.spec.name), "skill_file"]);
     expect([w.child().writes, w.child().parent]).toEqual([undefined, "t1"]);
     // Changed after the round's copy was made, so only a read of the project would see it.
     writeFileSync(path.join(w.project, "a.txt"), "later\n");
@@ -3102,7 +3105,7 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const w = await forked({ worker });
     expect(await w.start(fork("Deploy it.", 'disallowed-tools: [Edit, "Write(docs/*)"]\n')).done).toMatchObject({ state: "done" });
     expect(seen).toEqual([
-      { tools: ["read_file", "find_files", "search_files"], named: "Your tools include read_file, find_files and search_files. Call them directly." },
+      { tools: ["read_file", "find_files", "search_files", "skill_file"], named: "Your tools include read_file, find_files, search_files and skill_file. Call them directly." },
       { tools: [...NAMES, "delegate", "report_stuck", "skill_file"], named: `Your tools include ${NAMES.join(", ")}, delegate, report_stuck and skill_file. Call them directly.` },
     ]);
     expect(w.said).toEqual(['t1: /deploy takes the whole write_file tool away for "Write(docs/*)": Tachikoma cannot take away part of a tool.']);
@@ -3315,13 +3318,14 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
   const READ = callTool("r1", "skill_file", { file: "reference.md" });
   // The answers each of a subagent's calls was given.
   const given = (messages: Message[]) => messages.flatMap((m) => m.parts.flatMap((p) => (p.type === "tool_result" ? [p.output] : [])));
-  // A model that gives `answers` in turn, and what each of its requests offered and named as tools, and was told of the calls.
+  // A model that gives `answers` in turn, and what each of its requests offered and named as tools, and was told of the calls,
+  // with its whole instructions.
   function recorder(...answers: Turn[]) {
-    const got: { tools: string[]; named: string; told: string[] }[] = [];
+    const got: { tools: string[]; named: string; told: string[]; system: string }[] = [];
     const worker: Provider = {
       id: "fake:w",
       complete: async (r) => {
-        got.push({ tools: r.tools.map((s) => s.name), named: r.system.split("\n").find((l) => l.startsWith("Your tools include ")) ?? "", told: given(r.messages) });
+        got.push({ tools: r.tools.map((s) => s.name), named: r.system.split("\n").find((l) => l.startsWith("Your tools include ")) ?? "", told: given(r.messages), system: r.system });
         return answers.shift()!;
       },
     };
@@ -3494,5 +3498,130 @@ describe("a loop's round whose prompt is a skill", { timeout: 15_000 }, () => {
     const hook = hookOf({}, "PostToolUse", ["skill_file"]);
     expect(await hooked(hook.hooks)).toEqual({ asked: [], told: ["deploy's reference"], read: ["reference.md"] });
     expect(hook.got()).toMatchObject([{ agent_id: "t1", tool_name: "skill_file", tool_input: { file: "reference.md" }, tool_response: "deploy's reference" }]);
+  });
+
+  // Piece 15a-3: the subagent a round's `context: fork` skill starts has the tool made for the round, and a subagent's
+  // instructions name the tools it really has.
+  const FORK = "context: fork\n";
+  const EXPLORE = `${FORK}agent: Explore\n`;
+  const READS = SUBAGENT_TOOLS.map((t) => t.spec.name);
+  const searchMemory = defineTool("memory_search", "Searches.", z.object({ query: z.string() }), async () => "nothing");
+  // A reader's whole instructions over `root`, their third line `line`, left out when there is none.
+  const readerPrompt = (root: string, line?: string) => {
+    const lines = subagentPrompt(root).split("\n");
+    lines.splice(2, 1, ...(line === undefined ? [] : [line]));
+    return lines.join("\n");
+  };
+  const told = (...names: string[]) =>
+    `Your tools include ${names.length > 1 ? `${names.slice(0, -1).join(", ")} and ` : ""}${names.at(-1)}. Call them directly.`;
+  // A round of the project's skill `deploy`, `front` in its file, its models' answers `answers` in turn: what each request
+  // was given, and how often the reader of the skill's files was called.
+  async function forkRound(front: string, answers: Turn[], more: Omit<Parameters<typeof forked>[0], "worker"> = {}) {
+    vi.mocked(skillFile).mockClear();
+    const r = recorder(...answers);
+    const w = await forked({ worker: r.worker, ...more });
+    skillIn(skillsOf(w.project), "deploy", "the skill's reference", front);
+    expect(await w.start((await w.open()).lookup("deploy")!).done).toMatchObject({ state: "done" });
+    return { ...w, got: r.got, reads: vi.mocked(skillFile).mock.calls.length };
+  }
+
+  it.each(["off", "box"] as const)("loop round skill file: with the sandbox %s, the writing subagent of a fork skill has the round's own, though the skills are read again as it is starting", async (sandbox) => {
+    const r = recorder(READ, reply("deployed"), READ, reply("done"));
+    let again!: () => Promise<void>;
+    const w = await forked({ worker: r.worker, sandbox, launch: { make: () => new Held(GPT), ask: async () => (await again(), false) } });
+    const first = skillIn(skillsOf(w.project), "deploy", "the first's", `${FORK}model: ${GPT}\n`);
+    const registry = await w.open();
+    again = async () => {
+      const second = skillIn(skillsOf(w.project), "later", "the second's");
+      writeFileSync(path.join(first, "SKILL.md"), "---\nname: renamed\ndescription: Deploys\n---\nSee reference.md.\n");
+      writeFileSync(path.join(second, "SKILL.md"), "---\nname: deploy\ndescription: Deploys\n---\nSee reference.md.\n");
+      await registry.read();
+    };
+    expect(await w.start(registry.lookup("deploy")!).done).toMatchObject({ state: "done" });
+    expect(path.basename(registry.lookup("deploy")!.folder)).toBe("later");
+    const has = [...NAMES, ...(sandbox === "box" ? ["shell", "shell_output", "stop_task"] : []), "skill_file"];
+    expect(r.got.slice(0, 2).map((g) => g.tools)).toEqual([has, has]);
+    expect(r.got[0]!.system).toBe(writerPrompt(sandbox === "box" ? "/work" : w.work("t2"), has));
+    expect([r.got[1]!.told, r.got[3]!.told, w.asked]).toEqual([["the first's"], ["the first's"], []]);
+  });
+
+  it("loop round skill file: a reading subagent of a fork skill has it too, its instructions saying so, with memory on as well", async () => {
+    const P1 = "You can only read, with read_file, find_files and search_files, and read the files of the skill you were given with skill_file. Call them directly.";
+    const P2 = "You can only read, with read_file, find_files and search_files, read the files of the skill you were given with skill_file, and search long-term memory with memory_search. Call them directly.";
+    for (const [memory, sandbox, line] of [[false, "off", P1], [true, "off", P2], [false, "box", P1]] as const) {
+      const reading = memory ? [...SUBAGENT_TOOLS, searchMemory] : SUBAGENT_TOOLS;
+      const w = await forkRound(EXPLORE, [READ, reply("seen"), reply("done")], { reading, sandbox, instructions: "Be kind." });
+      expect(w.got[0]!.tools).toEqual([...reading.map((t) => t.spec.name), "skill_file"]);
+      expect(w.got[0]!.system).toBe(`${readerPrompt(sandbox === "box" ? "/work" : w.work("t1"), line)}\n\nBe kind.`);
+      expect([w.got[1]!.told, w.asked]).toEqual([["the skill's reference"], []]);
+    }
+  });
+
+  it("loop round skill file: a reading subagent whose skill takes tools away is offered and told of those left, with none left of none", async () => {
+    for (const [taken, memory, left] of [
+      ["Read", false, ["find_files", "search_files", "skill_file"]],
+      ['"skill*"', false, READS],
+      ["memory_search", true, [...READS, "skill_file"]],
+      ['"*"', true, []],
+    ] as const) {
+      const w = await forkRound(`${EXPLORE}disallowed-tools: [${taken}]\n`, [reply("seen"), reply("done")], memory ? { reading: [...SUBAGENT_TOOLS, searchMemory] } : {});
+      expect(w.got[0]!.tools).toEqual(left);
+      expect(w.got[0]!.system).toBe(readerPrompt(w.work("t1"), left.length ? told(...left) : undefined));
+    }
+  });
+
+  it("loop round skill file: a fork skill that takes it away takes it from its subagent, a call refused with nothing read, and the round keeps it", async () => {
+    for (const [agent, left] of [[FORK, NAMES], [EXPLORE, READS]] as const) {
+      const w = await forkRound(`${agent}disallowed-tools: [skill_file]\n`, [READ, reply("tried"), reply("done")]);
+      expect(w.got.map((g) => g.tools.includes("skill_file"))).toEqual([false, false, true]);
+      expect([w.got[0]!.named, w.got[2]!.named.endsWith("report_stuck and skill_file. Call them directly.")]).toEqual([told(...left), true]);
+      expect([w.got[1]!.told, w.reads]).toEqual([["Tool skill_file is not available in this session."], 0]);
+    }
+  });
+
+  it("loop round skill file: a fork skill's subagent gets neither of the loop's tools with it, and one the round starts beside it does not get it", async () => {
+    for (const write of [true, false]) {
+      const w = await forkRound(FORK, [reply("deployed"), callTool("d1", "delegate", { description: "part", task: "do a part", write }), READ, reply("the part"), reply("done")]);
+      expect(w.got.map((g) => ["skill_file", "report_stuck"].map((n) => g.tools.includes(n)))).toEqual([[true, false], [true, true], [false, false], [false, false], [true, true]]);
+      expect([w.got[3]!.told, w.reads]).toEqual([["Unknown tool: skill_file"], 0]);
+    }
+  });
+
+  it("loop round skill file: a writing subagent of a fork skill is not told of the tools a name ending in * takes away", async () => {
+    for (const [taken, left] of [["skill*", NAMES], ["read*", ["find_files", "search_files", "write_file", "edit_file", "skill_file"]]] as const) {
+      const w = await forkRound(`${FORK}disallowed-tools: ["${taken}"]\n`, [reply("deployed"), reply("done")]);
+      expect(w.got[0]!.tools).toEqual(left);
+      expect(w.got[0]!.system).toBe(writerPrompt(w.work("t2"), [...left]));
+    }
+  });
+
+  it("loop round skill file: a writing subagent whose skill takes every tool away, and a round whose skill does, are told of none", async () => {
+    for (const [front, id, answers] of [[FORK, "t2", [reply("deployed"), reply("done")]], ["", "t1", [reply("done")]]] as const) {
+      const w = await forkRound(`${front}disallowed-tools: ["*"]\n`, [...answers]);
+      const lines = writerPrompt(w.work(id), ["read_file"]).split("\n");
+      expect([w.got[0]!.tools, w.got[0]!.system.split("\n")]).toEqual([[], [...lines.slice(0, 2), ...lines.slice(3)]]);
+    }
+  });
+
+  // A fork skill the user typed in the window, its subagent the lead's own.
+  it("loop round skill file: outside a round no fork skill's subagent has it; a reader's instructions change only for tools its skill took away", async () => {
+    const today = "You can only read, with read_file, find_files and search_files. Call them directly.";
+    for (const [front, tools, line] of [
+      ["", READS, today],
+      ['disallowed-tools: [Write, "skill*", tool_search]\n', READS, today],
+      ["disallowed-tools: [Read]\n", ["find_files", "search_files"], told("find_files", "search_files")],
+      ['disallowed-tools: ["*"]\n', [], undefined],
+    ] as const) {
+      const r = recorder(reply("seen"), reply("found"));
+      const w = await skilled({ worker: r.worker, system: (project) => `${subagentPrompt(project)}\n\nBe kind.` });
+      skillIn(skillsOf(w.project), "deploy", "the skill's reference", `${EXPLORE}${front}`);
+      const registry = await w.open();
+      const context = () => ({ sessionId: "s1", projectDir: w.project, cwd: w.project, effort: "", gate: w.gate, executor: new LocalExecutor(), where: "host" as const, timeout: 1_000, fork: { tasks: w.tasks, wait: true } });
+      const typed = skillTool({ registry, uses: new Map(), active: new Set(), context, takeAway: () => {}, note: () => {} }).typed(registry.lookup("deploy")!, "");
+      expect(await typed.run()).toMatchObject({ text: "seen" });
+      await w.tasks.start("look", { background: false }).done; // as delegate starts one
+      expect(r.got.map((g) => g.tools)).toEqual([tools, READS]);
+      expect(r.got.map((g) => g.system)).toEqual([line, today].map((l) => `${readerPrompt(w.project, l)}\n\nBe kind.`));
+    }
   });
 });
