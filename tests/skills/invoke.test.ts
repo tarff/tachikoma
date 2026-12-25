@@ -373,6 +373,18 @@ describe("invoke, a fork skill", () => {
     }
   });
 
+  // Release 13a plan-stage2c, piece 5b-ii: a loop's round names the model as one taking part from then on.
+  it("tells the caller of its subagent's model as it is chosen, before its commands are asked about", async () => {
+    const s = setup(skillOf(front("model: other:x\n")));
+    const { made: _, models: m, ...asking } = models(s, true);
+    const picked = (model: Provider) => void s.log.push(`picked ${model.id}`);
+    await invoke({ ...s.i, ...asking, models: { ...m, picked }, fork: forking(s).fork });
+    expect(s.log).toEqual([
+      "make other:x", `question ${QUESTION}`, "picked other:x", "ask run for /deploy: git status", "run git status",
+      `start ${TASK}`,
+    ]);
+  });
+
   // Release 12b plan, step 30 (choice 8): `agent` left out or `general-purpose` starts a writer, `Explore`, `Plan` or
   // any other name a reader, however the skill was started; its commands run first, through the lead's gate.
   it("starts a writer for agent left out or general-purpose, and a reader for Explore, Plan or another name, typed " +

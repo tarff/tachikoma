@@ -29,8 +29,8 @@ export type Invoking = Omit<Expanding, "skill" | "executor"> & {
 
 // A fork skill's subagent (release 10 plan, step 17; Q10): started through the subagents' `tasks`, whose `worker` is
 // the model that would otherwise run it (the configured subagent model, or the session's lead); `wait`: with -p, which
-// has no later turn to read a background answer in, it is always waited for (as delegate.ts does). `tasks.writes`:
-// whether a writer can be started (release 12b plan, step 30).
+// has no later turn to read a background answer in, and in a loop's round (tools/skill.ts, roundSkills), it is always
+// waited for (as delegate.ts does). `tasks.writes`: whether a writer can be started (release 12b plan, step 30).
 export interface Forking {
   tasks: Pick<Tasks, "start" | "worker" | "writes">;
   wait: boolean;
@@ -93,12 +93,14 @@ async function expanded(i: Invoking): Promise<Expanded> {
 // run through the ask and the hooks; then the filled text is the subagent's whole task, its `disallowed-tools` taken
 // from it for its whole run. The subagent writes, in its own copy, when `agent` is left out or is general-purpose and a
 // writer can be started, else it reads (release 12b plan, step 30; choice 8); its commands have run by then, on the
-// lead's side and through the lead's gate, before its copy is made (choice 18). In the background unless the skill
+// lead's side and through the lead's gate, before its copy is made (choice 18); for a loop's round, in the round's place
+// and through its gate (release 13a plan-stage2c, D16). In the background unless the skill
 // says otherwise or the caller must wait; a subagent waited for stops with the caller's turn, and its answer is given
 // as delegate gives one.
 async function forked(i: Invoking): Promise<Invoked> {
   const { tasks, wait } = i.fork!;
-  const choosing = i.models && { lead: tasks.worker, make: i.models.make, unpriced: i.models.unpriced };
+  const { make, unpriced, picked } = i.models ?? {};
+  const choosing = make && { lead: tasks.worker, make, unpriced, picked };
   const chosen = choosing
     ? await turnModel({ ...choosing, skill: i.skill, hooks: i.hooks, ask: i.ask, signal: i.signal, fork: true })
     : { notes: [] };

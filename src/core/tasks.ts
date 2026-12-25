@@ -60,7 +60,8 @@ export interface LoopRound {
   // Sent after its prompt, in the same message: the note of the round before, marked as Tachikoma's (W45).
   after?: Part[];
   // Its prompt is a typed skill, read just before by the loop, the task then the line as typed (D16): the round runs it in
-  // its own copy (TasksOptions.roundSkill), and one that did not run is told in RoundEnd.skillNotRun.
+  // its own copy (TasksOptions.roundSkill), or as a subagent of its own, and one that did not run is told in
+  // RoundEnd.skillNotRun.
   skill?: { skill: Skill; args: string };
 }
 
@@ -1209,7 +1210,8 @@ export class Tasks {
       // A round's skill runs in the round's own place, and is never handed the lead's command runner (D16): with the
       // sandbox off, `ctx` holds that one, and the round has none.
       const skill = round?.skill && this.opts.roundSkill!(round.skill.skill, round.skill.args, {
-        root: at!, gate, model: provider, owner, picked: (model) => void this.#skillModels.set(t.id, model.id),
+        root: at!, gate, model: provider, owner, tasks: this,
+        picked: (model) => void (model ? this.#skillModels.set(t.id, model.id) : this.#skillModels.delete(t.id)),
         ...(hooks ? { hooks } : {}), ...(boxed ? { executor: boxed.executor } : {}),
       });
       const parts = round?.after?.length ? [{ type: "text" as const, text: t.task }, ...round.after] : t.task;
