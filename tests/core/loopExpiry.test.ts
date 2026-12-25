@@ -927,6 +927,8 @@ describe("the clean-up of old loops", () => {
       const text = (folder: string) => readFileSync(path.join(folder, "a.txt"), "utf8");
       const all = (dirs: string[]) => dirs.map(under);
 
+      // Its own limit: 3.4 times, the rule in vitest.config.ts, of the 5,421 ms it took on CI's Windows machine (release
+      // 13a's first CI run).
       it("has its own undone and goes, while another session's into the project and a younger loop's into its copy stay as they are", async () => {
         const w = world();
         const [id, young] = [withCopy(w), withCopy(w)];
@@ -941,7 +943,7 @@ describe("the clean-up of old loops", () => {
         expect(existsSync(path.join(its, "manifest.json"))).toBe(true); // the subagent's copy, kept for review
         expect(all(others)).toEqual(before);
         expect([text(w.root), text(path.join(copyOf(w, young), "work"))]).toEqual(["the subagent's\n", "the subagent's\n"]);
-      });
+      }, 19_000);
 
       it("leaves another session's for the launch's own repair, which undoes it and says so", async () => {
         const w = world();
@@ -1114,6 +1116,8 @@ describe("the clean-up of old loops", () => {
       });
 
       // The merge repair's own questions: the sweep's of boxes, the sweep's of networks, and whether a box runs over the copy.
+      // Their own limit: 3.4 times, the rule in vitest.config.ts, of the 5,897 ms the slowest took on CI's Windows
+      // machine (release 13a's first CI run).
       it.each<[string, (args: string[]) => boolean, number]>([
         ["the boxes left behind", (args) => args[0] === "ps" && args[1] === "-a", 1],
         ["the networks left behind", (args) => args[0] === "network", 2],
@@ -1125,7 +1129,7 @@ describe("the clean-up of old loops", () => {
         expect(await untouched(w, { docker: hanging(hangs), limit: 50 })).toHaveLength(count);
         await run(w);
         expect(ids.map((id) => has(w, id))).toEqual([GONE, GONE]);
-      });
+      }, 21_000);
 
       it("is asked nothing more either when the repair's own limit on a command ran out first", async () => {
         const w = world();
@@ -1198,6 +1202,8 @@ describe("the clean-up of old loops", () => {
 
       // Each once the holder of the loop's lock. It is held at the merge repair's question about the copy, every lock taken
       // and nothing changed yet, while the other one runs from beginning to end.
+      // Their own limit: 3.4 times, the rule in vitest.config.ts, of the 6,962 ms the slower one took on CI's
+      // Windows machine (release 13a's first CI run).
       it.each<["repair" | "expiry", "repair" | "expiry", string[]]>([
         ["repair", "expiry", []],
         ["expiry", "repair", SWEEP],
@@ -1231,7 +1237,7 @@ describe("the clean-up of old loops", () => {
         expect([lockIs(lockFolder(w.loops, id)), existsSync(lockOf(w, id))]).toEqual(["free", false]);
         await run(w); // the next launch
         expect(has(w, id)).toEqual(GONE);
-      });
+      }, 24_000);
 
       it.each<[string, boolean, string[]]>([
         ["its own repair does not wait", true, SWEEP],
