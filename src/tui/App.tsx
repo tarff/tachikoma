@@ -33,6 +33,7 @@ import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Questio
 import { handover } from "./app/handover.js";
 import { keyRouting } from "./app/keyRouting.js";
 import { configChanges, liveEdits } from "./app/liveEdits.js";
+import type { LoopParts } from "./app/loop.js";
 import { mouse } from "./app/mouse.js";
 import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
@@ -220,6 +221,9 @@ export interface AppProps {
   // being the launch's; and the budget's stop of the tasks while it has not settled, which the window's close waits
   // for (queue.ts, leave). Without it, as in most tests, there are no limits and no /budget.
   budget?: { controller: Budget; judge: string | undefined; stopping: () => Promise<void> | undefined };
+  // What a loop in the window needs that only the launch has (loop.ts, LoopParts; release 13a plan, part 2c, piece 6a):
+  // what starts its check, as a -p loop's, the folder the check runs in, and whether the sandbox is on.
+  loop: Pick<LoopParts, "executor" | "cwd" | "sandbox">;
 }
 
 type OutputArea = ReturnType<typeof output>;

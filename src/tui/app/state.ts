@@ -85,6 +85,7 @@ export function useAppState({
   skills,
   editorRun,
   budget,
+  loop,
 }: AppProps) {
   const { exit, suspendTerminal } = useApp();
   const [lines, setLines] = useState<(Line & { id: number })[]>([]);
@@ -403,7 +404,7 @@ export function useAppState({
     editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, budgetWait, memory,
     hooks, hookStatus, mcp, mcpList, setMcpList, form, setForm, palette, lastSaid, command, skills,
     formOpen, notifyWait, waitOn, keyed, idleWait, settingsStop, rewindList, setRewindList, rewinding, offers,
-    editorRun, budget, bindLoop, foreground,
+    editorRun, budget, bindLoop, loop, foreground,
   } as const;
 }
 

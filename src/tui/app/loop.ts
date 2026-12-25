@@ -1,6 +1,6 @@
 import { type Budget, type BudgetOptions, BudgetRefusal, type LimitKind } from "../../core/budget.js";
 import { timeText } from "../../core/budgetText.js";
-import type { Bus, ErrorEvent } from "../../core/bus.js";
+import { type Bus, type ErrorEvent, failsRun } from "../../core/bus.js";
 import { inLoop, type LoopContext, loopNow, outsideLoop } from "../../core/loopContext.js";
 import { Ledger } from "../../core/loopLedger.js";
 import type { LoopHow } from "../../core/loopRecord.js";
@@ -421,7 +421,5 @@ const untilNext = (ms: number) => {
 };
 
 // Whether an error reported during the loop's own turn is a failed request of that turn's: of a kind that fails a -p run
-// (cli.tsx), and not one that another task passed on, which names the task (tasks.ts).
-const HARMLESS = ["tool", "fallback", "judge", "saving", "hook", "mcp", "memory", "search"];
-const failsTurn = (e: ErrorEvent) =>
-  !HARMLESS.includes(e.kind) && !(e.kind === "shortening" && e.sent) && !/^t\d+: /.test(e.attempted);
+// (bus.ts), and not one that another task passed on, which names the task (tasks.ts).
+const failsTurn = (e: ErrorEvent) => failsRun(e) && !/^t\d+: /.test(e.attempted);

@@ -20,6 +20,11 @@ export const inLoop = <T>(context: LoopContext, work: () => T): T => current.run
 // The context the caller is in, or undefined outside every loop's.
 export const loopNow = (): LoopContext | undefined => current.getStore();
 
+// Whether the window's lead is offered this tool of Tachikoma's now, as far as loops go (its D5): report_stuck only inside
+// an until-done loop's own turn, any other always. A -p loop's lead has it at any time (cli.tsx), a timer loop's round
+// from its task (tasks.ts).
+export const offeredInWindow = (name: string): boolean => name !== "report_stuck" || loopNow()?.kind === "until";
+
 // Runs work that is no loop's, whatever the caller is in: a listener is called on the stack of what it hears about, which
 // may be a loop's.
 export const outsideLoop = <T>(work: () => T): T => current.run(undefined, work);

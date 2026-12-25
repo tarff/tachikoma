@@ -28,7 +28,7 @@ import { onPath, system32 } from "../../src/exec/env.js";
 import { type ExecResult, type Executor, MAX_TOOL_OUTPUT, type Running } from "../../src/exec/executor.js";
 import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
-import { inLoop, type LoopContext } from "../../src/core/loopContext.js";
+import { inLoop, type LoopContext, offeredInWindow, outsideLoop } from "../../src/core/loopContext.js";
 import { Ledger } from "../../src/core/loopLedger.js";
 import { checkFailedPrompt } from "../../src/core/loopText.js";
 import { cannot, type Ended, Session, type SessionOptions } from "../../src/core/session.js";
@@ -59,6 +59,7 @@ import { DEFAULT_TIMEOUT, firstLine, shellTools } from "../../src/tools/commands
 import { delegateTool } from "../../src/tools/delegate.js";
 import { editFileTool } from "../../src/tools/files.js";
 import { SUBAGENT_TOOLS, TOOLS, WRITER_TOOLS } from "../../src/tools/index.js";
+import { reportStuckTool } from "../../src/tools/loop.js";
 import { skillTool } from "../../src/tools/skill.js";
 import {
   AFTER_OFFER, DRAFT_OPENING, draftRequest, NOTHING_TO_DRAFT, TOO_LONG_TO_DRAFT, TOOL_CALL_DRAFT,
@@ -455,8 +456,9 @@ async function mount(
     tools: [
       ...(skill && opts.skills?.listed ? [...tools, skill] : tools), // the skill tool among them, as cli.tsx has it
       ...(searching ? [searchCodeTool({ search: searching.service, copy: false })] : []),
+      reportStuckTool,
     ],
-    ...(searching ? { offeredNow: (name: string) => name !== "SearchCode" || searching.service.offered() } : {}),
+    offeredNow: (name) => offeredInWindow(name) && (name !== "SearchCode" || searching!.service.offered()), // as cli.tsx's
     system: "t",
     // The instruction files read again (release 8a plan, choice 3), and those they put in (release 8e plan, step 15).
     systemNow: async () => ({ system: "t, read again", files: opts.instructions ?? [] }),
@@ -563,6 +565,7 @@ async function mount(
       skills={typing}
       editorRun={opts.editorRun ?? (async () => Promise.reject(new Error("no editor in this test")))}
       budget={budget && { controller: budget, judge: opts.judge?.id, stopping: () => budgetStopping }}
+      loop={{ executor: ctx.executor, cwd: ctx.root, sandbox: "off" }}
     />
   );
   const app = render(themed(tree, opts.theme));
@@ -5256,6 +5259,7 @@ describe("App in full screen", () => {
         clipboard={(report) => new Clipboard(() => {}, null, report)}
         readPicture={() => new Promise(() => {})} // never answers: no test reads the user's clipboard
         home={sharedHome}
+        loop={{ executor: ctx.executor, cwd: ctx.root, sandbox: "off" }}
       />,
       { stdout: stdout as never, stdin: keyboard as never, debug: false, patchConsole: false, exitOnCtrlC: false, interactive: true },
     );
@@ -7403,6 +7407,7 @@ async function onTerminal(
       clipboard={(report) => new Clipboard(() => {}, null, report)}
       readPicture={() => new Promise(() => {})} // never answers: no test reads the user's clipboard
       home={opts.home ?? sharedHome}
+      loop={{ executor: ctx.executor, cwd: ctx.root, sandbox: "off" }}
     />
   );
   const ink = renderInk(themed(tree), { stdout: terminal as never, stdin: keyboard as never, debug: false, patchConsole: false, exitOnCtrlC: false, interactive: true });
@@ -22654,6 +22659,58 @@ describe("the window's hand-over to a loop", { timeout: 30_000 }, () => {
     const { window } = await mount([], { lead: metered(new FakeProvider("a", [reply("on it")])), budget });
     expect(await inLoop(context, () => window().sendParts(parts))).toEqual(ended());
     expect(rows).toEqual(["sent", "settled"]);
+  });
+
+  // Piece 6a (its D5): the way out of a loop for the model, report_stuck, is the lead's only in an until-done loop's turn.
+  describe("report_stuck", () => {
+    const REPORT = callTool("c1", "report_stuck", { reason: "no way on" });
+    // The window with a lead that answers so, and whether each request it was sent offered report_stuck beside the rest.
+    async function lead(...turns: Turn[]) {
+      const { context } = loop();
+      const offered: boolean[] = [];
+      const says: Provider = {
+        id: "fake:a",
+        complete: async ({ tools }) => {
+          const names = tools.map((t) => t.name);
+          expect(names).toContain("read_file");
+          offered.push(names.includes("report_stuck"));
+          return turns.shift()!;
+        },
+      };
+      return { ...(await mount([], { lead: says })), context, offered };
+    }
+
+    it("loop parts: an ordinary turn is not offered report_stuck", async () => {
+      const { app, window, offered } = await lead(reply("typed"), reply("from parts"));
+      await type(app, "hello");
+      await until(app, "typed");
+      expect(await window().sendParts(parts)).toEqual(ended());
+      expect(offered).toEqual([false, false]);
+    });
+
+    it("loop parts: an ordinary turn's call of report_stuck is refused as a tool withheld is, and the turn goes on", async () => {
+      const { app, session, offered } = await lead(REPORT, reply("carrying on"));
+      await type(app, "hello");
+      await until(app, "carrying on");
+      expect(session.messages.at(-2)!.parts).toEqual([
+        { type: "tool_result", callId: "c1", output: SEARCH_WORDS.withheld("report_stuck"), isError: true },
+      ]);
+      expect(offered).toEqual([false, false]);
+    });
+
+    it("loop parts: an until-done loop's turn, typed or from parts, is offered report_stuck, which ends it as stuck", async () => {
+      const { window, context, offered } = await lead(reply("round 1"), REPORT);
+      expect(await inLoop(context, () => window().perform(words("fix it")))).toEqual(ended());
+      expect(await inLoop(context, () => window().sendParts(parts))).toEqual(ended({ stuck: "no way on" }));
+      expect(offered).toEqual([true, true]);
+    });
+
+    it("loop parts: what the loop sends as no turn of its own, and a turn in a timer loop's context, are not offered it", async () => {
+      const { window, context, offered } = await lead(reply("one"), reply("two"));
+      await inLoop(context, () => outsideLoop(() => window().perform(words("mine"))));
+      await inLoop({ ...context, kind: "every" }, () => window().sendParts(parts));
+      expect(offered).toEqual([false, false]);
+    });
   });
 
   // What the window starts by itself when something changes inside a loop's context: never the loop's, and so never
