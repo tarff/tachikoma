@@ -100,6 +100,8 @@ export class Registry {
   // The built-in and personal skills' names and folder names, lowercased: a project skill named one is listed as
   // `project:name` (read).
   private reserved = new Set<string>();
+  // The last reading started, done or failed.
+  private last: Promise<void> = Promise.resolve();
 
   private constructor(
     private readonly places: Places,
@@ -112,8 +114,18 @@ export class Registry {
     return r;
   }
 
-  // Reads the three places again, so a skill saved since is seen everywhere at once.
-  async read(): Promise<void> {
+  // Reads the three places again, so a skill saved since is seen everywhere at once. One reading after another, so an
+  // older one never replaces what a newer one found (release 13a plan-stage2c, piece 15a-2). `sought`: the skill whose
+  // folder was refused as another one, for which the skills are read again. Its folder may be only half copied back, or no
+  // folder be read for a moment, which throws nothing and finds fewer skills, so the reading is then taken only if it finds
+  // a skill in that folder, whatever its name, the folder's letter case ignored; else what was found before stays.
+  read(sought?: Skill): Promise<void> {
+    const reading = this.last.then(() => this.readPlaces(sought));
+    this.last = reading.catch(() => {});
+    return reading;
+  }
+
+  private async readPlaces(sought?: Skill): Promise<void> {
     const lines: string[] = [];
     const builtIn: Skill[] = [];
     const ours = new Set<string>();
@@ -126,6 +138,9 @@ export class Registry {
     const user = await readKept(this.kept.user, path.join(this.places.home, SETTINGS_DIR, SKILLS), "userSettings");
     const project = await readKept(
       this.kept.project, path.join(this.places.root, SETTINGS_DIR, SKILLS), "projectSettings");
+    const folder = sought?.folder.toLowerCase();
+    const found = [...builtIn, ...user.skills, ...project.skills];
+    if (folder !== undefined && !found.some((s) => s.folder.toLowerCase() === folder)) return;
     lines.push(...user.lines, ...project.lines);
     // One skill per name from each place: the first in folder order, the rest skipped with one line each.
     const once = (skills: Skill[]) => {

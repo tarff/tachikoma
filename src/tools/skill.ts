@@ -32,9 +32,10 @@ type SkillContext = Omit<Invoking, "skill" | "args" | "invokedBy" | "signal">;
 // (Q7 (a)); `active`: the `paths` skills switched on (step 14). `context`: what the shared path needs from the launch,
 // read at each call, the session's own gate among it, and the window's way to ask, for a fork skill's model the model
 // calls (step 17; A5), none with -p. `takeAway`: the tools the skill's `disallowed-tools` take away, for the rest of
-// the turn (step 11); `note`: a line for the user.
+// the turn (step 11); `note`: a line for the user. The registry's `read` reads the skills again (below); a launch gives the
+// whole registry, a test that reads no file may leave it out.
 export interface SkillToolOptions {
-  registry: Pick<Registry, "model" | "lookup" | "kept">;
+  registry: Pick<Registry, "model" | "lookup" | "kept"> & Partial<Pick<Registry, "read">>;
   uses: Map<string, number>;
   active: Set<string>;
   context: () => SkillContext;
@@ -165,6 +166,10 @@ export function skillTool(o: SkillToolOptions): SkillTool {
       // One of the skill's own files, read by Tachikoma (step 13): the skill does not run, and no use is counted.
       if (file !== undefined) {
         const f = await fileOf(skill, file, o.registry.kept);
+        // Another folder in the place of the skill's: this call stays refused, and the skills are read again for the next
+        // one (release 13a plan-stage2c, piece 15a-2); when that fails or does not find this one, the next refusal tries it
+        // anew.
+        if ("refused" in f && f.replaced) await o.registry.read?.(skill).catch(() => {});
         if ("refused" in f) throw new Error(f.refused);
         return f.text;
       }
