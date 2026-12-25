@@ -3075,6 +3075,43 @@ setInterval(() => {}, 1000);`,
     expect(shown()).toContain("The loop ended: the window is closing.");
     expect(sent).toHaveLength(1);
   });
+
+  // Its piece 11: a timer loop typed, whose rounds the launch's own task manager runs in copies of the project, beside an
+  // idle lead: one to its end, by the real clock; then one with an hour's wait, left during it, whose timer must not keep
+  // the program alive.
+  it("in the window, runs /loop --every to its end, and /exit during another's wait leaves at once", { timeout: 60_000 }, async () => {
+    const { proj, data } = place();
+    writeFileSync(path.join(proj, "a.txt"), "a\n");
+    const { url, sent } = await standIn();
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    const w = windowLater(where(proj, data, url));
+    const shown = () => stripVTControlCharacters(w.stdout());
+    const shows = (text: string) => vi.waitFor(() => expect(shown()).toContain(text), { timeout: 15_000 });
+    const typed = async (words: string) => {
+      w.write(words);
+      await sleep(200);
+      w.write("\r");
+    };
+    await shows(`Tachikoma ${version}`);
+    await typed("/loop --every 1s --max-rounds 2 look");
+    await shows("Loop: every 1s, round 1 of 2 running.");
+    await shows("This loop's rounds can read and edit files but not run commands, as the sandbox is off.");
+    await shows("Loop round 1 of 2 (t1): finished. /tasks t1 shows its answer.");
+    await shows("Loop round 2 of 2 (t2): finished. /tasks t2 shows its answer.");
+    await shows("The loop finished: 2 of 2 rounds.");
+    await typed("/loop --every 1h --max-rounds 2 look again");
+    await shows("Loop round 1 of 2 (t3): finished. /tasks t3 shows its answer.");
+    await shows("loop: next in 1h");
+    const left = Date.now();
+    expect(await w.exit()).toBe(0);
+    expect(Date.now() - left).toBeLessThan(15_000); // the wait each step above has
+    expect(shown()).toContain("The loop ended: the window is closing.");
+    expect(shown()).not.toMatch(/t\d finished/);
+    // The rounds' requests alone, each round told its task and offered report_stuck.
+    const offered = sent.map((s) => [s.messages.at(-1)!.content, s.tools!.some((t) => t.function.name === "report_stuck")]);
+    expect(offered).toEqual([["look", true], ["look", true], ["look again", true]]);
+    expect(readdirSync(proj)).toEqual(["a.txt"]);
+  });
 });
 
 // The window, launched for real: tachiLater() with a stand-in terminal (tests/standin/terminal.mjs), so the launch's

@@ -1326,12 +1326,12 @@ describe("starting a timer loop in the window", () => {
     }
   });
 
-  it("says once, after its first line, that its rounds run no commands, with the sandbox off only", async () => {
+  it("says once, right under its first line and in one with it, that its rounds run no commands, with the sandbox off only", async () => {
     const W49 = "This loop's rounds can read and edit files but not run commands, as the sandbox is off.";
-    for (const [sandbox, more] of [["off", [W49]], ["live", []], ["copy", []]] as const) {
+    for (const [sandbox, starts] of [["off", `${RUNS3}\n${W49}`], ["live", RUNS3], ["copy", RUNS3]] as const) {
       const w = window({ sandbox });
       await w.type(THREE);
-      expect(w.said).toEqual([RUNS3, ...more, fine(1), fine(2), fine(3), ALL]);
+      expect(w.said).toEqual([starts, fine(1), fine(2), fine(3), ALL]);
     }
   });
 
