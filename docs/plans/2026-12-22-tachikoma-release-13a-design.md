@@ -11,7 +11,8 @@ design was shown in six sections, each approved. Points settled only while writi
 in "Settled in the writing", for the user to check. An outside review, pasted by the user, found six
 points, and a second one, of the version with those settled, three more. A Codex review of 4681b84d found
 eleven, and its re-check of the fixes five more. Each was checked against the code and holds. "Settled
-from the reviews" lists them.
+from the reviews" lists them. Where the build of the loops changed a point, the text below says what is
+so now, and "Settled in the build" lists what it added.
 
 ## The choices
 
@@ -55,9 +56,9 @@ the next round gives the model the check's exit code and output, in the same con
 start, so a check first would end the loop with nothing done.
 
 **The check** is the user's own command, so it runs without asking, in the same place as the model's
-commands. Its output is shortened as any shell output is. With only `--max-rounds` set, a check that
-hangs can hang the loop until Ctrl-C; the README says so and advises `--max-time`. The time and money
-running out stop the check as they stop any command.
+commands. The end of its output is kept, 30,000 characters at most, after a line saying how much was
+left out. With only `--max-rounds` set, a check that hangs can hang the loop until Ctrl-C; the README
+says so and advises `--max-time`. The time and money running out stop the check as they stop any command.
 
 **How it ends:**
 
@@ -65,6 +66,7 @@ running out stop the check as they stop any command.
 |---|---|
 | The check passed | 0 |
 | A request failed, or a hook stopped the run | 1 |
+| The check could not be completed, or the loop could not be saved | 1 |
 | A limit ran out, rounds included | 3 |
 | The model reported it was stuck, and one more check failed | 4 (new) |
 | Ctrl-C | 130 |
@@ -78,7 +80,8 @@ result; with `--json` it is an event.
 **Dollars as the only limit** never run out on a model that costs nothing, so for every kind of loop:
 - **Before each round,** the loop is refused, or ends if it is running, when a model set to take part is
   local (`ollama:`, `llamacpp`), which counts as $0: the lead, `--worker`, `--fallback` or `--judge`.
-  Today's check for a model with no price covers the same four.
+  Today's check for a model with no price looks at the same four, but passes a local one, so this is a
+  rule of its own.
 - **During a round,** the first request of the loop's own that settles at exactly $0, whoever made it,
   lets no further request of the loop start, and the loop ends with exit code 3 under `-p`. This catches
   what a name cannot show, such as a model OpenRouter reports as free, which could otherwise go on
@@ -109,8 +112,8 @@ tool to pick a time between them, and may leave a short note for the next round,
 not know why it was started. If it picks nothing, the longest wait is used, as that costs least.
 
 **Limits** cover all rounds together, and each round is given what is left. Time is real clock time
-from the loop's start, so `--max-time 8h` ends it 8 hours later. `--time-counts working` counts only
-the rounds' working time.
+from the loop's start, so `--max-time 8h` ends it 8 hours later. `--time-counts working`, or
+`"timeLimitCounts": "working"` in the settings file, counts only the rounds' working time.
 
 **When a round goes wrong,** by a failed request or the model reporting it is stuck, the reason is
 shown and the next round runs on time. A round that ends before it sent any model request, as when
@@ -119,12 +122,13 @@ Docker is not running, a setting is wrong or the project cannot be copied, ends 
 the cause is mended. The same goes for a timer round in the window, by the round's own count of requests:
 one whose copy or container cannot be made ends the loop, with a line saying why.
 
-**If the loop's process dies,** the round it started notices and stops, as at Ctrl-C, so no round goes
-on spending with nobody counting.
+**If the loop's process dies,** the round it started notices and stops, as at Ctrl-C (on Windows the
+system ends it at once), so no round goes on spending with nobody counting.
 
 **Exit codes:** 0 when the rounds were used up, or another limit ran out between rounds; 1 when any
-round failed or was stuck; 3 when a limit cut a round short; 130 for Ctrl-C. Whether a loop can be
-carried on is a separate matter from its exit code (section 4).
+round failed or was stuck, or when the loop stopped because a round sent no request, gave no result or
+could not be recorded; 3 when a limit cut a round short; 130 for Ctrl-C. Whether a loop can be carried
+on is a separate matter from its exit code (section 4).
 
 ## 3. Loops in the window
 
@@ -145,6 +149,7 @@ and is answered before the check runs. Esc stops the turn and ends the loop.
 - A grey line gives each round's result, and `/tasks` holds the whole answer. The lead is not given
   it, so no request is spent on it.
 - Changes merge by the permission mode's rules. In `ask` the next round waits for the merge question.
+  A round that was stuck merges nothing; its changes are kept for `tachi review`.
 - With the sandbox off, a writing subagent has no shell. The loop starts, with a line saying its rounds
   can read and edit files but not run commands.
 - `/clear` leaves the loop running, between rounds. Closing the window ends it.
@@ -173,8 +178,8 @@ tachi loop                  lists unfinished loops
 tachi loop resume <name>    carries one on
 ```
 
-It covers any loop that did not finish, and `resume` can raise its limits (`tachi loop resume <name>
---max-rounds 10`):
+The name is the loop's id, or the one `-n` gave it. `resume` covers any loop that did not finish, and
+can raise its limits (`tachi loop resume <name> --max-rounds 10`):
 - **An until-done loop** is finished only when its check passed. Cut off, stuck, stopped with Ctrl-C, out
   of any limit, rounds included, or ended by a failed request, it can be carried on.
 - **A timer loop** is finished when its rounds were used up, or another limit ran out between rounds,
@@ -203,9 +208,8 @@ are saved in Tachikoma's data folder ("What is saved, and when"). On resuming:
 **What does not come back:** programs installed in the container outside the project folder. In copy mode,
 nor do edits made to the real project since the copy was taken, and review handles a clash as it does
 now. An until-done loop whose copy was discarded, or that a review ever began to apply, even one file and
-even if it was cut off before finishing, cannot be resumed, and a line says so: review no longer lists a
-file it takes as applied, so later edits to it might never be shown. Such a copy stays for `tachi review`,
-as today.
+even if it was cut off before finishing, cannot be resumed, and a line says so. Such a copy stays for
+`tachi review`, which lists an applied file again when the copy's file has changed since.
 
 With `live` or `off` nothing was copied: edits made to the project meanwhile, by the user or anything
 else, are there when the loop goes on, and the model is told that files may have changed since.
@@ -215,15 +219,24 @@ Loops in the window are not saved for resuming.
 **Keeping the copy.** An ordinary run removes a copy that has nothing to review. An until-done loop in
 copy mode that did not finish keeps its copy whatever is in it, as resuming needs the project as it was
 copied. It goes when the user applies or discards it with `tachi review`, or when the loop itself is
-cleaned up: an unfinished loop left unchanged for the settings file's `cleanupPeriodDays` (30 unless set)
-goes with its session, as old sessions do today, and its copy is then treated as any other, removed if it
-has nothing to review and kept if it has. A loop whose check passed follows the ordinary rule at once.
-The clean-up of old sessions leaves a loop's conversation alone while the loop's record is there, so the
-two always go together, by the date of whichever changed last.
+cleaned up. A loop whose check passed follows the ordinary rule at once.
 
-**A resume that fails leaves everything as it was.** A launch removes its new copy if it stops before the
+**The clean-up of old loops** runs just before that of old sessions, and says nothing. It takes any
+unfinished loop, timer loops included, left unchanged for the settings file's `cleanupPeriodDays` (30
+unless set), going by whichever changed last: its record, its rounds' records or its conversation. Its
+copy is removed if it has nothing to review and kept if it has, and only then does its record go. The
+clean-up of old sessions leaves a loop's conversation alone while the loop's record is there; after that
+it is an ordinary old conversation, which goes in the same launch. A loop that is in use, has a round
+still running or cannot be read is left alone, as is one whose container Docker does not confirm removed.
+
+**A resume that fails leaves the loop as it was.** A launch removes its new copy if it stops before the
 session starts. That never applies to a kept copy: if Docker does not start, or the user presses Ctrl-C
-during the start, the copy and its list of files stay untouched, and the loop can be resumed again.
+during the start, the copy and its list of files stay untouched, a limit typed for that resume is not
+kept, and the loop can be resumed again. Four things may have been put right by then: a last line of the
+conversation that was cut short is marked so, a subagent's merge into the copy that was cut short is
+undone, a container an earlier run left over the copy is removed, and the rounds a timer loop left behind
+are counted. A timer loop runs again before its first round starts, so a limit typed for it is kept even
+if Docker then fails that round.
 
 **What is saved, and when.** Each loop has one record, and each timer round one of its own. Rows are added
 and flushed to disk, and a row cut short by a crash counts as not written. If a row cannot be written,
@@ -236,9 +249,9 @@ the loop stops, saying why, and spends nothing more.
 - **A row with no second one,** as its process died, is settled on resuming, or when the loop reads a dead
   round's record, as one with no reply is today. For a request that is one request and one unknown
   charge, or no charge for a local model or the ChatGPT plan. For a Claude Code task it is the whole sum
-  set aside, or one unknown charge if it had no cap. No figure is guessed. With dollars as the only
-  limit, one unknown charge puts the loop on hold, as today, and `resume` asks for `--max-time` or
-  `--max-requests` as well.
+  set aside, or one unknown charge if it had no cap. No figure is guessed. Under a dollar limit with
+  neither a time nor a request limit, one unknown charge puts the loop on hold, as today, even if it has a
+  rounds limit, and `resume` asks for `--max-time` or `--max-requests` as well.
 - **A timer round's totals** are added to the loop's by one row holding the round's id and its totals. A
   round whose id is already there is never added again, and its own record is removed only after that
   row is written. So a crash between the two neither loses a round nor counts it twice.
@@ -246,21 +259,28 @@ the loop stops, saying why, and spends nothing more.
   work until its end. Having taken it, the round looks at its record, and exits at once, spending
   nothing, if the record is gone or marked closed, or its loop's process is dead. Whoever adds a round's
   totals takes that lock first, waiting for a round still stopping, then marks the record closed, adds
-  the totals and removes it. So a round that starts late, after its loop's process died, can never spend
-  what nobody will count.
+  the totals and, once the loop's record shows them, removes it. So a round that starts late, after its
+  loop's process died, can never spend what nobody will count.
 - **Time** is saved with each row, before and after each check, and at every ending the loop makes itself,
   Ctrl-C and limits included, so only a crash loses any: time since the last row is then not counted, and
   a time limit can run over by that much, once for each crash. A timer loop's real clock time is kept by
   the loop's own process alone. The rounds' own time is added only with `--time-counts working`.
 
 **One process for each loop.** A running loop holds a lock on its record from start to end. A second
-`tachi loop resume` is refused, with a line naming the process that has it.
+`tachi loop resume` is refused, with a line naming the process that has it when that is known. That can
+also be a window with the loop's conversation open, or a review.
 - **The lock** is the kind memory and search use (`src/memory/oslock.ts`), which the system itself lets go
   when its holder dies. Session and copy locks are files holding a process number: two processes can, in
   a narrow moment, both take over one a crash left, so they are not relied on here.
 - **Everything that touches an until-done loop's copy or conversation takes the loop's lock first,** and
-  never waits for it: `tachi review <name>`, `tachi -r` and the clean-up of old sessions, as well as
-  resuming. While the loop runs, the first two are refused, with a line, and the clean-up skips it.
+  never waits for it. These are refused with a line while another process has the loop: resuming it,
+  `tachi review <name>`, opening its conversation (`tachi -r`, `tachi -c` and the window's `/resume`), and
+  reviewing a subagent's kept copy that merges into the loop's. These leave the loop for a later launch:
+  the clean-up of old loops, the undoing at launch of a subagent's merge into its copy that was cut short,
+  and the removal of what an interrupted Restore code left in the conversation a fork was made from.
+  Copying the conversation with `--fork-session` only reads it, so that needs no loop's lock. A window
+  holds the lock only while it has that conversation open. The clean-up of old sessions takes no loop's
+  lock, as it skips any session whose loop still has a record.
 - **The list `tachi review` prints** shows a running loop's copy as in use without asking Docker about it.
   Otherwise it holds the loop's lock while it reads the copy's list of files again and counts the
   changes. Today's listing goes by what it read earlier, and could remove the container of a loop resumed
@@ -467,6 +487,99 @@ Codex's re-check of points 10 to 20:
 24. **A copy a review ever began to apply cannot be resumed,** in place of one partly applied (section 4).
 25. **A round cut short is not used up,** so a loop cut short in its last round can be carried on
     (section 4).
+
+## Settled in the build
+
+What the design above did not say, as the loops now do it. The tidy-up is not in this list.
+
+Starting a loop:
+
+- **`--until` and `--every` start a new loop,** so they are refused with `-c`, `-r` and `--fork-session`.
+  `--max-rounds` without a loop, a blank `--until` and `/new-skill` as a loop's prompt are refused too,
+  and so is `tachi -p "/loop ..."`, unless the user has a skill named `loop`.
+- **An until-done `-p` loop whose conversation cannot be saved does not start.** If saving fails later,
+  the loop stops before its next request or Claude Code task, a subagent's included, with exit code 1,
+  and can be carried on.
+
+Rounds:
+
+- **What Tachikoma adds to a prompt is marked as its note,** never as the user's words: a failed check's
+  output, and the last round's note. When a round's prompt is a skill, the user's line comes first, then
+  the skill's text, then the note.
+- **No round starts with nothing left** of any limit.
+- **A line says when the next timer round starts,** by date and time, or that the time limit runs out
+  first. A wait the model chose that has passed by the round's end starts the next one at once. The clock
+  is looked at every minute, so a round that came due while the computer slept starts within about a
+  minute of its waking.
+- **A `-p` timer round is handed** the prompt, the range to choose a wait from, what is left of the time,
+  request and dollar limits, whether there is a rounds limit, when the time runs out and the last round's
+  note. Seven options stay as the loop began: mode, sandbox, network, allowed sites, the sandbox's
+  limits, the rules for dangerous commands and how time counts. The rest of the settings file is read
+  again for each round. A flag typed for the lead, fallback, worker, judge, Claude Code workers, effort,
+  number of subagents at once or memory still wins over it.
+- **A `-p` timer round's lines to the user show the whole loop's figures,** its totals and `--json`'s
+  `limit` event included. The model is told only what its round has.
+- **A `-p` timer round that ends without a result,** with the loop's process still there, stops the loop
+  with exit code 1, as does one whose record cannot be written. Its number runs again on resuming.
+- **A second Ctrl-C, or another signal to end, waits for a `-p` timer round to end,** with no time limit;
+  one more ends the loop at once. On Windows a round whose loop's process has died is ended at once by
+  the system, and its container can stay until a later launch removes it.
+- **A `-p` timer round whose record is not in the project's own folder of loops** does nothing.
+
+In the window:
+
+- **A loop's prompt can be a skill, but no other command.** A timer loop reads the skill again before
+  each round and runs it in the round's own copy, where the read-only tool `skill_file` reads the skill's
+  other files. The loop ends if the skill is gone or does not run, as one with commands does not with the
+  sandbox off. An MCP server's prompt works only for an until-done loop. A skill's file that has a second
+  name (a hard link) is not read, by the lead either.
+- **Before the check, an until-done loop waits only for its own background commands,** with no time
+  limit. A message or a `/budget` change typed while the check runs waits until after the loop's next
+  turn, or the loop's end.
+- **`/clear`, `/resume`, `/branch` and `/rewind` are refused while an until-done loop runs.** They are
+  refused during a timer round too, as while any subagent runs, but not between rounds.
+- **`/loop stop` lets an answer to the user's own message finish.** Esc and Ctrl-C stop that too. They
+  end an until-done loop, but not a timer loop, unless Ctrl-C is pressed at a question of one of its
+  rounds, which stops that round.
+- **A timer loop ends when one of its rounds is stopped,** by the user or by the lead, and when a limit
+  runs out, also between rounds. After a round that failed or was stuck, the next one follows.
+- **`/resume` still opens a conversation saved with a local lead** while a loop has dollars as its only
+  limit; the window's lead stays. A local model that a skill or a subagent names for itself is not
+  refused beforehand, but its first request ends the loop.
+
+Carrying on:
+
+- **A limit typed for `resume` must be above what the loop has used.**
+- **An until-done loop comes back with its saved options:** the seven above, the models, Claude Code
+  workers, effort, number of subagents at once, memory and search. What is not saved is read as at any
+  launch, such as hooks, MCP servers and instruction files. No key is saved. `--json` and `--raw` do not
+  come back. If a saved model cannot be used, the resume is refused and the line names it.
+- **The model is told that the loop was interrupted,** and, if a check failed last, how it failed and
+  what it printed.
+- **A kept copy is used again only when it is known to hold no half-done subagent merge.** One that
+  cannot be checked is refused as well.
+- **Opening such a loop's conversation without `tachi loop resume`** does not use its kept copy, and a
+  line says so.
+- **A record that holds anything unexpected** is neither carried on nor removed; `tachi loop` lists it as
+  one that could not be read.
+
+Copies, records and locks:
+
+- **The container of an until-done `-p` loop in copy mode has a fixed name,** `tachikoma-loop-<id>`, so
+  Docker refuses a second one over the same copy. A resume first removes one left under that name, and is
+  refused if Docker does not confirm it.
+- **A finished loop's copy is counted and removed only once its container is known to be gone,** and
+  inside the copy's lock and its folder's merge lock.
+- **Whether a loop is finished is worked out from its saved rows,** not kept beside them. A timer loop
+  whose time runs out between rounds saves the time first, so the rows say so too. A round that was named
+  but whose own record was never put in place counts as not started.
+- **Lock files are never removed,** as two processes could then both hold "the" lock. Two that try a free
+  one at the same instant may both be told it is in use, but are never both let in.
+- **The clean-up of old loops** undoes a half-done merge only when it is into that loop's own copy, waits
+  for no lock, gives each Docker command 30 seconds and asks Docker nothing more once one has run out,
+  and passes over a project's folder of loops that is a link.
+- **While the folder of loops cannot be reached,** as when it is a link whose place is away, no old
+  conversation is removed, no saved one is opened and no kept copy is reviewed.
 
 ## Not in 13a
 

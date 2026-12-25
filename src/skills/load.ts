@@ -156,8 +156,8 @@ async function mainText(dir: string, below: string, w: Walked): Promise<{ text: 
 
 // Every skill in the skills folder `dir`, in its folders' name order.
 // A plain file there is passed over; a folder with no
-// SKILL.md, or one that cannot be read, and a link, are skipped with one line each.
-export async function readPlace(dir: string, source: Source): Promise<{ skills: Skill[]; lines: string[] }> {
+// SKILL.md, or one that cannot be read, and a link, are skipped with one line each. `unread`: `dir` itself could not be read.
+export async function readPlace(dir: string, source: Source): Promise<{ skills: Skill[]; lines: string[]; unread?: true }> {
   const out = { skills: [] as Skill[], lines: [] as string[] };
   let names: { name: string; link: boolean }[];
   try {
@@ -167,7 +167,7 @@ export async function readPlace(dir: string, source: Source): Promise<{ skills: 
       .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   } catch (err) {
     out.lines.push(`Could not read the skills folder ${visible(dir)} (${visible(errorText(err))}).`);
-    return out;
+    return { ...out, unread: true };
   }
   for (const { name, link } of names) {
     const folder = path.join(dir, name);

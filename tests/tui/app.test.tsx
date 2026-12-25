@@ -507,9 +507,6 @@ async function mount(
     ? {
       find: (n) => registry.find(n), menu: () => registry.menu(), typed: skill.typed, lookup: (n) => registry.lookup(n),
       kept: registry.kept, read: () => registry.read(), projectTaken: (n) => registry.projectTaken(n),
-      get lines() {
-        return registry.lines;
-      },
     }
     : undefined;
   const historyFile = opts.historyFile ?? path.join(histories, `${nextHistory++}.jsonl`);
@@ -20556,6 +20553,34 @@ describe("App's review of a draft", { timeout: 30_000 }, () => {
     await said(app, `Saved ${real(home, "deploy-check")}`);
   });
 
+  // Release 13a piece 2c-16 (W-2): the reading after the model was refused a skill's file.
+  it("says in grey, once, why a skill whose file the model was refused is skipped, and not again at a save after it",
+    async () => {
+      await inColour(1, async () => {
+        const read = (id: string) => callTool(id, "skill", { skill: "alpha", file: "ref.md" });
+        const { app, home, lead } = await reviewing([GOOD], {
+          made: (h) => ["alpha", "beta"].forEach((name) => put(skillFile(h, name), OLD.replace("deploy-check", name))),
+          turns: [read("c1"), read("c2"), reply("gave up")], newSkill: false,
+        });
+        const at = (name: string) => path.dirname(real(home, name));
+        renameSync(at("alpha"), path.join(home, "aside"));
+        mkdirSync(at("alpha"));
+        await type(app, "look");
+        await until(app, "gave up");
+        expect(JSON.stringify(lead.seen[2]!.messages).split("is not the one the skill was loaded from")).toHaveLength(3);
+        const line = (name: string) => `Skipped the skill in ${at(name)}: it has no SKILL.md.`;
+        expect(count(app, line("alpha"))).toBe(1);
+        expect(app.lastFrame()).toContain("\u001b[90m● Skipped the skill in ");
+        rmSync(skillFile(home, "beta"));
+        await type(app, "/new-skill deploys");
+        await until(app, QUESTION);
+        await press(app, "\r");
+        await said(app, `Saved ${real(home, "deploy-check")}`);
+        await said(app, line("beta"));
+        expect([count(app, line("alpha")), count(app, line("beta"))]).toEqual([1, 1]);
+      });
+    });
+
   // The colours proposed: a save, a drop and a new name grey; what stopped a save red.
   it("shows each line in its colour", async () => {
     await inColour(1, async () => {
@@ -24766,6 +24791,57 @@ describe("/loop --every in the window", { timeout: 30_000 }, () => {
       await untilOnScreen(app, "Round 3 sent no request to a model, so the loop stopped: rounds like it would repeat without using up any limit.");
       await settled();
       expect([loops.running, started(), worker.asked.length, held.asked.length, times(app, "cannot be a command")]).toEqual([undefined, 2, 2, 0, 1]);
+    });
+
+    // Piece 2c-16 (W-2): a round's reading says what it skipped, as a save's does.
+    const once = (app: ReturnType<typeof render>, line: string) => {
+      const bare = (s: string) => s.replace(/\s/g, "");
+      return bare(plain(app)).split(bare(line)).length - 1;
+    };
+    it("loop: a skill skipped as a round's skill is read is said once, not at each round, and one skipped at launch not at all", async () => {
+      const { home, dir } = skillHome("fixer", "Fix it.");
+      const at = (name: string) => path.join(realpathSync.native(path.dirname(dir)), name);
+      const line = (name: string) => `Skipped the skill in ${at(name)}: it has no SKILL.md.`;
+      mkdirSync(at("before"));
+      const { app, held, worker, clock } = await waiting({ skills: { home } }, "/loop --every 30m --max-rounds 4 /fixer");
+      expect(once(app, "Skipped the skill")).toBe(0);
+      mkdirSync(at("later"));
+      for (const n of [2, 3]) {
+        clock.move(HALF_HOUR);
+        await soon(() => worker.asked.length === n);
+        await soon(() => once(app, line("later")) === 1);
+        worker.answer({ ...reply("fixed"), cost: 0.01 });
+        await until(app, `Waiting: round ${n + 1} starts at`);
+      }
+      rmSync(path.join(dir, "SKILL.md"));
+      clock.move(HALF_HOUR);
+      await untilOnScreen(app, "Round 4 sent no request to a model");
+      await settled();
+      expect(["before", "later", "fixer"].map((name) => once(app, line(name)))).toEqual([0, 1, 1]);
+      const shown = plain(app).replace(/\s/g, "");
+      expect(shown.indexOf(line("fixer").replace(/\s/g, ""))).toBeLessThan(shown.indexOf("Aloop'spromptcannotbeacommand(/fixer)."));
+      expect(held.asked).toHaveLength(0);
+    });
+
+    it("loop: a skill skipped by a reading that ends only after the loop was stopped is still said", async () => {
+      const { home, dir } = skillHome("fixer", "Fix it.");
+      const { app, clock, loops, started } = await waiting({ skills: { home } }, "/loop --every 30m --max-rounds 3 /fixer");
+      const real = Registry.prototype.read;
+      let free: (() => void) | undefined;
+      const read = vi.spyOn(Registry.prototype, "read").mockImplementation(async function (this: Registry, ...a) {
+        await new Promise<void>((r) => (free = r));
+        return real.apply(this, a);
+      });
+      onTestFinished(() => void read.mockRestore());
+      const later = path.join(realpathSync.native(path.dirname(dir)), "later");
+      mkdirSync(later);
+      clock.move(HALF_HOUR);
+      await soon(() => free !== undefined);
+      await type(app, "/loop stop");
+      await soon(() => loops.running === undefined);
+      free!();
+      await soon(() => once(app, `Skipped the skill in ${later}: it has no SKILL.md.`) === 1);
+      expect(started()).toBe(1);
     });
 
     // A box for each round, where a command ends at once with `out of <command>`; the project is copied through the lead's, a

@@ -1,9 +1,9 @@
 # Tachikoma
 
-> **Work in progress.** Release 12d of 15 is done (the box merge's contents in one stream and a note
-> while a local model server is slow to start, the last of release 12's four parts), after 12a
-> (spending limits), 12b (subagents that write) and 12c (Claude Code as a worker and local model
-> servers); the rest is being built.
+> **Work in progress.** Release 13a of 15 is done for loops (one prompt sent again until a command
+> passes, or on a timer), after release 12's four parts: 12a (spending limits), 12b (subagents that
+> write), 12c (Claude Code as a worker and local model servers) and 12d (a faster box merge). The
+> second part of 13a, a tidy-up of long-term memory, is planned; the rest is being built.
 > Expect missing features and changes that break things, and don't rely on it for real work yet.
 
 **Changed in 12b: a fork skill that leaves out `agent` now writes.** To keep one reading, add
@@ -14,7 +14,7 @@ providers can lead a session, and the lead can hand work to subagents on other m
 Code, the `claude` command-line tool. It has long-term memory, search of the codebase by meaning,
 and lessons learned from its own error log. Kimi Code as a worker is planned for a later release.
 
-This is release 12d of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
+This is release 13a of 15: the core; signing in with ChatGPT; Claude Code's keys and screen;
 subagents that read and write, with a to-do list and your instruction files; a full screen with its own
 scrolling and mouse selection; a settings file, keys you can move, and Claude Code's external
 editor, stash, pictures and vim mode; a Docker sandbox, auto mode (a second model judging
@@ -25,8 +25,9 @@ Claude Code; long-term memory, with lessons learned from failures; rewinding, go
 earlier prompt with the files put back as they were; skills, instructions for one kind of task
 that you or the model can call up, superpowers' among them; search by meaning, a tool that
 finds a project's files by what they do; spending limits on a session's time, model requests
-and dollars; and the real Claude Code as a worker the lead can hand tasks to, with local llama.cpp
-and Ollama servers that Tachikoma starts when needed. After 8c came background commands, shell
+and dollars; the real Claude Code as a worker the lead can hand tasks to, with local llama.cpp
+and Ollama servers that Tachikoma starts when needed; and loops, one prompt sent again until a
+command passes or on a timer. After 8c came background commands, shell
 commands that keep running while the model works, a new look for the screen, and replies drawn as
 markdown. The command is `tachi`.
 So far it has been tested on Windows 11 only; release 14 adds testing on Linux and macOS.
@@ -163,13 +164,17 @@ So far it has been tested on Windows 11 only; release 14 adds testing on Linux a
   the end of the `--status` list, the lead and the mode last.
   With a limit set, cost reads "$0.42 of $2.00", time "⏱ 14m of 1h", and a requests part reads
   "12 of 50 requests"; each turns the warning colour from 80% used and the error colour once its
-  limit has run out. A "status" list in the settings file must name requests to show it.
+  limit has run out. While a loop runs in the window, a part reads "loop 2 of 5" or "loop: next in
+  12m". A "status" list in the settings file must name requests and loop to show those two.
 - **Spending limits** (release 12a): `--max-time`, `--max-requests` and `--max-cost` limit a
   session's time, model requests and US dollars, and `/budget` shows them and sets or changes them
   as you go. When a limit runs out the work stops and the window stays open; a `-p` run ends with
   exit code 3. See [Spending limits](#spending-limits).
 - **Headless runs:** `-p "<prompt>"` runs one prompt, prints the answer and exits. Add `--json` to
   get every event as one JSON line. Details below.
+- **Loops** (release 13a): one prompt sent again and again, until a command of yours passes
+  (`--until "npm test"`) or on a timer (`--every 30m`), from the command line with `-p` or in the
+  window with `/loop`. A loop always has a limit. See [Loops](#loops).
 - **An error log:** every failure, and every refusal another model answered, is written to a
   private file of the project's own in Tachikoma's data folder, `errors/<hash>.jsonl`, so nothing
   in a project can lead it elsewhere. `/errors` summarises it. If you ran Tachikoma's tests before
@@ -317,8 +322,9 @@ writes the conversation out, `/compact` and `/autocompact`
 [shorten it](#shortening-long-conversations), `/rewind` (or Esc Esc on an empty prompt)
 [goes back to an earlier prompt](#rewinding), `/tasks` lists the subagents and background
 commands, `/budget` shows the [limits](#spending-limits) and what is used (`/budget time 45m`,
-`/budget requests 100` and `/budget cost 3` set one; `/budget cost off` removes it), `/hooks` lists
-the [hooks](#hooks) in force, `/mcp` lists the
+`/budget requests 100` and `/budget cost 3` set one; `/budget cost off` removes it), `/loop`
+[repeats a prompt](#loops) until a command passes or on a timer (`/loop stop` ends it), `/hooks`
+lists the [hooks](#hooks) in force, `/mcp` lists the
 [MCP servers](#mcp-servers), `/memory` shows [long-term memory](#long-term-memory)'s state
 (`/memory setup` sets it up), `/lesson <text>` records a lesson, `/new-skill [words]` drafts a
 [skill](#skills), `/errors` summarises the
@@ -341,7 +347,7 @@ session was started in `never`. The status line shows the mode in force.
 
 | Mode | Runs without asking | Asks you |
 |---|---|---|
-| `ask` (the default) | reads inside the project | every write and shell command, and anything outside the project |
+| `ask` (the default, but not for a `-p` [loop](#loops)) | reads inside the project | every write and shell command, and anything outside the project |
 | `project` | reads, and writes inside the project | shell commands, anything outside the project, and writes to [protected paths](#protected-paths) |
 | `auto` | reads, and writes inside the project that are not to protected paths | dangerous commands; a second model, the judge, decides everything else ([below](#auto-mode-and-its-judge)) |
 | `never` | everything that is not refused | nothing: a dangerous command, a write to a protected path and a write outside the project are refused, and the model is told why |
@@ -506,7 +512,7 @@ list of rules, in nine kinds:
 
 `--sandbox live` or `--sandbox copy` (or `"sandbox"` in the settings file) runs the model's shell
 commands and file tools in a Docker container, "the box", one for each session, instead of on your
-machine. It is off unless you ask for it.
+machine. It is off unless you ask for it or start a `-p` [loop](#loops).
 
 - **What it needs:** Docker, installed, running, and set to Linux containers: Docker Desktop on
   Windows and macOS, or Docker on Linux. Live link also needs git on your machine, to read git's
@@ -818,6 +824,8 @@ in, all of them or none. Fork skills write too, unless their `agent` field says 
   its own subagents, only theirs counts.
 - **`/clear`, `/resume`, `/branch` and `/rewind`** are refused while a writer runs or waits to
   merge, as while any subagent runs.
+- **Each round of `/loop --every`** is a writer too, started by Tachikoma and not by the lead, one
+  at a time. Its answer does not go to the lead; `/tasks <id>` shows it. See [Loops](#loops).
 
 ### Merging back
 
@@ -909,6 +917,12 @@ these files were also changed in <folder> and could not be merged: <paths>. The 
 `tachi review <session>/t2 --discard` discards one after a y/n question; a copy whose own subagents
 left copies asks about all of them, `t2 has kept work of its own subagents: t3 (<description>).
 Discard all of it? [y/n]`, and a no discards nothing.
+
+**The copy of a `-p` [loop](#loops) that runs until a command passes** is listed too. While the loop
+runs, its row says `in use: a loop's copy`, and it cannot be opened: `<name> is the copy of a loop
+that is in use by process <number> (a running loop); try again when it has ended.` The copy of a
+loop that did not finish can be looked at and left as it is (`l`). Once a review has begun to apply
+it, or it has been discarded, the loop cannot be carried on any more.
 
 **Where a kept copy applies:** to the folder it was taken from, while that is there. A copy-mode
 writer's applies to the session's copy while that is kept, and to your project once the session's
@@ -1257,7 +1271,8 @@ limits](#the-private-folders-limits).
   finished: the model is told, once, `Subagent <id> (<description>) had not finished when the
   session ended; its answer was lost.` Nor does a background command still running when the
   session ended: `Command <id> (<command>) had not ended when the session ended; it is not running
-  in this session.` Their ids are not handed out again.
+  in this session.` Their ids are not handed out again. A loop carried on with `tachi loop resume`
+  is the one exception: it [keeps its mode, sandbox and network](#carrying-on-a--p-loop).
 - **A tool call a crash left without a result is never run again.** The model gets this result for
   it instead: `Outcome unknown: the session ended while this was running, or before its result was
   saved. It may have run in full or in part. Check what it would have changed before running it
@@ -1282,6 +1297,10 @@ limits](#the-private-folders-limits).
   [settings file](#settings) changes the number; it is Claude Code's setting of that name and
   default. A session that cannot be deleted gets a grey line, `An old session could not be deleted:
   <file> (<reason>).`, and the launch goes on.
+- **Unfinished loops go after the same 30 days,** in any project, with their conversations, and with
+  their copies when those hold nothing to review. No line says so. A copy with changes stays for
+  `tachi review`, but its loop can then no longer be carried on. A loop that is running or open is
+  never removed, and nothing in your project is touched.
 
 In a session:
 
@@ -1302,6 +1321,8 @@ In a session:
   are refused while a subagent or a background command runs, so no answer or ending can land in
   the wrong session: `<command> waits until no subagent or command is running: <ids> still
   running. /tasks stop stops them.` A dev server, for example, must be stopped before `/clear`.
+  During a [loop](#while-a-loop-runs-in-the-window) that runs until a command passes they are
+  refused.
 - **A switch leaves the earlier lines on screen.** After `/clear` and `/resume`, the tool calls
   Ctrl+O shows, the to-do list, the context gauge and `/tasks`, with the side panel, start afresh:
   the earlier conversation's finished subagents and commands leave them. `/branch` keeps them
@@ -1370,7 +1391,8 @@ cannot run `/rewind`.
   Esc does not count as the first of two. While a subagent or a background command runs it is
   refused: `/rewind waits until no subagent or command is running: <ids> still running. /tasks
   stop stops them.` Before any prompt: `Nothing to rewind yet: this session has no prompt.` Once
-  saving has stopped: `/rewind needs this session saved, and saving it stopped.`
+  saving has stopped: `/rewind needs this session saved, and saving it stopped.` During a
+  [loop](#while-a-loop-runs-in-the-window) that runs until a command passes it is refused.
 - **`-p` runs** have no rewinding, and take no file copies.
 
 ### Restore code
@@ -1589,8 +1611,9 @@ program as it is, and files what it saves under a wing called `tachikoma`.
 
 **What is saved.** After each turn, your message and the model's reply, word for word, filed under
 the project. A very long turn, over 100,000 characters, is saved in parts. Not saved: tool calls
-and their output, subagents' messages, and shortening's summaries. Turns are also sent before a
-conversation is shortened and when you exit.
+and their output; subagents' messages, the rounds of `/loop --every` among them; in a
+[loop](#loops) that runs until a command passes, the replies after its first round; and
+shortening's summaries. Turns are also sent before a conversation is shortened and when you exit.
 
 **What the model gets.** On the first message sent while memory is on, after a launch, `/clear` or
 a shortening, a note of up to 3 close matches from this project and the lessons; a resumed or
@@ -1716,10 +1739,14 @@ It can also draft new ones from what a session taught it, and saves one only on 
   when either of those two fields has the wrong kind of value; the words `"true"` and `"false"`
   count as true and false. Any other field of the wrong kind is left out, with a line.
 - **Links are not followed:** a skills folder, a skill's folder or a `SKILL.md` that is a link or a
-  junction (a Windows link to another folder) is skipped, with a line.
+  junction (a Windows link to another folder) is skipped, with a line. So is a skill whose
+  `SKILL.md` has a second name (a hard link): keep your skills as real copies.
 - **A skill named like a built-in command,** such as `clear`, gets a line at the launch: typing
   `/clear` in the window runs the command, and the model can still use the skill.
-- These lines are grey, under the start-up box. A draft saved later can add more (below).
+- These lines are grey, under the start-up box. More can come later, each said once, and again only
+  if its cause went away and came back: after a draft is saved (below), and when Tachikoma reads the
+  skills again, as it does after the model was refused a file of a replaced skill (below) and before
+  each round of a `/loop` on a timer whose prompt is a skill.
 
 ### Using a skill
 
@@ -1733,8 +1760,11 @@ It can also draft new ones from what a session taught it, and saves one only on 
 - **A skill's own files:** `skill` with a `file`, such as `references/notes.md`, returns that file
   from the skill's folder without running the skill. Tachikoma reads it itself, so it needs no
   question about a file outside the project, and works in the sandbox too. Nothing outside the
-  skill's folder can be read this way, nor anything reached through a link. A file over 30,000
-  bytes is cut, with `[Cut here: the file has <n> more bytes.]` at the end.
+  skill's folder can be read this way, nor anything reached through a link, nor a file with a second
+  name (a hard link). A file over 30,000 bytes is cut, with `[Cut here: the file has <n> more
+  bytes.]` at the end. When you replace a skill's folder while Tachikoma runs, the first read of a
+  file in it is refused, the skills are read again, and the next read works. After replacing the
+  whole skills folder, start Tachikoma again.
 - **You** type `/name` and any arguments. Skills are in the `/` menu beside the built-in commands,
   each with its `argument-hint` and the first line of its description. Letter case is ignored. The
   model is given the line you typed, then the skill's text, as with an MCP server's prompt, so
@@ -1919,8 +1949,8 @@ It can also draft new ones from what a session taught it, and saves one only on 
   <file> changed while you were asked.` says so, and the choices come back. The save is
   Tachikoma's own, not the model's `write_file`, so it asks nothing more.
 - **Once saved,** `Saved <file>; type /<name> to run it.`, and the skill is listed at once, for the
-  model and for the `/` menu; any line the skills folders now give, such as for a name a built-in
-  command has, follows it.
+  model and for the `/` menu; any line the skills folders now give that was not said before, such
+  as for a name a built-in command has, follows it.
 - **Nothing is saved without your pick,** in every mode, `never` included, and auto mode's judge
   has no say. Esc at the choices drops the draft; at a later question it goes back to the choices.
   A saved skill grants nothing, as no skill does.
@@ -1936,8 +1966,9 @@ It can also draft new ones from what a session taught it, and saves one only on 
 - **`/new-skill`** is refused, with exit code 1: `/new-skill does not run with -p: there is no one
   to ask before a skill is saved.` No offers are made.
 - **The lines:** the skills skipped or warned of at load go to stderr, grey, with the launch's
-  other lines. A skill's grey lines, and the list's over-budget line, go to stderr as `note:
-  <line>`; with `--json`, each is a `note` line.
+  other lines; so do those found when the skills are read again during the run. A skill's grey
+  lines, and the list's over-budget line, go to stderr as `note: <line>`; with `--json`, each is a
+  `note` line.
 
 ### Not yet, for skills
 
@@ -2130,8 +2161,8 @@ Every entry is optional; one left out keeps its default.
 | Entry | What it sets | Default | An edit while Tachikoma runs applies |
 |---|---|---|---|
 | `lead` | the lead model, as `--lead` | none | as `/lead`: at once when idle, otherwise when the turn ends. Taken out, the session keeps its lead |
-| `mode` | `"ask"`, `"project"`, `"auto"` or `"never"`, as `--mode`; `"never"` only with `"sandbox": "copy"` | `"ask"` | at the next launch only (below); Shift+Tab still switches the mode |
-| `sandbox` | `"off"`, `"live"` or `"copy"`, as `--sandbox`: see [The sandbox](#the-sandbox) | `"off"` | at the next launch only (below) |
+| `mode` | `"ask"`, `"project"`, `"auto"` or `"never"`, as `--mode`; `"never"` only with `"sandbox": "copy"` | `"ask"`; for a `-p` [loop](#loops) in copy mode, `"never"` | at the next launch only (below); Shift+Tab still switches the mode |
+| `sandbox` | `"off"`, `"live"` or `"copy"`, as `--sandbox`: see [The sandbox](#the-sandbox) | `"off"`; for a `-p` [loop](#loops), `"copy"` | at the next launch only (below) |
 | `network` | `"off"`, `"on"` or `"sites"`, as `--network` | `"off"` | at the next launch only (below) |
 | `allowedSites` | the sites the box can reach with `"network": "sites"`, as a list: `["github.com", "example.com:8443"]`; see [The network](#the-network) | none | at the next launch only (below) |
 | `judge` | auto mode's judge, as `--judge` | the lead's model | at the next launch only (below) |
@@ -2142,7 +2173,7 @@ Every entry is optional; one left out keeps its default.
 | `worker` | as `--worker` | the lead's model | for subagents started after it; running ones keep theirs |
 | `workers` | the Claude Code workers the lead may hand tasks to, as `--workers`, as a list: `["claude-code", "claude-code:opus"]`; see [Claude Code as a worker](#claude-code-as-a-worker) | none | at the next launch only, with `"workers" changes in settings.json take effect at the next launch` |
 | `maxTasks` | as `--max-tasks`, a number | 8 | for subagents started after it; lowering it stops none |
-| `timeLimitCounts` | `"working"` or `"wall"`: how `--max-time` counts | `working` | at the next launch |
+| `timeLimitCounts` | `"working"` or `"wall"`: how `--max-time` counts | `working`; for a [loop](#loops) on a timer with `-p`, `wall` | at the next launch |
 | `status` | the status line's parts, as `--status`, as a list: `["lead", "context"]` | all of them | at once |
 | `screen` | `"full"` or `"classic"`, as `--classic` | `"full"` | as `/screen`, waiting where `/screen` waits |
 | `scrollSpeed` | lines a wheel notch scrolls, as `--scroll-speed` | 3 | from the next notch |
@@ -2150,7 +2181,7 @@ Every entry is optional; one left out keeps its default.
 | `editorMode` | `"vim"` or `"normal"`: see [Vim mode](#vim-mode) | `"normal"` | at once, as `/vim` |
 | `vimInsertModeRemaps` | two characters that leave vim's INSERT mode, mapped to `"<Esc>"` | none | from the next key |
 | `editor` | the command for [the external editor](#the-external-editor) | Notepad on Windows, `vi` elsewhere | from the next Ctrl+G, `/settings` or `/keybindings` |
-| `cleanupPeriodDays` | the days a saved session is kept unchanged before a launch deletes it, a whole number from 1: see [Saved sessions](#saved-sessions) | 30 | at the next launch |
+| `cleanupPeriodDays` | the days a saved session, or a loop that did not finish, is kept unchanged before a launch deletes it, a whole number from 1: see [Saved sessions](#saved-sessions) | 30 | at the next launch |
 | `fileCheckpointingEnabled` | `false` turns off the file copies Restore code puts back: none are taken, and the code choices never appear; see [Rewinding](#rewinding) | `true` | at the next launch only, with `"fileCheckpointingEnabled" changes in settings.json take effect at the next launch` |
 | `autoCompactWindow` | the `/autocompact` size, a whole number of tokens from 1: see [Shortening long conversations](#shortening-long-conversations) | off | at once, as `/autocompact`, with `autoCompactWindow is now 200,000 (from settings.json)`; taken out, off |
 | `hooks` | your own commands, run at moments of a session: see [Hooks](#hooks) | none | from the next event, with `Hooks changed: <n> hooks at <m> events.` |
@@ -2275,7 +2306,7 @@ a hook it runs names the folder as `$HOME`.
 |---|---|---|
 | SessionStart | at the launch (`startup`); `tachi -c`, `-r` and `/resume` (`resume`); `/clear` (`clear`); after a shortening (`compact`); `--fork-session` and `/branch` (`fork`) | the word in brackets |
 | SessionEnd | leaving the window (`prompt_input_exit`); `/clear` (`clear`); `/resume`'s pick (`resume`); the end of a `-p` run, and `/branch` (`other`) | the word in brackets |
-| UserPromptSubmit | each prompt you send, before the model gets it; not a subagent's brief, which the lead wrote | nothing: every hook runs |
+| UserPromptSubmit | each prompt you send, before the model gets it; not a subagent's brief, which the lead wrote, nor a round of `/loop --every`, which runs as a subagent, nor what Tachikoma sends after a loop's failed check | nothing: every hook runs |
 | PreToolUse | before every tool call, the lead's and the subagents' | the tool's name as hooks see it ([below](#tools-under-claude-codes-names)) |
 | PostToolUse | after a call that succeeded | the same |
 | PostToolUseFailure | after a call that failed | the same |
@@ -2359,6 +2390,7 @@ every line still names the tool as Tachikoma does (`shell`, not `Bash`).
 | `todo` | `TodoWrite` | `todos: [{content, status}]`, `done` sent as `completed` | the text the model reads |
 | `tool_search` | `ToolSearch` | `query`, `max_results` | the text the model reads |
 | `skill` | `Skill` | `skill`, `args` | the text the model reads |
+| `skill_file` | `skill_file`, as Claude Code has none | `file` | the text the model reads |
 | an [MCP tool](#mcp-calls-in-hooks) | its own name, `mcp__<server>__<tool>` | its arguments | the text the model reads |
 
 A failed command's `error`, at PostToolUseFailure, starts `Exit code <n>`, then its error output,
@@ -2458,8 +2490,10 @@ Event by event:
 - **PostToolUse and PostToolUseFailure:** a block's reason, exit code 2's error output and
   `additionalContext` go to the model after the result. The call's outcome stays as it was.
 - **PostToolUse's `updatedToolOutput`** (read at PostToolUse only) replaces the result the model
-  reads when it has the tool's shape: text for Read, Edit, Glob, Grep and TodoWrite, Bash's `stdout`
-  and `stderr`, or Agent's `content`. Any other is not used, and Ctrl+O says so.
+  reads when it has the tool's shape: text for Read, Edit, Glob, Grep, TodoWrite and `skill_file`,
+  Bash's `stdout` and `stderr`, or Agent's `content`. Any other is not used, and Ctrl+O says so.
+  Only the rounds of `/loop --every` have `skill_file`; elsewhere a skill's files come through
+  `skill`, whose text a hook cannot replace.
 - **UserPromptSubmit:** a block sends nothing and saves nothing: `A UserPromptSubmit hook blocked
   the prompt: <reason>`. In the window, `Your words are back in the prompt box.` follows, with your
   words, their pictures and any prompts queued behind them back in the box.
@@ -2626,7 +2660,8 @@ there decides nothing, and one that tries is reported as asking to block or stop
     It fires once for each wait. A background subagent at work at 60 s holds it back, and that
     wait is over; the turn its answers make starts a new one when it ends. A background command
     does not hold it back. Commands that send the model nothing, such as `/hooks` or `/lead`,
-    start no wait.
+    start no wait. While a [loop](#loops) runs until a command passes none is sent; the wait starts
+    when the loop ends.
 
   A key or a paste starts a 6 s wait again; each fires once, then again only after a key and
   another quiet 6 s. A question counts only while the prompt area shows it: one queued behind
@@ -3518,9 +3553,13 @@ runs out the work stops: the window stays open, and a `-p` run ends with exit co
   once. Wall-clock time runs from launch, waiting included. `--time-counts wall` (or `working`)
   chooses for one launch, and `"timeLimitCounts"` in the [settings file](#settings) keeps the
   choice; it is read at launch only. With `-p`, where nothing waits for you, the two come out nearly
-  the same.
+  the same. A [loop](#loops) on a timer with `-p` is the exception: it uses wall-clock time unless
+  you choose working time.
 - **Each launch counts from zero.** Reopening a session with `-c` or `-r` starts the counts again,
-  with that launch's flags.
+  with that launch's flags. `tachi loop resume` is the exception: it goes on counting from what the
+  loop has used.
+- **A [loop](#loops) can have one limit more:** `--max-rounds` counts the loop's rounds, not model
+  requests; `--max-requests` counts those.
 - **Every model request counts as one,** whoever makes it: the lead's turns, subagents, auto mode's
   judge, a shortening's summary, the lesson question, and a skill offer and its draft. A retry on
   the `--fallback` model is another request, and so is each retry the Anthropic and OpenAI-format
@@ -3635,7 +3674,8 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   hook's grey line (see [Hooks](#hooks)), and `mcp-note`, each MCP server's grey line (see
   [MCP servers](#mcp-in--p-runs)), and `note`, each other grey line, such as a skill's (see
   [Skills](#skills-in--p-runs)), and `limit`, when a spending limit stops the run (see
-  [Spending limits](#spending-limits)). A request that Anthropic's fallback rescued gives one
+  [Spending limits](#spending-limits)), and `loop`, how each check or round of a [loop](#loops)
+  went, and last how the loop ended. A request that Anthropic's fallback rescued gives one
   `usage` line for each model that declined (marked `priceKnown`), then one for the reply.
 - **Modes and the sandbox:** in `auto` the judge still decides, and its no is final; a dangerous
   command is refused. With the sandbox, the launch lines go to stderr, the image must already be
@@ -3677,6 +3717,205 @@ subagent still runs in the foreground; after the answer, `-p` waits only for bac
   give 1; a hook that fails does not (see [Hooks](#hooks)). If
   whatever reads the output closes it early (`| head -1`), Tachikoma stops quietly instead of
   crashing; the exit code is then 0, or the run's own code if it had already finished.
+- **A [loop](#loops)'s exit codes:** one that runs until a command passes gives 0 when it passed, 3
+  when a limit ran out, its rounds included, and 4 when the model said it was stuck and the check
+  failed once more. One on a timer gives 0 when its rounds are used up, or another limit ran out
+  between two of them; 1 when any round failed, was stuck, or sent no request; and 3 when a limit
+  cut a round short. Either gives 130 when stopped with Ctrl-C, and 1 for any other failure.
+
+## Loops
+
+A loop sends one prompt again and again, so you need not sit there and repeat it. There are two
+kinds:
+
+- **Until a command passes:** the model works, then Tachikoma runs a command of yours, such as your
+  tests. While that fails, the model is given the end of what it printed and works on.
+- **On a timer:** the prompt runs again every half hour, say, for work that keeps coming back.
+
+From PowerShell or any other shell, with `-p`:
+
+```
+tachi -p "fix the failing tests" --until "npm test" --max-rounds 5
+tachi -p "run npm test and say which tests fail" --every 1h --max-rounds 8
+```
+
+In the window:
+
+```
+/loop --until "npm test" --max-rounds 5 fix the failing tests
+/loop --every 30m --max-rounds 10 do the first open item in TODO.md and tick it off
+/loop
+/loop stop
+```
+
+`/loop` alone shows the running loop. In the window the flags come before the prompt, and a check of
+more than one word needs straight quotes.
+
+### The limits a loop needs
+
+- **A loop needs at least one limit,** and there is no default. `--max-cost` alone is not enough
+  with a model that runs on this computer, as it costs nothing. With a model that has no known
+  price, or once a charge was not reported, a cost limit needs a time or request limit beside it, as
+  [in any session](#spending-limits); `--max-rounds` is not enough.
+- **Rounds:** `--max-rounds` counts the loop's rounds, not model requests; `--max-requests` counts
+  those. It does not limit what one round may spend, so set a second limit beside it when money or
+  time matters.
+- **With only `--max-rounds` set, a check that hangs** holds the loop until you press Ctrl-C; add
+  `--max-time` to end it. A test command that keeps watching for changes is one: it never ends by
+  itself.
+- **With `-p`,** the other limits are `--max-time`, `--max-requests` and `--max-cost`, each for the
+  whole loop. A loop on a timer counts all the time since it started, its waits included, unless
+  `--time-counts` or `"timeLimitCounts"` says otherwise; one that runs until a command passes counts
+  [working time](#spending-limits), as any run does.
+- **In the window,** only `--max-rounds` goes on the `/loop` line. The others are the window's own,
+  set with `/budget`, and the loop shares them with your own messages. Unless you chose wall-clock
+  time, the waits between rounds use none of the time. While a loop runs, a change that would leave
+  it without a limit that can run out is refused.
+
+### Until a command passes
+
+- **The prompt goes first, then the check,** so there is always one paid round, even when the
+  command would have passed already. Exit code 0 is a pass. Every round is part of the same
+  conversation.
+- **The check is your own command,** so it runs without asking, in the same place as the model's
+  commands. With the sandbox off that is your own computer, so give it only a command you would run
+  yourself. In the sandbox it is a Linux container, with no network unless you turn it on: a check
+  that cannot work there fails every round.
+- **Background commands** the model started in a round are waited for before the check.
+- **When the model is stuck** it can say so. The check then runs once more, and if it still fails
+  the loop ends.
+
+### On a timer
+
+- **The first round starts at once,** and each later one a whole number of `--every` times after
+  that. Two rounds never run side by side: a start that comes while a round still runs is skipped.
+  After the computer has slept through a start, the round begins within about a minute of waking.
+- **`--every 10m-2h`** lets the model choose each wait, between the two; if it does not, the longest
+  is used. It can also leave a short note for the next round.
+- **Each round starts afresh** and knows nothing of the rounds before it, but for that note. With
+  `-p` and [long-term memory](#long-term-memory) on, each round's answer is saved there, as any
+  run's is, so a later round can look it up.
+- **A round that fails does not end the loop,** nor does one whose model says it is stuck: the next
+  one still runs. A round that sent no request to a model ends it.
+
+### What happens to your files
+
+**With `-p`,** a loop runs in [copy mode](#copy-mode-and-the-review) and in `never` mode, unless a
+flag or your settings file says otherwise. It needs Docker and the sandbox's image (`tachi sandbox
+build`), and your folder is not touched until you review the changes:
+
+- a loop that runs until a command passes works in one copy from start to end. When it changed
+  something, its end says `Changes kept for review: tachi review <name>`. A loop that did not finish
+  always keeps its copy;
+- each round on a timer works in a copy of its own, made from your folder as it is then. So a round
+  does not see what earlier rounds changed until you have applied it. Copying the whole project each
+  time takes time and disk space, and the copy of each round that changed something stays until you
+  review it.
+
+With `-p` nobody is there to say yes, so in `ask` every edit is refused, and in `project` every
+command of the model's. If your settings file sets one of those modes, add `--mode never`. With
+`--sandbox off` or `live` the loop works in your folder itself, where `never` is not allowed: add
+`--mode project` or `--mode auto`, as the usual mode there is `ask`.
+
+**In the window,** the session's own mode and sandbox count:
+
+- A loop that runs until a command passes works in the open conversation, as if you had typed each
+  prompt yourself, so its questions wait for you too.
+- Each round on a timer is a background [subagent that writes](#subagents-that-write): it works in a
+  copy of its own, and its changes are merged when it ends. With the sandbox off, it can read and
+  edit files but not run commands.
+- **For a loop you leave alone, choose `auto`:** it rarely asks, about a dangerous command or once
+  it has [paused](#auto-mode-and-its-judge). In `ask` a round's merge waits for your yes, with no
+  time limit, and the next round waits too. `project` asks about every command, so it suits only a
+  loop on a timer with the sandbox off, whose rounds have none; a change to a [protected
+  file](#protected-paths) still asks.
+- A round of `/loop --every` whose model reports it is stuck merges nothing: its edits are kept for
+  `tachi review`, as a failed subagent's are. So are those of a round you stopped, one that failed
+  or whose merge you said no to, and one whose files you changed meanwhile in a way that cannot be
+  merged. Nothing removes these copies until you review or discard them.
+- [Restore code](#restore-code) can take a round's merged changes back, with everything else changed
+  since the last prompt you typed before the merge. If you had typed none in this session, it
+  cannot, as a `/loop --every` line is not one. A loop that runs until a command passes counts as
+  one prompt, so going back to before that prompt takes all of it back. A message you type while it
+  runs is a prompt of its own.
+
+### While a loop runs in the window
+
+- **One loop at a time.** The status line shows `loop 2 of 5`, or `loop: next in 12m` between rounds
+  on a timer, and each round's end is one line. `/tasks <id>` shows the answer of a round on a
+  timer; the lead is not told of it.
+- **Stopping:** `/loop stop` ends the loop and the round or check under way. An answer to a message
+  of your own goes on, and so do subagents and commands the loop left in the background: `/tasks
+  stop` ends those. Esc or Ctrl-C also ends a loop that runs until a command passes, but not one on
+  a timer. Stopping a round with `/tasks stop`, or with Ctrl-C at its question, ends its loop too.
+- **Loops started with `/loop` are not saved:** closing the window ends them, and `tachi loop` does
+  not list them.
+- **Until a command passes:** a message you type goes to the model between the loop's turn and its
+  check; typed during the check, it waits for the loop's next turn, or for the loop to end.
+  `/clear`, `/resume`, `/branch`, `/rewind`, `/undo` and `/checkpoint` are refused until the loop
+  has ended. A lead or `"screen"` changed in the settings file waits for that too.
+- **A `/budget` change waits as well.** Typed during the loop's turn, it is applied when that turn
+  ends; typed during the check, only after the loop's next turn, or when the loop ends (planned to
+  change). So a lower limit does not stop the turn under way, and a higher one can come too late. To
+  stop the spending at once, stop the loop, as above.
+- **Beside a loop on a timer** you go on working as usual, but `/clear`, `/resume`, `/branch` and
+  `/rewind` work only between rounds. `/exit` typed while the model answers a message of yours waits
+  for that answer; press Esc first to leave sooner.
+- **Ctrl-C before the loop's first prompt has gone out,** as while a hook still looks at it, puts
+  the `/loop` line back in the prompt box together with any messages you had waiting. Enter would
+  then send it all as one paid message and start no loop: take the other messages out first.
+
+### Carrying on a `-p` loop
+
+Ctrl-C ends a `-p` loop. One that did not finish says how to carry it on, such as `This loop did not
+finish. Carry it on with: tachi loop resume <name>`, and can be found again later, from the same
+folder:
+
+```
+tachi loop
+tachi loop resume <name>
+tachi loop resume <name> --max-rounds 10
+```
+
+- **`tachi loop`** lists this folder's loops that did not finish, each with its round and why it
+  ended; one that still runs shows `in use by process <number> (a running loop)`. A loop is
+  finished, and not listed, once its check has passed; or, on a timer, once its rounds are used up
+  or another limit ran out between two rounds. `-n <name>` gives a new loop a name of your own.
+- **What it has used still counts,** and a limit you give is the new total: a loop until a command
+  passes that used 5 of 5 rounds gets 5 more from `--max-rounds 10`. A round cut short runs again
+  and does not count as used, but what it spent does. Time while the loop was not running never
+  counts.
+- **It goes on with what it was started with:** the prompt, the check, the mode (`never` and `auto`
+  too), the sandbox with its limits, the network with its allowed sites, the dangerous-command
+  rules, and how time counts. A later change to any of these reaches only a newly started loop. A
+  loop that runs until a command passes keeps its models too; one on a timer reads them from your
+  settings before each round, unless you gave them as flags.
+- **Carrying a loop on does not bring back** programs installed in the container outside the project
+  folder, nor, in copy mode, edits made to your project since the copy was taken.
+- **While a loop's saved session is open** with `tachi -r` or `/resume`, or its copy is open in
+  `tachi review`, the loop cannot be carried on; close it first.
+- **Do not apply or discard its copy yet:** once you have, a loop that runs until a command passes
+  cannot be carried on ([Kept copies](#kept-copies-and-tachi-review)). Looking at the copy is fine.
+- **If a round of a timer loop is killed,** or ends without saving how it ended, the loop stops;
+  `tachi loop resume <name>` runs that round again.
+- **After 30 days** without a change, a loop that did not finish is removed at a launch ([Saved
+  sessions](#saved-sessions)).
+
+### A skill as the prompt
+
+The prompt can be a [skill](#skills), such as `/loop --every 1h --max-rounds 8 /my-skill`.
+
+- **Until a command passes,** the skill goes with the first prompt only, and once more when a `-p`
+  loop is carried on. Later rounds get the check's output.
+- **On a timer in the window,** the skill is read again before each round: your edits reach the next
+  round, and deleting the skill ends the loop. A round can read the skill's other files, with a tool
+  called `skill_file`, but cannot list the skill's folder, run its scripts, see its pictures or read
+  another skill's files. With the sandbox off, a skill that has commands does not run, and the loop
+  ends.
+- **With `-p`,** a `/name` that is no skill is sent to the model as plain words, on a timer in every
+  round, so check the name first.
+
+The rarer cases are under [Loops' limits](#loops-limits).
 
 ## Providers
 
@@ -4968,12 +5207,15 @@ sessions](#saved-sessions)), leaves these open:
 - **A skill folder whose name has a control character, or a mark that reorders text,** is named
   to the model with that character written out as its code, which makes a path that does not
   exist.
-- **Reading a skill's file checks a path, then reads it,** as the file tools do: a file or a folder
-  on the way swapped for another, or for a junction, at that moment is not caught, and a hard link
-  (a second name for the same file) in a skill's folder to a file elsewhere is read. A file that
-  grows or shrinks while it is read can lose its `[Cut here: ...]` line, or give the wrong count.
-  The built-in skills' folder is not checked against the one found at the launch, as changing it
-  needs write access to Tachikoma's own folder.
+- **Reading a skill's file checks a path before and after it opens the file,** so a file or a folder
+  swapped for another in between is refused. A program that keeps swapping folders back and forth
+  could still get past. On some network or synced folders the disk reports files wrongly: a second
+  name (a hard link) can go unseen, or a skill be skipped for no reason. A file that grows or
+  shrinks while it is read can lose its `[Cut here: ...]` line, or give the wrong count. The
+  built-in skills' folder is not checked against the one found at the launch, as changing it needs
+  write access to Tachikoma's own folder.
+- **When the skills are read again while a skill's folder is half copied,** that skill is missing
+  until the next reading, and a loop on a timer that runs it ends.
 - **Saving a draft:**
   - if Tachikoma is killed during a save, a file named `SKILL.md.tachikoma-restore.<number>.<letters
     and digits>.tmp` can be left in the skill's folder, and so can the empty folders the save made,
@@ -5038,7 +5280,8 @@ sessions](#saved-sessions)), leaves these open:
   work (<error>)`; and a launch with a time limit would end with the error.
 - **Changing the PC's clock during a run moves the time counted.** Both ways of counting time read
   the computer's clock, so setting it forward or back makes the time used jump by as much (for
-  working time, when the change comes while Tachikoma is working).
+  working time, when the change comes while Tachikoma is working). The next round of a loop on a
+  timer comes as much sooner or later.
 - **An Anthropic refusal that is not billed still counts as spent.** Anthropic does not bill some
   refusals that come before any output, but the reply still reports its tokens, and Tachikoma
   prices them. A dollar limit can then run out sooner than your bill says; it never lets more be
@@ -5048,6 +5291,30 @@ sessions](#saved-sessions)), leaves these open:
   running side by side can each pass the check and together spend past the limit (since 12a,
   unchanged). Only money set aside for a [Claude Code task on your
   key](#claude-code-and-the-spending-limits) is taken out of what is left before it starts.
+
+### Loops' limits
+
+- **After a crash,** time since the loop's last saved row is not counted, so a time limit can run
+  over by that much, once for each crash.
+- **Each `-p` loop, and each round of a timer loop, leaves one small lock file** under `loops` in
+  Tachikoma's data folder. They are never removed; they may be deleted by hand while no Tachikoma is
+  running.
+- **A loop whose record is damaged** is listed by `tachi loop` with `its record could not be read`,
+  cannot be carried on, and is never removed. Its folder, with the same name as in that list, is
+  under `loops` in the data folder and can be deleted by hand.
+- **A launch can wait 30 seconds with nothing on screen** when Docker does not answer and an old
+  loop's copy is due to be removed. Each round of a `-p` loop on a timer is a launch too.
+- **`tachi loop resume` takes the four limits and nothing else,** so a loop started with `--json` or
+  `--raw` goes on without it.
+- **A `/loop` prompt is sent as words only:** a picture in it is left out, and so, on a timer, is
+  what an MCP server's `@` name stands for. The prompt cannot begin with a command such as
+  `/compact`, or with a word that looks like one, such as `/tmp`.
+- **In `ask` mode, a skill with `context: fork` asks twice** in each round of `/loop --every`: once
+  to merge into the round's copy, and once into your project.
+- **With a cost limit alone, a running `/loop` keeps models on your own computer out,** as they cost
+  nothing and the loop would never end. A change in the settings file refused for this is not tried
+  again when the loop has ended, and saving the same file again does nothing: put the old value back
+  and save, then make the change again.
 
 ### Claude Code workers' limits
 
@@ -5198,8 +5465,8 @@ sessions](#saved-sessions)), leaves these open:
       and `/branch` (done).
 
     Kimi Code as a worker comes later, once a paid login is there to check it.
-13. Loops: on a timer, and until a task is done; then workflows, saved routes of steps joined by
-    checks.
+13. Loops: on a timer, and until a task is done (13a, built); then workflows, saved routes of steps
+    joined by checks (13b).
 14. `tachi setup` and `tachi doctor`, with a first-run import of settings, skills, MCP servers and
     key bindings from the tools you already use; testing a fresh install in CI.
 15. More providers, and bring-your-own keys.

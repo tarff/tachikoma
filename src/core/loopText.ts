@@ -195,7 +195,7 @@ export const noSuchLoop = (name: string) => `No unfinished loop named ${name} in
 export const loopInUse = (name: string, holder?: Holder) => `Loop ${name} is ${inUse(holder)}.`;
 export const copyDiscarded = (name: string) => `Loop ${name} cannot be carried on: its copy was discarded.`;
 export const copyApplied = (name: string) =>
-  `Loop ${name} cannot be carried on: a review began to apply its copy, so later edits to those files might never be shown. The copy stays for tachi review ${name}.`;
+  `Loop ${name} cannot be carried on: a review began to apply its copy. The copy stays for tachi review ${name}.`;
 export const onHold = (name: string) =>
   `Loop ${name} has a request whose charge was not reported, so the cost limit cannot be counted on alone: add --max-time or --max-requests to carry it on.`;
 // W35: the figures and the example come already written, as the flag's own value is written.
@@ -361,5 +361,5 @@ export const loopPart = (n: number, max?: number) => `loop ${ofMax(n, max)}`;
 export const nextPart = (next: string) => `loop: next in ${next}`;
 
 // W59: the commands list; the / menu.
-export const LOOP_COMMAND = "/loop [--until <command> | --every <time>] [--max-rounds <n>] <prompt>";
+export const LOOP_COMMAND = "/loop [--until <command>|--every <time> [--max-rounds <n>] <prompt>|stop]";
 export const LOOP_MENU = { label: "/loop", note: "Repeat a prompt until a command passes, or on a timer; /loop stop ends it" };
