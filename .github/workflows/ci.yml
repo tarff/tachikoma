@@ -69,9 +69,10 @@ jobs:
       - run: npm run build
       # external.test.ts is left out, as on the user's PC. TACHI_TEST_SEARCH_PYTHON (set above) runs the tests that need
       # search's real Python; TACHI_TEST_SEARCH_REQUIRED makes them fail, not skip, if it names no Python. Release 12b's
-      # four writer test files are left out here too and run in the test-writers job below, and app.test.tsx and
-      # cli.test.ts run in the test-big job below (each --exclude adds to the config's).
-      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts --exclude tests/tui/app.test.tsx --exclude tests/cli.test.ts
+      # four writer test files are left out here too and run in the test-writers job below, release 13a's three loop
+      # files that start the real program run in the test-loops job below, and app.test.tsx and cli.test.ts run in the
+      # test-big job below (each --exclude adds to the config's).
+      - run: node node_modules/vitest/vitest.mjs run --exclude tests/tui/external.test.ts --exclude tests/core/writers.test.ts --exclude tests/sandbox/mergeRecover.test.ts --exclude tests/sandbox/writerBox.test.ts --exclude tests/sandbox/writerCopy.test.ts --exclude tests/loopRuns.test.ts --exclude tests/loopHarness.test.ts --exclude tests/loopWindow.test.ts --exclude tests/tui/app.test.tsx --exclude tests/cli.test.ts
         env:
           TACHI_TEST_SEARCH_REQUIRED: "1"
 
@@ -102,14 +103,44 @@ jobs:
       # on waits that ran out, and each file passed alone. Any new limit is to be sized from this step's CI log.
       - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism tests/core/writers.test.ts tests/sandbox/mergeRecover.test.ts tests/sandbox/writerBox.test.ts tests/sandbox/writerCopy.test.ts
 
+  # Release 13a's three loop test files, on a machine of their own: they start the real program again and again. The
+  # set-up is the test-writers job's, and they too need neither search's Python nor the type check nor the build.
+  test-loops:
+    runs-on: windows-latest
+    # Not measured on GitHub yet: 60 is for the first run, and the limit is to be set from that run's log. One file at a
+    # time on the user's PC they took 1,319 s, 22 minutes (2026-12-25, release 13a step 34's run: loopRuns 1,183 s,
+    # loopHarness 77 s, loopWindow 55 s). The estimate: with a minute of set-up 23, times 2.6 = 60. 2.6 is the most a
+    # writer test file took on GitHub against that PC (writerCopy.test.ts in release 12d: 166 s against 63 s).
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24" # the major version the tests pass on locally
+      - uses: SocketDev/action@ba6de6cc0565af1f42295590380973573297e31f # v1.3.2
+        with:
+          mode: firewall-free
+      # As in the test job: sfw runs as a copy named sfw.exe.
+      - run: |
+          $sfw = (Get-Command sfw).Path
+          Copy-Item $sfw "$sfw.exe"
+          & "$sfw.exe" npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path node_modules\typescript)) { throw "sfw npm ci installed nothing" }
+      # One file at a time, as in the test-writers job; verbose prints each test and its time as it ends, so a run cut
+      # off at the limit still shows how far it came, and github-actions, which marks failures, then has to be named
+      # too.
+      - run: node node_modules/vitest/vitest.mjs run --no-file-parallelism --reporter=verbose --reporter=github-actions tests/loopRuns.test.ts tests/loopHarness.test.ts tests/loopWindow.test.ts
+
   # The two largest test files, on a machine of their own (run 49657152686: app.test.tsx 1,198 s and cli.test.ts 999 s
   # of the test job's 1,576 s test step, which then hit the job's limit). The set-up steps are the test job's, but
   # for the checks these two files do not use; cli.test.ts needs search's real Python.
   test-big:
     runs-on: windows-latest
-    # 15.1 to 17.7 minutes in release 12d's runs and 14.4 at the fastest (run 50273092575); 14.4 x 1.71 (see the test
-    # job's limit) = 24.6, within 30.
-    timeout-minutes: 30
+    # 15.1 to 17.7 minutes in release 12d's runs and 14.4 at the fastest (run 50273092575). Release 13a's window tests
+    # add 232 s on the user's PC, about 2.9 to 3.6 minutes here. That is an estimate, not yet a measurement:
+    # (14.4 + 2.9 to 3.6) x 1.71 (see the test job's limit) = 29.6 to 30.8, so 35.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -155,7 +186,7 @@ jobs:
   # release 12b's merge test files named in its last step, until release 14 runs the whole suite there.
   linux-mode:
     runs-on: ubuntu-latest
-    # Not measured yet: the same limit as the job above.
+    # Not measured yet: the same limit as the test-writers job.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

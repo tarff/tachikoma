@@ -173,6 +173,8 @@ const until = async (check: () => boolean) => {
 };
 
 describe("tachi review's list of writers' copies", () => {
+  // Its own limit: 3.4 times, the rule in vitest.config.ts, of its usual 7,285 ms on CI's Windows machine (release
+  // 12c's green main CI run).
   it("lists a copy-mode copy, a writer's copy, a nested one under its parent, and one alone whose parent is gone", async () => {
     const w = world();
     const cm = await sessionCopy(w);
@@ -191,7 +193,7 @@ describe("tachi review's list of writers' copies", () => {
       writerRow("s1/t3", "the t3", t1.work, at(t3), 1, true),
       writerRow("s1/t5", "the t5", w.root, at(t5), 1),
     ]);
-  });
+  }, 25_000);
 
   it("never lists, opens or discards a copy still under its holding name: running, merging, or left by an unconfirmed box", async () => {
     const w = world();
