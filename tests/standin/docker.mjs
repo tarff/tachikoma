@@ -10,7 +10,9 @@
 // plan, step 14d).
 // "host-box" runs the box's file calls (the helper's loader, the raw-byte program) with this machine's Node, through
 // the runner's own pipes, on the host folder the box was started with at /work, which the helper is given as its root,
-// as tests/sandbox/boxBytes.test.ts's stand-in does (release 11 plan, the step 17 review).
+// as tests/sandbox/boxBytes.test.ts's stand-in does (release 11 plan, the step 17 review). A subagent's box has an id of
+// its own there, so each box's calls run on its own folder, whose files are /work's both ways, in the request and in the
+// helper's answer (release 13a plan-piece-15a, section 6, the launch's check).
 // "held-kill" (release 12a plan, step 20's re-check; answers.md items 47 and 51): a box command `sleep ...` runs until
 // it is stopped, its docker exec then rejecting as the real runner's does (sandbox/docker.ts), and the stop's kill in
 // the box (killInBox) is held until the file TACHI_TEST_STANDIN_RELEASE names is there, when ["released"] is logged.
@@ -92,8 +94,13 @@ const passing = (check) => ({
 // The launch's network, from its create, and the check's made-up name, from the check's command.
 let network = "";
 let check = "";
-// The host folder the box was started with at /work ("host-box").
-let work = "";
+// The host folder each box was started with at /work, by the box's id ("host-box"), and a path taken there and back.
+const works = new Map();
+const toHost = (work) => (_key, v) => (typeof v === "string" && /^\/work(\/|$)/.test(v) ? path.join(work, v.slice("/work".length)) : v);
+const toBox = (work) => (_key, v) => {
+  const rel = typeof v === "string" && path.isAbsolute(v) ? path.relative(work, v) : "..";
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? v : path.posix.join("/work", ...rel.split(path.sep));
+};
 
 // The stand-in claude in a box ("claude-box"): its pieces of output to the runner's receivers as they come, and its
 // exit code, as the real runner gives them; a stop kills it and rejects, as the real runner's does.
@@ -197,9 +204,11 @@ export const docker = async (args, opts = {}) => {
   if (verb === "info") return ok(`${INFO}\n`);
   if (verb === "run") {
     const mount = args.find((a, i) => args[i - 1] === "-v" && a.endsWith(":/work"));
-    if (mount) work = mount.slice(0, -":/work".length);
+    const writer = args.find((a) => a.startsWith("tachikoma.subagent="))?.split("=")[1];
+    const id = writer && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box" ? `b0x-${writer}` : "b0x";
+    if (mount) works.set(id, mount.slice(0, -":/work".length));
     if (process.env.TACHI_TEST_STANDIN_DOCKER === "start-fails") return { code: 125, out: "", err: "docker: Error response from daemon: made-up failure.\n" };
-    return ok("b0x\n");
+    return ok(`${id}\n`);
   }
   if (verb === "exec" && args.includes("/sys/fs/cgroup/memory.events")) return ok("oom_kill 0\n");
   if (verb === "exec" && args[4] === "git") return ok();
@@ -229,10 +238,14 @@ export const docker = async (args, opts = {}) => {
   }
   if (verb === "exec" && args[1] === "-w") return ok("v24.22.2 function"); // the node check
   if (verb === "exec" && args[1] === "-i" && process.env.TACHI_TEST_STANDIN_DOCKER === "host-box") {
+    const work = works.get(args[2]);
     const sent = opts.input && JSON.parse(opts.input.toString("utf8"));
-    if (sent) sent.request.root = work;
+    if (sent) sent.request = JSON.parse(JSON.stringify(sent.request), toHost(work));
     const input = sent ? Buffer.from(JSON.stringify(sent), "utf8") : opts.input;
-    return launch(process.execPath, ["-e", ...args.slice(args.indexOf("_") + 1)], { ...opts, input });
+    const words = args.slice(args.indexOf("_") + 1).map((word) => toHost(work)("", word));
+    const got = await launch(process.execPath, ["-e", ...words], { ...opts, input });
+    // A program that streams bytes to a reader has its answer on stderr, with no path in it.
+    return sent && !opts.read && got.out ? { ...got, out: JSON.stringify(JSON.parse(got.out, toBox(work))) } : got;
   }
   if (verb === "inspect") return ok("true\n");
   // never removed; the lead's box, so a listing of writers' boxes, all or one's (release 12b plan, step 26), gives none
