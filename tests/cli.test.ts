@@ -1389,7 +1389,7 @@ const REFUSAL_RULE =
   "and the tool result says when one was not allowed; then do not reach the same result another way.";
 
 describe("tachi's saved sessions", { timeout: 15_000 }, () => {
-  type Sent = { messages: { role: string; content?: unknown }[] };
+  type Sent = { messages: { role: string; content?: unknown }[]; tools?: { function: { name: string } }[] };
   async function standIn(status = 200) {
     const sent: Sent[] = [];
     const server = http.createServer((req, res) => {
@@ -3003,6 +3003,36 @@ setInterval(() => {}, 1000);`,
         "indexes of project folders that no longer exist,\n/screen switches",
     );
   });
+
+  // Release 13a plan, part 2c, piece 6b: /loop typed in the window launched for real on the stand-in terminal, an ordinary
+  // message before it and one after. The model is the stand-in, answering "done", and the check, run for real, makes a
+  // folder. report_stuck is the loop's turn's alone (cli.tsx, offeredNow; D5). 60 s and 15 s waits, as above.
+  it("in the window, runs /loop --until with its check in the project's folder, and offers report_stuck in its turn alone",
+    { timeout: 60_000 }, async () => {
+      const { proj, data } = place();
+      const { url, sent } = await standIn();
+      const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+      const w = windowLater(where(proj, data, url));
+      const shows = (text: string) => vi.waitFor(() => expect(stripVTControlCharacters(w.stdout())).toContain(text), { timeout: 15_000 });
+      const typed = async (words: string) => {
+        w.write(words);
+        await sleep(200);
+        w.write("\r");
+      };
+      await shows(`Tachikoma ${version}`);
+      await typed("first");
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 15_000 });
+      await typed('/loop --until "mkdir checked" --max-rounds 1 fix it');
+      await shows("The loop is done: the check passed.");
+      await typed("last");
+      await vi.waitFor(() => expect(sent).toHaveLength(3), { timeout: 15_000 });
+      expect(await w.exit()).toBe(0);
+      // The first message goes after what the session starts with.
+      const said = (s: Sent) => String(s.messages.at(-1)!.content).split("\n").at(-1);
+      const offered = sent.map((s) => [said(s), s.tools!.some((t) => t.function.name === "report_stuck")]);
+      expect(offered).toEqual([["first", false], ["fix it", true], ["last", false]]);
+      expect(readdirSync(proj)).toEqual(["checked"]);
+    });
 });
 
 // The window, launched for real: tachiLater() with a stand-in terminal (tests/standin/terminal.mjs), so the launch's

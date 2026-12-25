@@ -30,7 +30,7 @@ import { LocalWorkspace, shellFor } from "../../src/exec/local.js";
 import type { Workspace } from "../../src/exec/workspace.js";
 import { inLoop, type LoopContext, offeredInWindow, outsideLoop } from "../../src/core/loopContext.js";
 import { Ledger } from "../../src/core/loopLedger.js";
-import { checkFailedPrompt } from "../../src/core/loopText.js";
+import { checkFailedPrompt, FREE_REQUEST } from "../../src/core/loopText.js";
 import { cannot, type Ended, Session, type SessionOptions } from "../../src/core/session.js";
 import { Budget, BudgetRefusal, UNITS_PER_DOLLAR } from "../../src/core/budget.js";
 import { Checkpoints } from "../../src/core/checkpoints.js";
@@ -16303,6 +16303,19 @@ describe("App's MCP", () => {
     expect(lead.seen).toEqual([]);
   });
 
+  // Release 13a plan, part 2c, piece 6b (answers.md item 378): a loop's first prompt, given back as its whole line.
+  it("loop: a server's prompt that could not be got gives the whole /loop line back", async () => {
+    const { config, servers } = await mcpSetup();
+    const lead = new FakeProvider("a", [reply("never")]);
+    const { app, mcp } = await mount([], { lead, mcp: servers([await config("fake", { prompts: [{ name: "broken", fails: "it went wrong" }] })]) });
+    await soon(() => expect(states(mcp!.servers)).toEqual(["fake ready"]));
+    await type(app, "/loop --until true --max-rounds 1 /fake:broken now");
+    await soon(() => expect(plain(app)).toContain("The loop ended: a hook stopped its turn, or its prompt could not be sent."));
+    expect(plain(app)).toContain("Could not get the prompt /fake:broken: it went wrong. Your words are back in the prompt box.");
+    expect(app.lastFrame()).toContain("› /loop --until true --max-rounds 1 /fake:broken now");
+    expect(lead.seen).toEqual([]);
+  });
+
   // The plan review, finding 2: a server's words that say the user allows something are never the user's own. The judge's
   // "The user's own messages" and UserPromptSubmit's prompt hold only what was typed, live and after a resume, as do the
   // Up history and the resumed window's conversation; the provider gets what the server supplied after it.
@@ -19058,6 +19071,27 @@ describe("App's Notification hooks (release 8e plan, step 17)", { timeout: 60_00
         await wait(59_999);
         expect(fired(w.runs)).toEqual([]);
         await wait(1);
+        expect(fired(w.runs)).toEqual([idle]);
+      });
+    });
+
+    // Release 13a plan, part 2c, piece 6b: the window waits for no input while a loop holds it.
+    it("loop: fires nothing while a loop's check runs on, and once 60 s after the loop's end", async () => {
+      let end!: (r: ExecResult) => void;
+      const executor: Executor = { ...never, start: () => standInRun(new Promise<ExecResult>((r) => (end = r))) };
+      const w = await notifying({ mount: { lead: new FakeProvider("a", [reply("tried")]), executor } });
+      await clocked(async () => {
+        await keys(w.app, '/loop --until "npm test" --max-rounds 3 fix it', "\r");
+        await shows(w.app, "Running the check");
+        await wait(120_000);
+        expect(fired(w.runs)).toEqual([]);
+        end({ code: 0, signal: null, stdout: "", stderr: "" });
+        await shows(w.app, "The loop is done: the check passed.");
+        await wait(59_999);
+        expect(fired(w.runs)).toEqual([]);
+        await wait(1);
+        expect(fired(w.runs)).toEqual([idle]);
+        await wait(60_000);
         expect(fired(w.runs)).toEqual([idle]);
       });
     });
@@ -23036,5 +23070,490 @@ describe("the owner of the window's foreground", { timeout: 30_000 }, () => {
     expect(window().changing()).toBe(true);
     await press(app, "\u001b");
     expect([window().changing(), told.at(-1)]).toEqual([false, false]);
+  });
+});
+
+// Release 13a plan, part 2c, piece 6b (its D12 and D18): /loop --until typed in the window starts loop.ts's loop, tied to
+// the window's own sender, queue, working line, keys and errors. Every limit and count below is a test fixture, not a
+// setting. No check runs a command: each is stood in, and ended by the test.
+describe("/loop --until in the window", { timeout: 30_000 }, () => {
+  const BACK = "Your words are back in the prompt box.";
+  const LINE = '/loop --until "npm test" --max-rounds 3 fix it';
+  const PASSED = "The loop is done: the check passed.";
+  const STOPPED = "The loop ended: the turn was stopped.";
+  const TURN = "The loop ended: a hook stopped its turn, or its prompt could not be sent.";
+  const LIMIT = "The loop ended: a limit ran out.";
+  const CHECKING = "Running the check";
+  const NOTE = "Tachikoma's note, not the user's words."; // how W41 begins
+  // The checks as they are started, each ended by `end`; no more than 9, so that no loop can go on for ever.
+  function checks() {
+    const started: { command: string; cwd: string; end: (code: number) => void; run: Running; stopped: boolean }[] = [];
+    const executor: Executor = {
+      exec: () => Promise.reject(new Error("exec is not used here")),
+      start: (command, cwd) => {
+        if (started.length === 9) throw new Error("too many checks");
+        let end!: (code: number) => void;
+        const run = standInRun(new Promise<ExecResult>((r) => (end = (code) => r({ code, signal: null, stdout: "", stderr: "" }))));
+        const one = { command, cwd, end, run, stopped: false };
+        started.push(one);
+        return { ...run, stop: () => ((one.stopped = true), run.stop()) };
+      },
+    };
+    return { started, executor };
+  }
+  // A lead whose every request waits for its answer, and what each was sent last and whether it was offered report_stuck.
+  // No more than 30 requests, as above.
+  function asking() {
+    const held = new Held("fake:a");
+    const lead: Provider = { id: held.id, complete: (req) => (held.asked.length === 30 ? Promise.reject(new Error("too many requests")) : held.complete(req)) };
+    const asked = () => held.asked.map((r) => texts(r.messages.at(-1)!).join("|").slice(0, NOTE.length));
+    const stuckOffered = () => held.asked.map((r) => r.tools.some((t) => t.name === "report_stuck"));
+    return { held, lead, asked, stuckOffered };
+  }
+  const plain = (app: ReturnType<typeof render>) => stripVTControlCharacters(app.lastFrame()!);
+  const times = (app: ReturnType<typeof render>, text: string) => plain(app).split(text).length - 1;
+  // The prompt box's rows, between its two lines.
+  const box = (app: ReturnType<typeof render>) => /─{100}\n([^]*)\n─{100}/.exec(plain(app))![1]!.split("\n").map((r) => r.trimEnd());
+
+  it("loop: runs the check in the project's folder after each round and ends when it passes, saying each line", async () => {
+    const { started, executor } = checks();
+    const { held, lead, asked } = asking();
+    const { app, ctx } = await mount([], { lead, executor });
+    await type(app, LINE);
+    await until(app, 'Loop: until "npm test" passes, round 1 of 3.');
+    await until(app, "Working");
+    expect([asked(), started.length]).toEqual([["fix it"], 0]);
+    held.answer("tried");
+    await until(app, CHECKING);
+    started[0]!.end(1);
+    await until(app, "Round 1 of 3: the check failed (exit code 1).");
+    await waitFor(() => held.asked.length === 2);
+    held.answer("again");
+    await waitFor(() => started.length === 2);
+    started[1]!.end(0);
+    await until(app, PASSED);
+    expect(asked()).toEqual(["fix it", NOTE]);
+    expect(started.map((c) => [c.command, c.cwd])).toEqual([["npm test", ctx.root], ["npm test", ctx.root]]);
+    // Each line apart from the answer above it, the last two together.
+    expect(plain(app)).toMatch(/● again\n\nRound 2 of 3: the check passed\.\nThe loop is done: the check passed\.\n/);
+    await gone(app, "Esc to stop");
+    await type(app, "thanks"); // the window is the user's again
+    await waitFor(() => held.asked.length === 3);
+    expect([asked()[2], times(app, PASSED)]).toEqual(["thanks", 1]);
+  });
+
+  it("loop: is refused with no limit, nothing sent, and goes ahead with one of /budget's alone", async () => {
+    const budget = new Budget();
+    const { held, lead } = asking();
+    const { app } = await mount([], { lead, budget, executor: checks().executor });
+    await type(app, '/loop --until "npm test" fix it');
+    await untilOnScreen(app, "A loop needs a limit: add --max-rounds, or set one first with /budget time, /budget requests or /budget cost.");
+    expect(held.asked).toHaveLength(0);
+    await type(app, "/budget requests 5");
+    await type(app, '/loop --until "npm test" fix it');
+    await until(app, 'Loop: until "npm test" passes, round 1.');
+    await waitFor(() => held.asked.length === 1);
+  });
+
+  it.each([
+    ["/loop fix it", "Usage: /loop --until"],
+    ["/Loop stop now", "Usage: /loop --until"],
+    ['/loop --until "npm test"', "Usage: /loop --until"],
+    ["/loop --until --max-rounds 3 fix it", "--until needs a command"],
+    ['/loop --until "npm test" --max-rounds 3 /clear', "A loop's prompt cannot be a command (/clear)."],
+    ['/loop --until "npm test" --max-rounds 3 /loop fix it', "A loop's prompt cannot be a command (/loop)."],
+    ['/loop --until "npm test" --max-rounds 3 /my-skil fix it', "A loop's prompt cannot be a command (/my-skil)."],
+    ["/loop", "No loop is running."],
+    ["/loop stop", "No loop is running."],
+    // Temporary: until piece 11 gives the window timer loops.
+    ["/loop --every 30m x", "Usage: /loop --until"],
+    ["/loop --every 30m --max-rounds 3 x", "Usage: /loop --until"],
+  ])("loop: %s is never a paid turn, typed or queued beside a message", async (line, says) => {
+    const { held, lead, asked } = asking();
+    const { app } = await mount([], { lead, executor: checks().executor });
+    await type(app, line);
+    await until(app, says);
+    expect(held.asked).toHaveLength(0);
+    await press(app, "one", "\r", "two", "\r", line, "\r", "three", "\r");
+    held.answer("r1");
+    await waitFor(() => held.asked.length === 2);
+    held.answer("r2");
+    await waitFor(() => held.asked.length === 3);
+    expect(asked()).toEqual(["one", "two", "three"]);
+    expect(times(app, says)).toBe(2);
+  });
+
+  it("loop: a message typed during its turn is answered before the check, and is not the loop's", async () => {
+    const { started, executor } = checks();
+    const { held, lead, asked, stuckOffered } = asking();
+    const { app } = await mount([], { lead, executor });
+    await type(app, LINE);
+    await until(app, "Working");
+    await press(app, "mine", "\r");
+    held.answer("tried");
+    await waitFor(() => held.asked.length === 2);
+    await tick();
+    expect(started).toHaveLength(0);
+    held.answer("yours");
+    await waitFor(() => started.length === 1);
+    // One typed during the check goes after the loop's next turn.
+    await press(app, "later", "\r");
+    started[0]!.end(1);
+    await waitFor(() => held.asked.length === 3);
+    held.answer("again");
+    await waitFor(() => held.asked.length === 4);
+    held.answer("yours too");
+    await waitFor(() => started.length === 2);
+    started[1]!.end(0);
+    await until(app, PASSED);
+    expect(asked()).toEqual(["fix it", "mine", NOTE, "later"]);
+    expect(stuckOffered()).toEqual([true, false, true, false]);
+  });
+
+  it("loop: /model opened and closed while the queue goes first leaves the loop to go on", async () => {
+    const { started, executor } = checks();
+    const { held, lead } = asking();
+    const { app } = await mount([], { lead, executor, models: [{ provider: "fake", models: ["a", "c"] }] });
+    await type(app, LINE);
+    await until(app, "Working");
+    await press(app, "/model", "\r");
+    held.answer("tried");
+    await until(app, "fake:c");
+    await tick();
+    expect(started).toHaveLength(0);
+    await press(app, "\u001b");
+    await waitFor(() => started.length === 1);
+    started[0]!.end(0);
+    await until(app, PASSED);
+  });
+
+  it("loop: another subagent's failed request, a message's of the user's and a failed tool call end neither its round nor the next", async () => {
+    const { started, executor } = checks();
+    const worker = new FakeProvider("w", [new Error("the worker broke")]);
+    const lead = new FakeProvider("a", [
+      callTool("c1", "read_file", { path: "missing.txt" }), reply("tried"),
+      new Error("overloaded"), // the subagent's end read, then the user's message: neither the loop's own
+      new Error("overloaded again"),
+      reply("again"),
+    ]);
+    const send = lead.complete.bind(lead);
+    let mount2: Awaited<ReturnType<typeof mount>>;
+    lead.complete = async (req) => {
+      // While the loop's own turn runs, a subagent of nobody's in the loop fails.
+      if (lead.seen.length === 1) {
+        const t = outsideLoop(() => mount2.tasks.start("find x", { background: true }));
+        await t.done;
+      }
+      return send(req);
+    };
+    mount2 = await mount([], { lead, executor, worker });
+    const { app, tasks } = mount2;
+    app.stdin.write(LINE);
+    await tick();
+    app.stdin.write("\r");
+    app.stdin.write("mine");
+    app.stdin.write("\r");
+    await until(app, "overloaded again");
+    await waitFor(() => started.length === 1);
+    expect(tasks.all.map((t) => t.state)).toEqual(["failed"]);
+    expect(plain(app)).toContain("the worker broke");
+    started[0]!.end(1);
+    await until(app, "again");
+    await waitFor(() => started.length === 2);
+    started[1]!.end(0);
+    await until(app, PASSED);
+  });
+
+  it("loop: ends when a request of its own turn failed, the check not run", async () => {
+    const { started, executor } = checks();
+    const { app } = await mount([], { lead: new FakeProvider("a", [new Error("overloaded")]), executor });
+    await type(app, LINE);
+    await until(app, "The loop ended: a request failed.");
+    expect([started.length, times(app, "overloaded")]).toEqual([0, 1]);
+  });
+
+  // The loop's requests go through a real meter on the window's budget, the network a stand-in function.
+  it("loop: a request of its own that cost nothing under a cost limit alone ends it, W22 said once", async () => {
+    const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+    const meter = new Meter(budget, "openrouter:some/model", (async () => new Response("{}")) as typeof fetch);
+    const answers = [callTool("c1", "read_file", { path: "a.txt" }), reply("never"), reply("never")].map((t) => ({ ...t, cost: 0 }));
+    const lead: Provider = {
+      id: meter.provider,
+      complete: (req) =>
+        meter.run(req, async ({ signal }) => {
+          await meter.fetch("https://api.test/v1", { signal: signal! });
+          return answers.shift()!;
+        }),
+    };
+    const { started, executor } = checks();
+    const { app } = await mount([], { lead, budget, executor });
+    await type(app, '/loop --until "npm test" fix it');
+    const said = () => plain(app).replace(/\s+/g, " ").split(FREE_REQUEST).length - 1;
+    await waitFor(() => said() > 0);
+    await gone(app, "Esc to stop");
+    await tick();
+    expect([said(), started.length, budget.snapshot().requests.used]).toEqual([1, 0, 1]);
+  });
+
+  it("loop: a skill as its prompt is run as when it is typed", async () => {
+    const home = tempDir("tachi-skills-home-");
+    const dir = path.join(home, ".tachikoma", "skills", "fixer");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "SKILL.md"), "---\nname: fixer\ndescription: d\n---\nFix this: $ARGUMENTS\n");
+    const { started, executor } = checks();
+    const { held, lead } = asking();
+    const { app } = await mount([], { lead, executor, skills: { home } });
+    await type(app, "/fixer the tests");
+    await waitFor(() => held.asked.length === 1);
+    held.answer("typed");
+    await until(app, "typed");
+    await gone(app, "Esc to stop");
+    await type(app, '/loop --until "npm test" --max-rounds 3 /fixer the tests');
+    await waitFor(() => held.asked.length === 2);
+    expect(held.asked[1]!.messages.at(-1)!.parts).toEqual(held.asked[0]!.messages.at(-1)!.parts);
+    expect(texts(held.asked[1]!.messages.at(-1)!).join()).toContain("Fix this: the tests");
+    held.answer("tried");
+    await waitFor(() => started.length === 1);
+    started[0]!.end(0);
+    await until(app, PASSED);
+  });
+
+  it("loop: /loop queued shows it, a second one is refused, and /loop stop ends it, what waits behind it going after", async () => {
+    const { started, executor } = checks();
+    const { held, lead, asked } = asking();
+    const { app } = await mount([], { lead, executor });
+    await type(app, LINE);
+    await until(app, "Working");
+    await press(app, "/loop", "\r", '/loop --until "npm run lint" --max-rounds 2 tidy', "\r", "/loop --every 30m x", "\r");
+    held.answer("tried");
+    await waitFor(() => started.length === 1);
+    expect(times(app, 'Loop: until "npm test" passes, round 1 of 3.')).toBe(2);
+    expect(times(app, "A loop is already running; /loop stop ends it.")).toBe(2);
+    await press(app, "/loop stop", "\r", "mine", "\r");
+    started[0]!.end(1);
+    await waitFor(() => held.asked.length === 2);
+    held.answer("again");
+    await until(app, "The loop was stopped.");
+    await waitFor(() => held.asked.length === 3);
+    expect([asked(), started.length]).toEqual([["fix it", NOTE, "mine"], 1]);
+  });
+
+  // `/resume` and `/loop` in one read of the terminal: the loop does not start in a conversation about to be left.
+  it("loop: read under /resume's open list, waits until it closes", async () => {
+    const sessions = path.join(tempDir("tachi-app-data-"), "data", "sessions");
+    const first = await mount([reply("one")], { sessions, save: true });
+    await type(first.app, "first");
+    await until(first.app, "one");
+    first.app.unmount();
+    const { held, lead } = asking();
+    const { app } = await mount([], { lead, sessions, save: true, executor: checks().executor });
+    app.stdin.write("/resume");
+    await tick();
+    app.stdin.write("\r");
+    app.stdin.write(LINE);
+    app.stdin.write("\r");
+    await until(app, "Esc close");
+    await tick();
+    expect(held.asked).toHaveLength(0);
+    await press(app, "\u001b");
+    await waitFor(() => held.asked.length === 1);
+    expect(plain(app)).toContain('Loop: until "npm test" passes, round 1 of 3.');
+  });
+
+  describe("stopping", () => {
+    it.each([["Esc", "\u001b"], ["Ctrl-C", "\u0003"]])("loop: %s stops its check, and with it the loop", async (_name, key) => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      held.answer("tried");
+      await until(app, CHECKING);
+      await press(app, key);
+      await until(app, STOPPED);
+      await gone(app, "Esc to stop");
+      expect([started[0]!.stopped, held.asked.length]).toEqual([true, 1]);
+      await type(app, "mine");
+      await waitFor(() => held.asked.length === 2);
+    });
+
+    it("loop: Esc stops its own turn, and with it the loop, a message waiting then sent", async () => {
+      const { started, executor } = checks();
+      const { held, lead, asked } = asking();
+      const { app } = await mount([], { lead, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      await press(app, "mine", "\r", "\u001b");
+      await until(app, STOPPED);
+      await waitFor(() => held.asked.length === 2);
+      // The stopped prompt had no answer, so the message is in one with it.
+      expect([asked(), started.length]).toEqual([["fix it", "fix it|mine"], 0]);
+    });
+
+    it("loop: waits for a command its turn left running, saying so, until Esc", async () => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app, tasks } = await mount([], { lead, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      tasks.adopt(standInRun(new Promise(() => {})), { command: "npm run dev" });
+      held.answer("tried");
+      await until(app, "Waiting for the loop's background commands");
+      await press(app, "\u001b");
+      await until(app, STOPPED);
+      await gone(app, "Esc to stop");
+      expect([started.length, tasks.all[0]!.state]).toEqual([0, "running"]);
+    });
+
+    it("loop: Esc in a /compact that waited stops both", async () => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor, save: true });
+      await type(app, LINE);
+      await until(app, "Working");
+      await press(app, "/compact", "\r");
+      held.answer("tried");
+      await waitFor(() => held.asked.length === 2);
+      await press(app, "\u001b");
+      await until(app, STOPPED);
+      expect(started).toHaveLength(0);
+    });
+
+    // Work that goes on after the command that began it has ended, as the list's pick does.
+    it("loop: Esc while a model picked from the list waits on its hook stops both, the lead staying", async () => {
+      vi.mocked(runHook).mockClear();
+      const runs = configRuns(() => new Promise<Ran>(() => {}), ["PreModelSwitch"]);
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app, session } = await mount([], {
+        lead, executor, newLead: new FakeProvider("c", []), models: [{ provider: "fake", models: ["c"] }], hooks: [configHook({ event: "PreModelSwitch" })],
+      });
+      await type(app, LINE);
+      await until(app, "Working");
+      await press(app, "/model", "\r");
+      held.answer("tried");
+      await until(app, "fake:c");
+      await press(app, "\r");
+      await waitFor(() => runs.length === 1);
+      await until(app, "Working");
+      expect(started).toHaveLength(0);
+      await press(app, "\u001b");
+      await until(app, STOPPED);
+      await gone(app, "Esc to stop");
+      expect([session.lead.id, started.length]).toEqual(["fake:a", 0]);
+    });
+
+    it("loop: its check is stopped when the window goes", async () => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      app.unmount();
+      await tick();
+      expect([started[0]!.stopped, held.asked.length]).toEqual([true, 1]);
+    });
+
+    it("loop: gives the window back after a check that could not run and a turn that threw", async () => {
+      const executor: Executor = {
+        exec: () => Promise.reject(new Error("exec is not used here")),
+        start: () => {
+          throw new Error("no shell here");
+        },
+      };
+      const { held, lead } = asking();
+      const { app, session } = await mount([], { lead, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      held.answer("tried");
+      await until(app, "The check could not be completed: no shell here");
+      await until(app, "The loop ended: the check did not complete.");
+      await gone(app, "Esc to stop");
+      const send = session.send.bind(session);
+      vi.spyOn(session, "send").mockRejectedValueOnce(new Error("the send broke")).mockImplementation(send);
+      await type(app, LINE);
+      await until(app, TURN);
+      expect(times(app, "the send broke")).toBe(1);
+      await type(app, "mine");
+      await waitFor(() => held.asked.length === 2);
+    });
+  });
+
+  // The first prompt given back (answers.md items 378 and 387): the whole line, and only that, in the box; what waits goes
+  // as an ordinary message after the loop.
+  describe("its first prompt not sent", () => {
+    it("loop: a hook that blocks it gives the whole line back, and the message waiting is sent after", async () => {
+      let answer!: (r: Ran) => void;
+      vi.mocked(runHook).mockClear();
+      const runs = configRuns(() => (runs.length === 1 ? new Promise<Ran>((r) => (answer = r)) : ran()), ["UserPromptSubmit"]);
+      const { held, lead, asked } = asking();
+      const { started, executor } = checks();
+      const { app } = await mount([], { lead, executor, hooks: [configHook({ event: "UserPromptSubmit" })] });
+      await type(app, LINE);
+      await waitFor(() => runs.length === 1);
+      expect(runs[0]!.input.prompt).toBe("fix it");
+      await press(app, "mine", "\r");
+      answer(ran(JSON.stringify({ decision: "block", reason: "not yet" })));
+      await until(app, TURN);
+      await waitFor(() => held.asked.length === 1);
+      expect([box(app), asked(), started.length, times(app, BACK)]).toEqual([[`› ${LINE}`], ["mine"], 0, 1]);
+      held.answer("yours");
+      await gone(app, "Esc to stop");
+      await press(app, "\r"); // as it stands it starts the loop again
+      await waitFor(() => held.asked.length === 2);
+      expect(asked()[1]).toBe("fix it");
+    });
+
+    it("loop: a skill that did not run gives the whole line back", async () => {
+      const home = tempDir("tachi-skills-home-");
+      const dir = path.join(home, ".tachikoma", "skills", "shelly");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "SKILL.md"), "---\nname: shelly\ndescription: d\nshell: zsh\n---\n!`echo hi`\n");
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor: checks().executor, skills: { home } });
+      await type(app, '/loop --until "npm test" --max-rounds 3 /shelly now');
+      await until(app, TURN);
+      expect([box(app), held.asked.length]).toEqual([['› /loop --until "npm test" --max-rounds 3 /shelly now'], 0]);
+    });
+
+    it("loop: a limit used up already gives the whole line back, the message waiting staying where it was", async () => {
+      const budget = new Budget({ limits: { requests: 1 } });
+      budget.takeRequest();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, budget, executor: checks().executor });
+      await type(app, LINE);
+      await until(app, LIMIT);
+      await until(app, BACK);
+      expect([box(app), held.asked.length, times(app, BACK), times(app, LIMIT)]).toEqual([[`› ${LINE}`], 0, 1, 1]);
+    });
+
+    it("loop: Esc before it went gives the whole line back", async () => {
+      vi.mocked(runHook).mockClear();
+      const runs = configRuns(() => new Promise<Ran>(() => {}), ["UserPromptSubmit"]);
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, executor: checks().executor, hooks: [configHook({ event: "UserPromptSubmit" })] });
+      await type(app, LINE);
+      await waitFor(() => runs.length === 1);
+      await press(app, "\u001b");
+      await until(app, STOPPED);
+      expect([box(app), held.asked.length]).toEqual([[`› ${LINE}`], 0]);
+    });
+
+    it("loop: a later round's note that is refused is not put in the box", async () => {
+      const budget = new Budget({ limits: { requests: 1 } });
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app } = await mount([], { lead, budget, executor });
+      await type(app, LINE);
+      await until(app, "Working");
+      budget.takeRequest();
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      started[0]!.end(1);
+      await until(app, LIMIT);
+      expect([box(app), held.asked.length, times(app, BACK)]).toEqual([["›"], 1, 0]);
+    });
   });
 });

@@ -2,7 +2,7 @@ import path from "node:path";
 import { Box, Static, Text, useInput, usePaste } from "ink";
 import { useContext, useEffect, useRef } from "react";
 import { checkOffLine, type Given, type WindowSessions } from "../clilib.js";
-import type { Budget } from "../core/budget.js";
+import { Budget } from "../core/budget.js";
 import { limitLine, stopFault } from "../core/budgetText.js";
 import type { Bus, ErrorEvent, Events } from "../core/bus.js";
 import { type Ask, type MergeChanges, type Mode, type Owner, type Protection, visible } from "../core/permissions.js";
@@ -33,12 +33,12 @@ import { characters, contextsOf, FROM, gray, isFile, type OpenForm, type Questio
 import { handover } from "./app/handover.js";
 import { keyRouting } from "./app/keyRouting.js";
 import { configChanges, liveEdits } from "./app/liveEdits.js";
-import type { LoopParts } from "./app/loop.js";
+import { type LoopParts, windowLoops } from "./app/loop.js";
 import { mouse } from "./app/mouse.js";
 import { output } from "./app/output.js";
 import { pictureReads } from "./app/pictureReads.js";
 import { promptKeys } from "./app/promptKeys.js";
-import { type LoopWindow, queue } from "./app/queue.js";
+import { type LoopWindow, queue, takingPart } from "./app/queue.js";
 import { review } from "./app/review.js";
 import { rewind } from "./app/rewind.js";
 import { useAppState } from "./app/state.js";
@@ -245,6 +245,7 @@ export interface Fns {
   submit: QueueArea["submit"]; next: QueueArea["next"]; recordToOpen: QueueArea["recordToOpen"]; leave: QueueArea["leave"];
   perform: QueueArea["perform"]; tasksCommand: QueueArea["tasksCommand"]; recordOf: QueueArea["recordOf"];
   recordPrinted: QueueArea["recordPrinted"]; sendParts: QueueArea["sendParts"]; goesNext: QueueArea["goesNext"];
+  sendRound: QueueArea["sendRound"]; loopDoing: QueueArea["loopDoing"]; hold: QueueArea["hold"]; typable: QueueArea["typable"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
@@ -456,14 +457,36 @@ export function App(props: AppProps) {
       });
     };
     ui.bindAsk(ask);
-    ui.bindLoop?.({
+    const loopWindow: LoopWindow = {
       sendParts: (parts) => latest.current.sendParts(parts),
       perform: (d, answers) => latest.current.perform(d, answers),
-      hold: (work) => ui.foreground.hold(work, () => latest.current.next()),
+      hold: (work) => latest.current.hold(work),
       next: () => latest.current.goesNext(),
       listen: (wake) => ui.foreground.listen(wake),
       changing: () => ui.foreground.changing,
       atWork: (on) => void (ui.foreground.atWork = on),
+    };
+    ui.bindLoop?.(loopWindow);
+    // The window's one loop, kept across drawings (release 13a plan, part 2c, piece 6b). Each of its lines ends the open run
+    // of quiet calls and is a block, but for one right after another of its own.
+    let own: Line | null = null;
+    ui.loops.current = windowLoops({
+      ...ui.loop,
+      send: (what, stop) => latest.current.sendRound(what, stop),
+      next: loopWindow.next,
+      listen: loopWindow.listen,
+      changing: loopWindow.changing,
+      doing: (label) => latest.current.loopDoing(label),
+      tasks: ui.tasks,
+      budget: ui.budget?.controller ?? new Budget(),
+      models: () => takingPart(ui),
+      skill: (first) => latest.current.typable(first) !== undefined,
+      bus: ui.bus,
+      say: (line) => {
+        latest.current.endRun();
+        latest.current.say(own && ui.lastSaid.current === own ? line : { ...line, block: true });
+        own = ui.lastSaid.current;
+      },
     });
     // A message ending in its one tool call with a row of its own leaves that call's tool line the last said, for its
     // question's answer to go under (release 7 plan, choice 66). With more such calls than one, none does: an earlier call
@@ -839,6 +862,7 @@ export function App(props: AppProps) {
     next: fns.next, lookUpWindow: fns.lookUpWindow, onMouse: fns.onMouse, putFold: fns.putFold, onSettings: fns.onSettings,
     onKeys: fns.onKeys, settle: fns.settle, dropChord: fns.dropChords, refreshDetail: fns.refreshDetail,
     sendParts: fns.sendParts, perform: fns.perform, goesNext: fns.goesNext,
+    sendRound: fns.sendRound, loopDoing: fns.loopDoing, hold: fns.hold, typable: fns.typable,
   };
   const latest = useRef(handlers);
   latest.current = handlers;

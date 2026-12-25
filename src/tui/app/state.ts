@@ -32,6 +32,7 @@ import { FOLLOWING, type Pos, Rows, type View } from "../view.js";
 import { type Vim, start as vimStart } from "../vim.js";
 import type { Held, OpenForm, Printed, Question } from "./constants.js";
 import { Foreground } from "./foreground.js";
+import type { windowLoops } from "./loop.js";
 
 // How long a question, a server's form or its page request waits on screen with no key before Notification fires: the
 // design's figure, Claude Code's, not measured for Tachikoma (release 8e plan, step 17).
@@ -326,7 +327,24 @@ export function useAppState({
   const started = useRef(Date.now());
   const [now, setNow] = useState(started.current);
   const [branch, setBranch] = useState(firstBranch);
-  const abort = useRef<AbortController | null>(null);
+  // The window's one loop (App.tsx, made as it opens), and its /loop line as typed, from its start until its first prompt
+  // is on its way (queue.ts; release 13a plan, part 2c, piece 6b).
+  const loops = useRef<ReturnType<typeof windowLoops> | null>(null);
+  const loopLine = useRef<Draft | null>(null);
+  // The stop of what runs now, or ran last: a turn, a command, a list's pick, the loop's own check. While a loop holds the
+  // foreground, the use of any of them ends the loop too (the plan's D7); a timer loop never holds it.
+  const [abort] = useState(() => {
+    let now: AbortController | null = null;
+    return {
+      get current() {
+        return now;
+      },
+      set current(to: AbortController | null) {
+        now = to;
+        to?.signal.addEventListener("abort", () => foreground.held && loops.current?.stop("turn"));
+      },
+    };
+  });
   // The window's own question, as bound for the session and the gate (App.tsx), which /mcp's Sign in asks too (release
   // 8c plan, Task 11).
   const asking = useRef<Ask | null>(null);
@@ -386,7 +404,7 @@ export function useAppState({
   const happening = (findMenu?: () => boolean) => nowOf(phaseInputs(phaseRefs, findMenu));
   // Filled in by this drawing once it has worked them out, after making the functions that read them (App.tsx): the
   // conversation's height, and `latest`, through which newPicture's settle calls the latest drawing's functions.
-  const late = {} as { viewHeight: number; latest: { readonly current: Pick<Fns, "settle"> } };
+  const late = {} as { viewHeight: number; latest: { readonly current: Pick<Fns, "settle" | "next"> } };
   // Read-only, so TypeScript narrows `ui.question` through a check kept in a const (`movable`), as it narrowed App's
   // own `question`.
   return {
@@ -398,7 +416,7 @@ export function useAppState({
     fullNow, frame, promptTop, menuTop, wheel, grab, selection, held, lastPress, copied, busy, setBusy, working, queue,
     pictures, reading, reads, doing, calls, summary, todos, perm, cycle, questions, question, contextWindow, setContextWindow,
     picker, setPicker, listOpen, announced, rerender, board, clearCopied, started, now, setNow, branch, setBranch,
-    abort, nextId, printUpTo, lookups, shownSegments, setSegments, speed, setSpeed, fileNow, warned, effortNow, waiting,
+    abort, loops, loopLine, nextId, printUpTo, lookups, shownSegments, setSegments, speed, setSpeed, fileNow, warned, effortNow, waiting,
     leadFromFile, rules, keysWarned, keysRead, launchKeys, launched, asked, notes, newEdit, typed, history, running, phaseRefs,
     happening, late, toolLine, answered, run, copy, leaving, leavingLine, reviewing, setReviewing, showing, saved, sessions, setSessions,
     editingBack, leftLines, closeMemory, searchService, searchData, refreshWait, budgetWait, memory,
