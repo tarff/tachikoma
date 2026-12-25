@@ -1,7 +1,7 @@
 import { shellFor } from "../exec/local.js";
 import { rules, type Site } from "../sandbox/sites.js";
 import type { Git, Setup } from "./types.js";
-import { writerPrompt } from "./writerText.js";
+import { toolsLine, writerPrompt } from "./writerText.js";
 
 // The git line (system prompt design, "Git"; the user's words, 2026-11-17), for the case setupOf finds (clilib.ts). A
 // setup note gives the new one when it differs from the one last told (setup.ts).
@@ -115,17 +115,39 @@ export function subagentPrompt(root: string, memory = false): string {
   return [
     "You are a Tachikoma subagent. The lead agent gave you one task: to find something out in the user's project.",
     `The project root is ${root}. File paths are relative to it.`,
-    memory
-      ? "You can only read, with read_file, find_files and search_files, and search long-term memory with " +
-        "memory_search. Call them directly."
-      : "You can only read, with read_file, find_files and search_files. Call them directly.",
+    readerLine(memory),
     "When you know the answer, reply with what you found, citing file paths and line numbers. Your last reply is all the lead sees, so put everything it needs there.",
   ].join("\n");
 }
 
+// subagentPrompt's third line.
+const readerLine = (memory: boolean) =>
+  memory
+    ? "You can only read, with read_file, find_files and search_files, and search long-term memory with " +
+      "memory_search. Call them directly."
+    : "You can only read, with read_file, find_files and search_files. Call them directly.";
+
+// A reader's instructions, begun by subagentPrompt, with that line true of the tools it really has (release 13a
+// plan-piece-15a, piece 15a-3; the user's words): `given`, the names of Tachikoma's own it was given, and `left`, those a
+// skill did not take away. With all of them and no skill_file, as they were; with skill_file, saying so; with any taken
+// away, the writer's line naming those left, or no line when none is.
+export function readerTold(system: string, given: readonly string[], left: readonly string[]): string {
+  const memory = given.includes("memory_search");
+  const lost = left.length < given.length;
+  if (!lost && !given.includes("skill_file")) return system;
+  const line = !lost
+    ? "You can only read, with read_file, find_files and search_files, " +
+      (memory
+        ? "read the files of the skill you were given with skill_file, and search long-term memory with memory_search. "
+        : "and read the files of the skill you were given with skill_file. ") +
+      "Call them directly.\n"
+    : left.length ? `${toolsLine([...left])}\n` : "";
+  return system.replace(`${readerLine(memory)}\n`, () => line);
+}
+
 // W63, a writing subagent's own prompt in place of subagentPrompt's lines (release 12b plan, step 18), also fixed for its
 // whole conversation: `root` is its copy's work/ folder, and its third line names `tools`, Tachikoma's own tools it was
-// given, less those a skill took away (`takenAway`), so it names only the tools it really has.
-export function writerSubagentPrompt(root: string, tools: readonly string[], takenAway: readonly string[] = []): string {
-  return writerPrompt(root, tools.filter((name) => !takenAway.includes(name)));
+// given, less those a skill took away, so it names only the tools it really has.
+export function writerSubagentPrompt(root: string, tools: readonly string[]): string {
+  return writerPrompt(root, [...tools]);
 }
