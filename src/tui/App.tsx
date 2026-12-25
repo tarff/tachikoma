@@ -247,6 +247,7 @@ export interface Fns {
   recordPrinted: QueueArea["recordPrinted"]; sendParts: QueueArea["sendParts"]; goesNext: QueueArea["goesNext"];
   sendRound: QueueArea["sendRound"]; loopDoing: QueueArea["loopDoing"]; hold: QueueArea["hold"]; typable: QueueArea["typable"];
   pick: QueueArea["pick"]; closePicker: QueueArea["closePicker"]; stillRunning: QueueArea["stillRunning"];
+  readAtOnce: QueueArea["readAtOnce"];
   startFresh: QueueArea["startFresh"]; resume: QueueArea["resume"];
   pickSession: QueueArea["pickSession"]; closeSessions: QueueArea["closeSessions"]; branch: QueueArea["branch"];
   rename: QueueArea["rename"]; exportTo: QueueArea["exportTo"]; mcpAction: QueueArea["mcpAction"]; closeMcp: QueueArea["closeMcp"];
@@ -749,6 +750,7 @@ export function App(props: AppProps) {
     ui.mouse?.on("mouse", onReport);
     return () => {
       ui.ended.current = true;
+      ui.loops.current?.stop("closing"); // its turn, check or wait, unless the close has told it already (queue.ts, leave)
       ui.foreground.wake(); // a loop asleep in the foreground hears that the window is gone
       // Ink ending (a crash, or a signal) lets the keyboard go, so raw mode goes off and the process can end (input.ts,
       // hold), whatever held it: the view printed out, the rest of a paste dropped after it, or a switch, whose own ending
@@ -802,10 +804,11 @@ export function App(props: AppProps) {
       // close has waited for them (queue.ts, closeAll); otherwise once each has (Tasks, finishing), so another window
       // cannot take the session up while a merge is still being written into the project (release 12b plan, step 21's
       // review). The teardown itself never waits: a write that never ends holds only the session, as long as this
-      // process lives.
+      // process lives. So for a loop's turn or check still being stopped, whose turn writes to the session.
       const ending = ui.tasks.all.some((t) => t.kind === "subagent" && t.writes && (t.state === "running" || t.state === "waiting"));
-      if (!ending) ui.saved.release();
-      else void ui.tasks.finishing().finally(() => ui.saved.release());
+      const { over } = ui.foreground;
+      if (!ending && !over) ui.saved.release();
+      else void Promise.all([ui.tasks.finishing(), over]).finally(() => ui.saved.release());
     };
   }, []);
 

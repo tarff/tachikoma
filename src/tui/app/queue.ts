@@ -301,6 +301,16 @@ export const queue = (ui: UI, fns: Fns) => {
     };
     void hold(run).catch((err) => fns.say({ text: errorText(err), color: "error", block: true }));
   };
+  // Whether what is typed while something works is read at once all the same, not from the queue, by the reading perform
+  // uses: any /loop line while a loop runs, or is still being stopped; and while one holds the foreground, /exit, and what
+  // is refused until it has ended (stillRunning, below).
+  const readAtOnce = (text: string): boolean => {
+    const [first = "", ...words] = text.trim().split(/\s+/);
+    const command = first.toLowerCase();
+    if (command === "/loop") return ui.loops.current?.running !== undefined;
+    if (!ui.foreground.held) return false;
+    return command === "/branch" || (!words.length && ["/exit", "/clear", "/resume", "/rewind", "/undo", "/checkpoint"].includes(command));
+  };
   // The whole /loop line back in the prompt box, its first prompt not sent, and only that: what waits in the queue goes as
   // ordinary messages after the loop (the user's choices, 2026-12-25; answers.md items 378 and 387).
   const loopLineBack = (line: Draft, said = true) => {
@@ -1284,9 +1294,14 @@ export const queue = (ui: UI, fns: Fns) => {
   // window leaves as -p's second Ctrl-C does, and a write cut off so is found and undone at the next launch, before its
   // sandbox is set up, as a crash's is (release 12b plan, step 31; writerCopy.ts, recoverWriters). The writers' copies
   // left are settled once the window has ended and every writer with it (cli.tsx, endWriters).
+  // While a loop holds the foreground /exit is read at once (readAtOnce), so its turn, its check or what it lets go first may
+  // run: that is stopped first of all, and the loop waited for with the writers, so that its last line is said and no box
+  // goes while a check's kill runs (release 13a plan, part 2c, piece 7).
   const leave = () => {
     if (ui.leaving.current) return;
     ui.leaving.current = true;
+    ui.loops.current?.stop("closing");
+    if (ui.foreground.held) ui.abort.current?.abort(); // a model pick's work too, which the loop only waits for
     ui.foreground.wake(); // a loop asleep in the foreground hears of it
     clearTimeout(ui.idleWait.current); // the window is closing: no idle_prompt (idle, above)
     ui.settingsStop.current?.(); // nor a settings change a ConfigChange hook decides, under way or later (liveEdits.ts)
@@ -1295,17 +1310,20 @@ export const queue = (ui: UI, fns: Fns) => {
     ui.tasks.cancelMerges();
     ui.rerender((n) => n + 1);
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
-    void Promise.race([stopping.catch(() => {}), cut]).then(() => {
+    void Promise.race([stopping.then(() => true, () => true), cut]).then((ended) => {
       ui.budgetWait.current = null;
-      closeAll();
+      closeAll(ended === true);
     });
   };
-  const closeAll = () => {
+  // `waits`: whether it waits for a loop, not once a second close has cut the wait before this one.
+  const closeAll = (waits = true) => {
     ui.tasks.close(); // commands too, unrecorded, so a resume reports them (background commands plan, choice 29, the user's)
     ui.rerender((n) => n + 1);
     const c = ui.copy;
     const cut = new Promise<void>((resolve) => (ui.budgetWait.current = resolve));
-    void Promise.race([ui.tasks.finishing(), cut])
+    // Its last line drawn before Ink ends, as SessionEnd's are (endSession, below).
+    const looped = waits && ui.foreground.over?.then(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    void Promise.race([Promise.all([ui.tasks.finishing(), looped]), cut])
       .then(() => {
         ui.budgetWait.current = null;
         return c ? review(c) : false;
@@ -1396,8 +1414,10 @@ export const queue = (ui: UI, fns: Fns) => {
       .then((applied) => applied === true);
   // /clear, /resume and /branch are refused while a subagent or a background command runs, so no answer or ending can
   // arrive in the wrong session (release 8a design, "Resuming"; background commands design, confirmed); during a turn
-  // they wait in the queue, as every command does. Null when none runs.
+  // they wait in the queue, as every command does. Null when none runs. While a loop holds the foreground they are refused
+  // until it has ended, as its conversation is this one (N10; the user's choice, 2026-12-25; answers.md item 347).
   const stillRunning = (command: string): Line | null => {
+    if (ui.foreground.held) return { text: `${command} waits until the loop has ended; /loop stop ends it.`, color: "error" };
     const ids = ui.tasks.all.filter((t) => t.state === "running" || t.state === "waiting").map((t) => t.id).join(", ");
     return ids ? { text: `${command} waits until no subagent or command is running: ${ids} still running. /tasks stop stops them.`, color: "error" } : null;
   };
@@ -1612,7 +1632,7 @@ export const queue = (ui: UI, fns: Fns) => {
     fns.say(gray(`Exported to ${to}.`));
   };
   return {
-    submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume,
+    submit, next, recordToOpen, perform, tasksCommand, recordOf, pick, closePicker, leave, stillRunning, startFresh, resume, readAtOnce,
     pickSession, closeSessions, branch, rename, exportTo, mcpAction, closeMcp, between, switchHooked, switchAllowed,
     recordPrinted, sendParts, goesNext, sendRound, loopDoing, hold, typable,
   };

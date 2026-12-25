@@ -3033,6 +3033,48 @@ setInterval(() => {}, 1000);`,
       expect(offered).toEqual([["first", false], ["fix it", true], ["last", false]]);
       expect(readdirSync(proj)).toEqual(["checked"]);
     });
+
+  // Its piece 7: /exit typed during the check, a program that starts another and never ends by itself while the window
+  // stands (both do after 60 s, whatever happens). The window's own tests have a stand-in check, so only this shows that
+  // nothing of a real one is left, that the program ends, and that the terminal keeps the loop's last line.
+  it("in the window, /exit during a loop's check leaves at once, with nothing of the check left running", { timeout: 60_000 }, async () => {
+    const { proj, data } = place();
+    const { url, sent } = await standIn();
+    writeFileSync(path.join(proj, "check.mjs"), [
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });',
+      'writeFileSync("pids", [process.pid, child.pid].join(" "));',
+      "setTimeout(() => {}, 60000);",
+    ].join("\n"));
+    const pids = () => (existsSync(path.join(proj, "pids")) ? readFileSync(path.join(proj, "pids"), "utf8") : "").split(" ").filter(Boolean).map(Number);
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    onTestFinished(() => {
+      for (const pid of pids()) if (alive(pid)) process.kill(pid);
+    });
+    const version: string = JSON.parse(readFileSync(path.resolve("package.json"), "utf8")).version;
+    const w = windowLater(where(proj, data, url));
+    const shown = () => stripVTControlCharacters(w.stdout());
+    await vi.waitFor(() => expect(shown()).toContain(`Tachikoma ${version}`), { timeout: 15_000 });
+    w.write('/loop --until "node check.mjs" --max-rounds 2 fix it');
+    await sleep(200);
+    w.write("\r");
+    await vi.waitFor(() => expect(pids()).toHaveLength(2), { timeout: 15_000 });
+    expect(pids().map(alive)).toEqual([true, true]);
+    const typed = Date.now();
+    expect(await w.exit()).toBe(0);
+    expect(Date.now() - typed).toBeLessThan(15_000); // the wait each step above has
+    await vi.waitFor(() => expect(pids().map(alive)).toEqual([false, false]), { timeout: 1000 });
+    expect(shown()).toContain("The loop ended: the window is closing.");
+    expect(sent).toHaveLength(1);
+  });
 });
 
 // The window, launched for real: tachiLater() with a stand-in terminal (tests/standin/terminal.mjs), so the launch's

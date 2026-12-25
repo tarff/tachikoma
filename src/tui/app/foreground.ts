@@ -12,13 +12,18 @@ export class Foreground {
   // The commands changing the conversation, each from its acceptance, or /resume's from its list's opening, to the end of
   // its work (queue.ts). By name, as one read of the terminal can bring two that go on together.
   readonly changes = new Set<string>();
-  #held = false;
+  #over: Promise<void> | undefined;
   readonly #listening = new Set<() => void>();
 
   constructor(private readonly window: Record<"ended" | "leaving" | "rewinding", { readonly current: boolean }>) {}
 
   get held(): boolean {
-    return this.#held;
+    return this.#over !== undefined;
+  }
+
+  // Settled once the holder's work has ended and the foreground is given back; undefined with no holder.
+  get over(): Promise<void> | undefined {
+    return this.#over;
   }
 
   // /rewind's flow is known by its own mark (rewind.ts).
@@ -33,13 +38,15 @@ export class Foreground {
   // Holds the foreground from this call to the end of `work`, or until it throws or gives undefined, having refused to
   // start; then `after`, once, which starts the ordinary queue.
   async hold<T>(work: () => Promise<T> | undefined, after: () => void): Promise<T | undefined> {
-    if (this.#held) throw new Error("The foreground is held already");
-    this.#held = true;
+    if (this.held) throw new Error("The foreground is held already");
+    let given!: () => void;
+    this.#over = new Promise((resolve) => (given = resolve));
     try {
       return await work();
     } finally {
-      this.#held = false;
+      this.#over = undefined;
       this.atWork = false;
+      given();
       after();
     }
   }

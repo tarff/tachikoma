@@ -23026,7 +23026,7 @@ describe("the owner of the window's foreground", { timeout: 30_000 }, () => {
 
   it.each<[string, (app: ReturnType<typeof render>) => unknown]>([
     ["Ctrl-C twice", (app) => press(app, "\u0003", "\u0003")],
-    ["/exit taken from the queue", (app) => type(app, "/exit")],
+    ["/exit, read at once", (app) => type(app, "/exit")],
     ["the screen's own end", (app) => app.unmount()],
   ])("loop owner: a sleeping holder is told the window is closing by %s", async (_name, close) => {
     const { app, window } = await mount([]);
@@ -23098,8 +23098,9 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
   const LIMIT = "The loop ended: a limit ran out.";
   const CHECKING = "Running the check";
   const NOTE = "Tachikoma's note, not the user's words."; // how W41 begins
-  // The checks as they are started, each ended by `end`; no more than 9, so that no loop can go on for ever.
-  function checks() {
+  // The checks as they are started, each ended by `end`; no more than 9, so that no loop can go on for ever. `slow`: one
+  // told to stop ends only by `run.stop`, as when a box's kill takes its time.
+  function checks(slow = false) {
     const started: { command: string; cwd: string; end: (code: number) => void; run: Running; stopped: boolean }[] = [];
     const executor: Executor = {
       exec: () => Promise.reject(new Error("exec is not used here")),
@@ -23109,7 +23110,7 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
         const run = standInRun(new Promise<ExecResult>((r) => (end = (code) => r({ code, signal: null, stdout: "", stderr: "" }))));
         const one = { command, cwd, end, run, stopped: false };
         started.push(one);
-        return { ...run, stop: () => ((one.stopped = true), run.stop()) };
+        return { ...run, stop: () => ((one.stopped = true), slow || run.stop()) };
       },
     };
     return { started, executor };
@@ -23345,20 +23346,19 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
     const { started, executor } = checks();
     const { held, lead, asked } = asking();
     const { app } = await mount([], { lead, executor });
-    await type(app, LINE);
+    await type(app, "first"); // in whose answer the rest is typed: during the loop it would be read at once
     await until(app, "Working");
-    await press(app, "/loop", "\r", '/loop --until "npm run lint" --max-rounds 2 tidy', "\r", "/loop --every 30m x", "\r");
+    await press(app, LINE, "\r", "/loop", "\r", '/loop --until "npm run lint" --max-rounds 2 tidy', "\r", "/loop --every 30m x", "\r");
+    await press(app, "/loop stop", "\r", "mine", "\r");
+    held.answer("noted");
+    await waitFor(() => held.asked.length === 2);
+    expect(times(app, 'Loop: until "npm test" passes, round 1 of 3.')).toBe(1);
     held.answer("tried");
-    await waitFor(() => started.length === 1);
+    await until(app, "The loop was stopped.");
     expect(times(app, 'Loop: until "npm test" passes, round 1 of 3.')).toBe(2);
     expect(times(app, "A loop is already running; /loop stop ends it.")).toBe(2);
-    await press(app, "/loop stop", "\r", "mine", "\r");
-    started[0]!.end(1);
-    await waitFor(() => held.asked.length === 2);
-    held.answer("again");
-    await until(app, "The loop was stopped.");
     await waitFor(() => held.asked.length === 3);
-    expect([asked(), started.length]).toEqual([["fix it", NOTE, "mine"], 1]);
+    expect([asked(), started.length]).toEqual([["first", "fix it", "mine"], 0]);
   });
 
   // `/resume` and `/loop` in one read of the terminal: the loop does not start in a conversation about to be left.
@@ -23731,10 +23731,17 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       expect([said(app, "was not removed"), max(budget)]).toEqual([1, { ...none, time: HOUR }]);
     });
 
-    // /loop stop waits in the queue as well, until piece 7 has it read at once.
+    // All of it typed before the loop begins, as /loop stop is read at once during it.
     it("loop: its only limit goes after /loop stop", async () => {
-      const { app, budget, started, held } = await looping({ requests: 9 });
-      await press(app, "/budget requests off", "\r", "/loop stop", "\r", "/budget requests off", "\r");
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const budget = new Budget({ limits: { requests: 9 } });
+      const { app } = await mount([], { lead, budget, executor });
+      await type(app, "first");
+      await until(app, "Working");
+      await press(app, BARE, "\r", "/budget requests off", "\r", "/loop stop", "\r", "/budget requests off", "\r");
+      held.answer("noted");
+      await waitFor(() => held.asked.length === 2);
       held.answer("tried");
       await until(app, REMOVED);
       expect([said(app, LAST), said(app, "The loop was stopped."), max(budget), started.length]).toEqual([1, 1, none, 0]);
@@ -23759,6 +23766,351 @@ describe("/loop --until in the window", { timeout: 30_000 }, () => {
       await waitFor(() => started.length === 1);
       await untilOnScreen(app, "Stop it with /tasks stop t1 first.");
       expect([said(app, "was not removed"), max(budget)]).toEqual([1, { ...none, cost: UNITS_PER_DOLLAR, time: HOUR }]);
+    });
+  });
+
+  // Piece 7 (its D7, D18 and N10; answers.md item 382): what is typed that the window reads at once while a loop runs, and
+  // the window left in the middle of one.
+  describe("shown, stopped and left at once", () => {
+    const SHOWN = 'Loop: until "npm test" passes, round 1 of 3.';
+    const RUNNING = "A loop is already running; /loop stop ends it.";
+    const ENDED = "The loop was stopped.";
+    const CLOSING = "The loop ended: the window is closing.";
+    const QUEUED = "↑ to edit queued messages";
+    const SECOND = '/loop --until "npm run lint" --max-rounds 2 tidy';
+    const waits = (command: string) => `${command} waits until the loop has ended; /loop stop ends it.`;
+    const KEYS = { "alt+x": "command:exit", "alt+c": "command:clear", "alt+r": "command:resume", "alt+b": "command:branch" } as const;
+    // A window with a loop in its first turn, or in its first check. Neither its lead nor its check ends by a stop alone,
+    // only by the test: `closed` is called as the window has left. The keys are bound to the commands that a key can run.
+    async function looping(at: "turn" | "check", o: Parameters<typeof mount>[1] = {}) {
+      const { started, executor } = checks(true);
+      const { held, asked } = asking();
+      const lead: Provider = { id: held.id, complete: (req) => held.complete({ ...req, signal: undefined }) };
+      const closed = vi.fn(async () => {});
+      const bindings = new Bindings(tableOf({ ...DEFAULTS, Chat: { ...DEFAULTS.Chat, ...KEYS } }));
+      const m = await mount([], { lead, executor, closeMemory: closed, bindings, ...o });
+      await type(m.app, LINE);
+      await until(m.app, "Working");
+      if (at === "check") {
+        held.answer("tried");
+        await until(m.app, CHECKING);
+      }
+      return { ...m, started, held, asked, closed };
+    }
+    const settled = () => new Promise((r) => setTimeout(r, 150)); // room for what must not come
+    // How often the window said `text` by its last drawing, which Ink ends with an empty one here.
+    const said = (app: ReturnType<typeof render>, text: string) =>
+      stripVTControlCharacters(app.frames.findLast((f) => f.trim() !== "")!).split(text).length - 1;
+
+    it("loop: /loop typed during its turn or its check shows it at once, and it goes on", async () => {
+      for (const at of ["turn", "check"] as const) {
+        const { app, started, held } = await looping(at);
+        await press(app, "/loop", "\r");
+        expect([times(app, SHOWN), plain(app).includes(QUEUED)]).toEqual([2, false]);
+        expect(plain(app)).toContain("Esc to stop");
+        if (at === "turn") held.answer("tried");
+        await waitFor(() => started.length === 1);
+        expect(started[0]!.stopped).toBe(false);
+        started[0]!.end(0);
+        await until(app, PASSED);
+      }
+    });
+
+    it("loop: /loop stop typed during its turn stops that, and the loop is over once it has ended", async () => {
+      const { app, started, held } = await looping("turn");
+      await press(app, "/loop stop", "\r");
+      await settled();
+      expect([times(app, ENDED), plain(app).includes(QUEUED)]).toEqual([0, false]);
+      held.answer("too late");
+      await until(app, ENDED);
+      await gone(app, "Esc to stop");
+      expect([started.length, held.asked.length, times(app, ENDED), times(app, STOPPED)]).toEqual([0, 1, 1, 0]);
+    });
+
+    it("loop: /loop stop typed during its check stops that, and what waited is sent once it has ended", async () => {
+      const { app, started, held, asked } = await looping("check");
+      await press(app, "mine", "\r", "/loop stop", "\r");
+      await settled();
+      expect([started[0]!.stopped, times(app, ENDED), held.asked.length]).toEqual([true, 0, 1]);
+      started[0]!.run.stop();
+      await until(app, ENDED);
+      await waitFor(() => held.asked.length === 2);
+      expect([asked()[1], started.length]).toEqual(["mine", 1]);
+    });
+
+    it("loop: /loop stop lets the answer to a message of the user's finish, and sends nothing after it for the loop", async () => {
+      const { app, started, held, asked } = await looping("turn");
+      await press(app, "mine", "\r");
+      held.answer("tried");
+      await waitFor(() => held.asked.length === 2);
+      await press(app, "/loop stop", "\r", "/loop stop", "\r", "later", "\r");
+      await settled();
+      expect([times(app, ENDED), plain(app).includes("Esc to stop")]).toEqual([0, true]);
+      held.answer("your answer");
+      await until(app, ENDED);
+      expect(plain(app).indexOf("your answer")).toBeLessThan(plain(app).indexOf(ENDED));
+      await waitFor(() => held.asked.length === 3);
+      expect([asked(), started.length, times(app, ENDED)]).toEqual([["fix it", "mine", "later"], 0, 1]);
+    });
+
+    it("loop: a new loop typed while a stopped one's turn is still ending is refused at once, and none starts after it", async () => {
+      const { app, started, held } = await looping("turn");
+      await press(app, "/loop stop", "\r", SECOND, "\r", "/loop --every 30m --max-rounds 2 x", "\r");
+      expect([times(app, RUNNING), times(app, ENDED)]).toEqual([2, 0]);
+      held.answer("too late");
+      await until(app, ENDED);
+      await gone(app, "Esc to stop");
+      await settled();
+      expect([held.asked.length, started.length, times(app, "Loop: until")]).toEqual([1, 0, 1]);
+      await type(app, SECOND); // once it is over another may
+      await until(app, 'Loop: until "npm run lint" passes, round 1 of 2.');
+    });
+
+    it("loop: a /loop line that asks for nothing known is refused at once, the loop going on", async () => {
+      const { app, started } = await looping("check");
+      await press(app, "/loop stop now", "\r", "/Loop --max-rounds=3 x", "\r");
+      expect([times(app, "Usage: /loop --until"), plain(app).includes(QUEUED), started[0]!.stopped]).toEqual([2, false, false]);
+      started[0]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it("loop: Esc ends the loop only once its check has really ended", async () => {
+      const { app, started, held } = await looping("check");
+      await press(app, "\u001b");
+      await settled();
+      expect([started[0]!.stopped, times(app, STOPPED)]).toEqual([true, 0]);
+      started[0]!.run.stop();
+      await until(app, STOPPED);
+      expect(held.asked).toHaveLength(1);
+    });
+
+    it("loop: Ctrl-C in the detail view stops its check, and with it the loop, what waits back in the box", async () => {
+      const { app, started, held } = await looping("check", { full: true });
+      await press(app, "mine", "\r", "\u000f"); // Ctrl+O
+      expect(plain(app)).toContain("Last turn: 0 tool calls");
+      await press(app, "\u0003");
+      expect(started[0]!.stopped).toBe(true);
+      started[0]!.run.stop();
+      await press(app, "\u000f");
+      await until(app, STOPPED);
+      expect([box(app), held.asked.length]).toEqual([["› mine"], 1]);
+    });
+
+    it.each([
+      ["/clear", "/clear", "\u001bc"], ["/resume", "/resume", "\u001br"], ["/branch", "/branch", "\u001bb"], ["/branch", "/Branch another try", undefined],
+      ["/rewind", "/rewind", undefined], ["/undo", "/undo", undefined], ["/checkpoint", "/checkpoint", undefined],
+    ])("loop: %s is held back at once during its check, typed as %s or from a key, and works after the loop", async (command, line, key) => {
+      const { app, session, started } = await looping("check", { save: true });
+      const { id } = session;
+      await press(app, line, "\r");
+      await untilOnScreen(app, waits(command));
+      if (key !== undefined) await press(app, key);
+      expect([times(app, waits(command)), plain(app).includes(QUEUED)]).toEqual([key === undefined ? 1 : 2, false]);
+      started[0]!.end(0);
+      await until(app, PASSED);
+      await gone(app, "Esc to stop");
+      await settled();
+      expect([session.id, times(app, waits(command)), session.messages.length]).toEqual([id, key === undefined ? 1 : 2, 2]);
+      if (command !== "/clear") return;
+      await type(app, "/clear");
+      await until(app, "Started a new session");
+      expect(session.messages).toHaveLength(0);
+    });
+
+    it("loop: a /clear that waited in the queue before the loop began is held back when it is taken", async () => {
+      const { started, executor } = checks();
+      const { held, lead } = asking();
+      const { app, session } = await mount([], { lead, executor });
+      await type(app, "first");
+      await until(app, "Working");
+      await press(app, LINE, "\r", "/clear", "\r");
+      held.answer("noted");
+      await waitFor(() => held.asked.length === 2);
+      expect(plain(app)).not.toContain(waits("/clear"));
+      held.answer("tried");
+      await waitFor(() => started.length === 1);
+      expect([times(app, waits("/clear")), session.messages.length]).toEqual([1, 4]);
+      started[0]!.end(0);
+      await until(app, PASSED);
+    });
+
+    it("loop: with no loop, what is typed during a turn waits as before: /loop, /clear and /exit", async () => {
+      const { held, lead } = asking();
+      const closed = vi.fn(async () => {});
+      const { app, session } = await mount([], { lead, executor: checks().executor, closeMemory: closed });
+      await type(app, "first");
+      await until(app, "Working");
+      await press(app, "/loop", "\r", "/clear", "\r", "/exit", "\r");
+      await settled();
+      expect([plain(app).includes("No loop is running."), session.messages.length, closed.mock.calls.length]).toEqual([false, 1, 0]);
+      expect(plain(app)).toMatch(/^\/loop\n\/clear\n\/exit\n/m);
+      held.answer("noted");
+      await waitFor(() => closed.mock.calls.length === 1);
+      expect(session.messages).toHaveLength(0);
+    });
+
+    it("loop: a budget's last limit goes when that is typed while the stopped loop's turn is still ending", async () => {
+      const budget = new Budget({ limits: { requests: 9 } });
+      const { app, held } = await looping("turn", { budget });
+      await press(app, "/loop stop", "\r", "/budget requests off", "\r");
+      await settled();
+      expect([plain(app).includes("Request limit removed."), budget.snapshot().requests.max]).toEqual([false, 9]); // it waits its turn
+      held.answer("too late");
+      await until(app, "Request limit removed.");
+      expect([plain(app).includes("was not removed"), budget.snapshot().requests.max]).toEqual([false, undefined]);
+      expect(plain(app).indexOf(ENDED)).toBeLessThan(plain(app).indexOf("Request limit removed."));
+    });
+
+    describe("leaving", () => {
+      it.each([["typed", ["/exit", "\r"]], ["from a key", ["\u001bx"]]])("loop: /exit during its check, %s, stops that at once, and the window leaves once it has ended", async (_name, keys) => {
+        const { app, started, held, closed } = await looping("check");
+        await press(app, "mine", "\r", ...keys);
+        await settled();
+        expect([started[0]!.stopped, closed.mock.calls.length, said(app, CLOSING)]).toEqual([true, 0, 0]);
+        started[0]!.run.stop();
+        await waitFor(() => closed.mock.calls.length === 1);
+        expect([said(app, CLOSING), said(app, STOPPED), held.asked.length]).toEqual([1, 0, 1]);
+        await expectExited(app);
+      });
+
+      it("loop: /exit during its turn stops that, says so, and starts nothing more", async () => {
+        const { app, started, held, closed } = await looping("turn");
+        await press(app, "mine", "\r", "/exit", "\r");
+        await settled();
+        expect(closed).not.toHaveBeenCalled();
+        held.answer("too late");
+        await waitFor(() => closed.mock.calls.length === 1);
+        await settled();
+        expect([said(app, CLOSING), held.asked.length, started.length]).toEqual([1, 1, 0]);
+      });
+
+      it("loop: Ctrl-C once more after /exit closes the window though its check never ends", async () => {
+        const { app, started, closed } = await looping("check");
+        await press(app, "/exit", "\r");
+        await settled();
+        expect([started[0]!.stopped, closed.mock.calls.length]).toEqual([true, 0]);
+        await press(app, "\u0003");
+        await waitFor(() => closed.mock.calls.length === 1);
+        await expectExited(app);
+      });
+
+      it("loop: Ctrl-C once is enough also while the budget's stop of a task is waited for too", async () => {
+        const budget = new Budget({ limits: { cost: UNITS_PER_DOLLAR } });
+        const { app, tasks, closed } = await looping("check", { budget });
+        tasks.adopt({ ...standInRun(new Promise(() => {})), stopsLater: true, stop: () => {} }, { command: "npm run dev" });
+        budget.settle({ units: UNITS_PER_DOLLAR });
+        await tick();
+        await press(app, "/exit", "\r");
+        await settled();
+        expect(closed).not.toHaveBeenCalled();
+        await press(app, "\u0003");
+        await waitFor(() => closed.mock.calls.length === 1);
+      });
+
+      it("loop: /exit stops a subagent in the background at once, not only when the loop's check has ended", async () => {
+        const worker = new Held("fake:w");
+        const { app, tasks, started, closed } = await looping("check", { worker });
+        tasks.start("find x", { background: true });
+        await waitFor(() => worker.asked.length === 1);
+        await press(app, "/exit", "\r");
+        await waitFor(() => tasks.all[0]!.state === "stopped");
+        expect(closed).not.toHaveBeenCalled();
+        started[0]!.run.stop();
+        await waitFor(() => closed.mock.calls.length === 1);
+        expect(worker.asked).toHaveLength(1);
+      });
+
+      it("loop: SessionEnd's hooks run only once the stopped check has ended", async () => {
+        const runs = configRuns(() => ran(), ["SessionEnd"]);
+        const { app, started } = await looping("check", { hooks: [configHook({ event: "SessionEnd" })] });
+        await press(app, "/exit", "\r");
+        await settled();
+        expect(runs).toHaveLength(0);
+        started[0]!.run.stop();
+        await waitFor(() => runs.length === 1);
+      });
+
+      // Of what the loop lets go first: the user's own message, and a command with a stop of its own.
+      it.each(["mine", "/compact"])("loop: /exit stops what waited and is being sent before the check: %s", async (entry) => {
+        const { started, executor } = checks();
+        const { held, lead } = asking();
+        const closed = vi.fn(async () => {});
+        const { app } = await mount([], { lead, executor, save: true, closeMemory: closed });
+        await type(app, LINE);
+        await until(app, "Working");
+        await press(app, entry, "\r", "later", "\r");
+        held.answer("tried");
+        await waitFor(() => held.asked.length === 2);
+        await press(app, "/exit", "\r");
+        await waitFor(() => closed.mock.calls.length === 1);
+        expect([said(app, CLOSING), started.length, held.asked.length]).toEqual([1, 0, 2]);
+      });
+
+      it("loop: /exit stops a model pick's hook too, before the window's own closing work", async () => {
+        const runs = configRuns(() => new Promise<Ran>(() => {}), ["PreModelSwitch"]);
+        const { executor } = checks();
+        const { held, lead } = asking();
+        const stoppedBy = vi.fn(async () => void expect(runs[0]!.stopped).toBe(true));
+        const { app, session } = await mount([], {
+          lead, executor, newLead: new FakeProvider("c", []), models: [{ provider: "fake", models: ["c"] }], hooks: [configHook({ event: "PreModelSwitch" })], closeMemory: stoppedBy,
+        });
+        await type(app, LINE);
+        await until(app, "Working");
+        await press(app, "/model", "\r");
+        held.answer("tried");
+        await until(app, "fake:c");
+        await press(app, "\r");
+        await waitFor(() => runs.length === 1);
+        await press(app, "/exit", "\r");
+        await waitFor(() => stoppedBy.mock.calls.length === 1);
+        await expect(stoppedBy.mock.results[0]!.value).resolves.toBeUndefined();
+        expect([session.lead.id, held.asked.length]).toEqual(["fake:a", 1]);
+      });
+
+      it("loop: /exit after /loop stop does not wait for the answer to the user's own message", async () => {
+        const { started, executor } = checks();
+        const { held, lead } = asking();
+        const closed = vi.fn(async () => {});
+        const { app } = await mount([], { lead, executor, closeMemory: closed });
+        await type(app, LINE);
+        await until(app, "Working");
+        await press(app, "mine", "\r");
+        held.answer("tried");
+        await waitFor(() => held.asked.length === 2);
+        await press(app, "/loop stop", "\r", "/exit", "\r");
+        await waitFor(() => closed.mock.calls.length === 1);
+        expect([said(app, ENDED), started.length, held.asked.length]).toEqual([1, 0, 2]);
+      });
+
+      it("loop: an /exit that waited in the queue before the loop began leaves when it is taken", async () => {
+        const { started, executor } = checks();
+        const { held, lead } = asking();
+        const closed = vi.fn(async () => {});
+        const { app } = await mount([], { lead, executor, closeMemory: closed });
+        await type(app, "first");
+        await until(app, "Working");
+        await press(app, LINE, "\r", "/exit", "\r");
+        held.answer("noted");
+        await waitFor(() => held.asked.length === 2);
+        held.answer("tried");
+        await waitFor(() => closed.mock.calls.length === 1);
+        expect([said(app, CLOSING), started.length, held.asked.length]).toEqual([1, 0, 2]);
+      });
+
+      it("loop: a window that goes without its close keeps its session until the stopped turn or check has ended", async () => {
+        for (const at of ["turn", "check"] as const) {
+          const release = vi.spyOn(WindowSessions.prototype, "release");
+          const { app, started, held } = await looping(at, { save: true });
+          app.unmount();
+          await settled();
+          expect(release).not.toHaveBeenCalled();
+          if (at === "turn") held.answer("too late");
+          else started[0]!.run.stop();
+          await waitFor(() => release.mock.calls.length === 1);
+          expect([held.asked.length, started.length]).toEqual([1, at === "turn" ? 0 : 1]);
+          release.mockRestore();
+        }
+      });
     });
   });
 });
